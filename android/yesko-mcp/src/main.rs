@@ -169,7 +169,7 @@ fn tools_list() -> Value {
             "inputSchema":{"type":"object","properties":{
                 "path":{"type":"string","default":"."},
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":100},
-                "offset":{"type":"integer","minimum":0,"maximum":9007199254740991,"default":0}
+                "offset":{"type":"integer","minimum":0,"maximum":9_007_199_254_740_991_i64,"default":0}
             },"additionalProperties":false},
             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
         },
