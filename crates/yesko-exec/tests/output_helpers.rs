@@ -21,16 +21,34 @@ fn result(bytes: &[u8]) -> CommandResult {
 #[test]
 fn json_values_and_utf8_bom() {
     let r = result(br#"{"items":[1,true,null,"ok"]}"#);
-    assert_eq!(complete_json(&r).unwrap(), json!({"items":[1,true,null,"ok"]}));
-    assert_eq!(result(b"\xef\xbb\xbf 42\n").complete_json().unwrap(), json!(42));
-    assert_eq!(result(b"123456789012345678901234567890").complete_json().unwrap().to_string(), "123456789012345678901234567890");
+    assert_eq!(
+        complete_json(&r).unwrap(),
+        json!({"items":[1,true,null,"ok"]})
+    );
+    assert_eq!(
+        result(b"\xef\xbb\xbf 42\n").complete_json().unwrap(),
+        json!(42)
+    );
+    assert_eq!(
+        result(b"123456789012345678901234567890")
+            .complete_json()
+            .unwrap()
+            .to_string(),
+        "123456789012345678901234567890"
+    );
 }
 
 #[test]
 fn truncated_valid_prefix_is_output_limit_not_json() {
     let mut r = result(b"{}");
     r.truncated = true;
-    assert!(matches!(r.complete_json(), Err(CompleteJsonError::OutputLimit { limit_bytes: 100_000, limit_lines: 1_000 })));
+    assert!(matches!(
+        r.complete_json(),
+        Err(CompleteJsonError::OutputLimit {
+            limit_bytes: 100_000,
+            limit_lines: 1_000
+        })
+    ));
     r.stdout = b"{".to_vec();
     assert_eq!(r.complete_json().unwrap_err().code(), "output_limit");
 }
@@ -38,7 +56,10 @@ fn truncated_valid_prefix_is_output_limit_not_json() {
 #[test]
 fn malformed_json_is_distinct_from_truncation() {
     for bytes in [b"{".as_slice(), b"{} trailing", b"\xff", b""] {
-        assert!(matches!(result(bytes).complete_json(), Err(CompleteJsonError::InvalidJson(_))));
+        assert!(matches!(
+            result(bytes).complete_json(),
+            Err(CompleteJsonError::InvalidJson(_))
+        ));
     }
 }
 
@@ -75,7 +96,10 @@ fn require_ok_maps_every_non_success_and_preserves_result() {
         let fault = r.require_ok().unwrap_err();
         assert_eq!(fault.code, code);
         assert!(std::ptr::eq(fault.result, &r));
-        assert_eq!(fault.to_string(), format!("Backend command did not succeed. ({code})"));
+        assert_eq!(
+            fault.to_string(),
+            format!("Backend command did not succeed. ({code})")
+        );
         // JSON completeness and command success are separate checks.
         assert_eq!(r.complete_json().unwrap(), json!({}));
     }

@@ -32,11 +32,23 @@ pub struct CompactCliArgs {
 impl Default for CompactCliArgs {
     fn default() -> Self {
         Self {
-            target: String::new(), params: json!({}), query: String::new(),
-            action: String::new(), fields: json!([]), filter: json!({}),
-            offset: 0, limit: 30, since: 0, kind: String::new(), length: 8192,
-            binary: false, cancel: false, sync: false, auth_retry: false,
-            steps: None, timeout_s: 3600.0,
+            target: String::new(),
+            params: json!({}),
+            query: String::new(),
+            action: String::new(),
+            fields: json!([]),
+            filter: json!({}),
+            offset: 0,
+            limit: 30,
+            since: 0,
+            kind: String::new(),
+            length: 8192,
+            binary: false,
+            cancel: false,
+            sync: false,
+            auth_retry: false,
+            steps: None,
+            timeout_s: 3600.0,
         }
     }
 }
@@ -45,21 +57,39 @@ impl CompactCliArgs {
     /// Map only the seven owned compact verbs. Unknown or worker lifecycle
     /// verbs are rejected, rather than passed through as arbitrary operations.
     pub fn request(&self, op: &str, readonly: bool) -> Result<Value, &'static str> {
-        let action = if self.action.is_empty() { &self.target } else { &self.action };
-        let query = if self.query.is_empty() { &self.target } else { &self.query };
+        let action = if self.action.is_empty() {
+            &self.target
+        } else {
+            &self.action
+        };
+        let query = if self.query.is_empty() {
+            &self.target
+        } else {
+            &self.query
+        };
         let request = match op {
-            "discover" => json!({"query":query,"action":self.action,"offset":self.offset,"limit":self.limit}),
-            "observe" => json!({"action":action,"params":self.params,"fields":self.fields,"filter":self.filter,"offset":self.offset,"limit":self.limit}),
-            "act" => json!({"action":action,"params":self.params,"background":!self.sync,"auth_retry":self.auth_retry}),
+            "discover" => {
+                json!({"query":query,"action":self.action,"offset":self.offset,"limit":self.limit})
+            }
+            "observe" => {
+                json!({"action":action,"params":self.params,"fields":self.fields,"filter":self.filter,"offset":self.offset,"limit":self.limit})
+            }
+            "act" => {
+                json!({"action":action,"params":self.params,"background":!self.sync,"auth_retry":self.auth_retry})
+            }
             "workflow" => {
                 if !self.timeout_s.is_finite() {
                     return Err("Invalid workflow timeout.");
                 }
                 json!({"steps":self.steps,"timeout_s":self.timeout_s})
             }
-            "job" => json!({"job_id":self.target,"cancel":self.cancel,"offset":self.offset,"limit":self.limit}),
+            "job" => {
+                json!({"job_id":self.target,"cancel":self.cancel,"offset":self.offset,"limit":self.limit})
+            }
             "events" => json!({"since":self.since,"kind":self.kind,"limit":self.limit}),
-            "artifact" => json!({"ref":self.target,"offset":self.offset,"length":self.length,"binary":self.binary}),
+            "artifact" => {
+                json!({"ref":self.target,"offset":self.offset,"length":self.length,"binary":self.binary})
+            }
             _ => return Err("Unsupported compact CLI operation."),
         };
         let mut request = request;
@@ -68,7 +98,12 @@ impl CompactCliArgs {
         Ok(request)
     }
 
-    pub fn run<T: Transport + ?Sized>(&self, transport: &T, op: &str, readonly: bool) -> Result<(Value, i32), &'static str> {
+    pub fn run<T: Transport + ?Sized>(
+        &self,
+        transport: &T,
+        op: &str,
+        readonly: bool,
+    ) -> Result<(Value, i32), &'static str> {
         let reply = transport.rpc(&self.request(op, readonly)?, DEFAULT_TIMEOUT);
         let code = cli_exit_code(&reply);
         Ok((reply, code))
@@ -79,7 +114,14 @@ impl CompactCliArgs {
 pub fn cli_exit_code(reply: &Value) -> i32 {
     match reply.get("status") {
         None => 0,
-        Some(status) if matches!(status.as_str(), Some("ok" | "queued" | "running" | "succeeded" | "cancellation_requested")) => 0,
+        Some(status)
+            if matches!(
+                status.as_str(),
+                Some("ok" | "queued" | "running" | "succeeded" | "cancellation_requested")
+            ) =>
+        {
+            0
+        }
         _ => 1,
     }
 }
@@ -100,7 +142,10 @@ pub fn worker_stop_all<T: Transport + ?Sized>(transport: &T) -> (Value, i32) {
 /// Errors contain only static diagnostic text, never rejected argument values.
 pub fn parse_compact_args(argv: &[&str]) -> Result<(String, CompactCliArgs), &'static str> {
     let (&op, tail) = argv.split_first().ok_or("Missing compact operation.")?;
-    if !matches!(op, "discover" | "observe" | "act" | "workflow" | "job" | "events" | "artifact") {
+    if !matches!(
+        op,
+        "discover" | "observe" | "act" | "workflow" | "job" | "events" | "artifact"
+    ) {
         return Err("Unsupported compact CLI operation.");
     }
     let mut args = CompactCliArgs::default();
@@ -131,19 +176,24 @@ pub fn parse_compact_args(argv: &[&str]) -> Result<(String, CompactCliArgs), &'s
                     }
                     continue;
                 }
-                "--params" | "--query" | "--action" | "--fields" | "--filter" |
-                "--offset" | "--limit" | "--since" | "--kind" | "--length" |
-                "--steps" | "--timeout" => {}
+                "--params" | "--query" | "--action" | "--fields" | "--filter" | "--offset"
+                | "--limit" | "--since" | "--kind" | "--length" | "--steps" | "--timeout" => {}
                 _ => return Err("Unknown compact CLI option."),
             }
             let value = match inline {
                 Some(value) => value,
-                None => input.next().filter(|v| !v.starts_with("--"))
+                None => input
+                    .next()
+                    .filter(|v| !v.starts_with("--"))
                     .ok_or("Missing compact CLI option value.")?,
             };
-            let json_value = || serde_json::from_str::<Value>(value)
-                .map_err(|_| "Invalid JSON option value.");
-            let integer = || value.parse::<i64>().map_err(|_| "Invalid integer option value.");
+            let json_value =
+                || serde_json::from_str::<Value>(value).map_err(|_| "Invalid JSON option value.");
+            let integer = || {
+                value
+                    .parse::<i64>()
+                    .map_err(|_| "Invalid integer option value.")
+            };
             match key {
                 "--params" => args.params = json_value()?,
                 "--query" => args.query = value.into(),
@@ -157,7 +207,9 @@ pub fn parse_compact_args(argv: &[&str]) -> Result<(String, CompactCliArgs), &'s
                 "--length" => args.length = integer()?,
                 "--steps" => args.steps = Some(json_value()?),
                 "--timeout" => {
-                    args.timeout_s = value.parse::<f64>().map_err(|_| "Invalid workflow timeout.")?;
+                    args.timeout_s = value
+                        .parse::<f64>()
+                        .map_err(|_| "Invalid workflow timeout.")?;
                     if !args.timeout_s.is_finite() {
                         return Err("Invalid workflow timeout.");
                     }

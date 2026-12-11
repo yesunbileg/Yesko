@@ -29,11 +29,21 @@ fn key(name: &str) -> Result<(), Fault> {
 #[test]
 fn static_siblings_are_checked_even_with_references() {
     let int = Shape::Leaf(integer);
-    let array = Shape::Array { item: &int, min: 1, max: 2 };
+    let array = Shape::Array {
+        item: &int,
+        min: 1,
+        max: 2,
+    };
     let fields = [Field {
-        name: "items", inputs: &[&[PathPart::Key("items")]], required: true, schema: &array,
+        name: "items",
+        inputs: &[&[PathPart::Key("items")]],
+        required: true,
+        schema: &array,
     }];
-    let object = Shape::Object { fields: &fields, extra: Extra::Forbid };
+    let object = Shape::Object {
+        fields: &fields,
+        extra: Extra::Forbid,
+    };
     assert!(validate_static(&object, &json!({"items":[{"$ref":"a.value"}, 4]})).is_ok());
     assert!(validate_static(&object, &json!({"items":[{"$ref":"a.value"}, "bad"]})).is_err());
     assert!(validate_static(&object, &json!({"items":[{"$ref":"a.value"}, 1, 2]})).is_err());
@@ -48,10 +58,18 @@ fn alias_paths_and_union_preserve_static_validation() {
     let text = Shape::Leaf(string);
     let union = Shape::Union(&[&int, &text]);
     let fields = [Field {
-        name: "value", inputs: &[&[PathPart::Key("alias"), PathPart::Index(0)], &[PathPart::Key("value")]],
-        required: true, schema: &union,
+        name: "value",
+        inputs: &[
+            &[PathPart::Key("alias"), PathPart::Index(0)],
+            &[PathPart::Key("value")],
+        ],
+        required: true,
+        schema: &union,
     }];
-    let object = Shape::Object { fields: &fields, extra: Extra::Forbid };
+    let object = Shape::Object {
+        fields: &fields,
+        extra: Extra::Forbid,
+    };
     assert!(validate_static(&object, &json!({"alias":[{"$ref":"a.value"}]})).is_ok());
     assert!(validate_static(&object, &json!({"value":"hello"})).is_ok());
     assert!(validate_static(&object, &json!({"alias":[false]})).is_err());
@@ -62,7 +80,12 @@ fn alias_paths_and_union_preserve_static_validation() {
 #[test]
 fn map_checks_keys_and_values_and_opaque_types_fail_closed() {
     let int = Shape::Leaf(integer);
-    let map = Shape::Map { key, item: &int, min: 1, max: 3 };
+    let map = Shape::Map {
+        key,
+        item: &int,
+        min: 1,
+        max: 3,
+    };
     assert!(validate_static(&map, &json!({"item_a":{"$ref":"a.value"},"item_b":1})).is_ok());
     assert!(validate_static(&map, &json!({"bad":{"$ref":"a.value"}})).is_err());
     assert!(validate_static(&map, &json!({"item_a":{"$ref":"a.value"},"item_b":false})).is_err());

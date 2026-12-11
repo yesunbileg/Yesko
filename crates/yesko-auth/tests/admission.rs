@@ -49,11 +49,8 @@ fn simultaneous_requests_never_exceed_cap() {
     let finish = Arc::new(Barrier::new(17));
     let workers: Vec<_> = (0..16)
         .map(|_| {
-            let (gate, barrier, finish) = (
-                Arc::clone(&gate),
-                Arc::clone(&barrier),
-                Arc::clone(&finish),
-            );
+            let (gate, barrier, finish) =
+                (Arc::clone(&gate), Arc::clone(&barrier), Arc::clone(&finish));
             thread::spawn(move || {
                 let permit = gate.try_acquire().ok();
                 barrier.wait();
@@ -80,7 +77,10 @@ fn oauth_limits_are_global_per_route_and_independent_of_mcp() {
     let gate = McpAdmission::default();
     let _permits: Vec<_> = (0..8).map(|_| gate.try_acquire().unwrap()).collect();
     let oauth = OAuthAdmission::new(limit(1, 60), limit(2, 60), limit(3, 60), limit(4, 60));
-    assert_eq!(oauth.check(OAuthRoute::Register).unwrap(), RateLimitDecision::Allowed);
+    assert_eq!(
+        oauth.check(OAuthRoute::Register).unwrap(),
+        RateLimitDecision::Allowed
+    );
     assert!(matches!(
         oauth.check(OAuthRoute::Register).unwrap(),
         RateLimitDecision::Limited { .. }

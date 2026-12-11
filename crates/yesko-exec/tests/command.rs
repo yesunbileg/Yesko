@@ -35,7 +35,11 @@ fn direct_arguments_and_separate_streams() {
     s.args = vec!["%s".into(), "$(echo unsafe); *".into()];
     let r = run(&s, &AtomicBool::new(false)).unwrap();
     assert_eq!(r.stdout, b"$(echo unsafe); *");
-    let r = run(&spec(&["-c", "printf out; printf err >&2; exit 7"]), &AtomicBool::new(false)).unwrap();
+    let r = run(
+        &spec(&["-c", "printf out; printf err >&2; exit 7"]),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(r.stdout, b"out");
     assert_eq!(r.stderr, b"err");
     assert_eq!(r.code, Some(7));
@@ -56,7 +60,10 @@ fn merged_output_preserves_sequential_writes_and_accepted_exit() {
 
 #[test]
 fn flood_drains_both_streams_after_limit() {
-    let s = spec(&["-c", "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2"]);
+    let s = spec(&[
+        "-c",
+        "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2",
+    ]);
     let r = run(&s, &AtomicBool::new(false)).unwrap();
     assert_eq!(r.outcome, Outcome::Ok);
     assert_eq!(r.stdout.len() + r.stderr.len(), 32768);
@@ -87,7 +94,10 @@ fn timeout_terminates_in_group_descendants() {
 fn live_cancel_and_root_escape() {
     let cancel = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| { std::thread::sleep(Duration::from_millis(100)); cancel.store(true, Ordering::Release); });
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::Release);
+        });
         let r = run(&spec(&["-c", "sleep 30"]), &cancel).unwrap();
         assert_eq!(r.outcome, Outcome::Cancelled);
     });
@@ -101,7 +111,11 @@ fn live_cancel_and_root_escape() {
 fn capture_profiles() {
     assert_eq!(Profile::Ud.capture(), Capture::Separate);
     assert_eq!(Profile::Omni.capture(), Capture::Merged);
-    assert!(run(&CommandSpec::new("/no-such-t1-06-executable", Profile::Ud), &AtomicBool::new(false)).is_err());
+    assert!(run(
+        &CommandSpec::new("/no-such-t1-06-executable", Profile::Ud),
+        &AtomicBool::new(false)
+    )
+    .is_err());
 }
 
 #[test]

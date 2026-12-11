@@ -4,7 +4,7 @@
 
 #[path = "output_helpers.rs"]
 mod output_helpers;
-pub use output_helpers::{complete_json, require_ok, CompleteJsonError, CommandFault};
+pub use output_helpers::{complete_json, require_ok, CommandFault, CompleteJsonError};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -48,18 +48,31 @@ pub struct OutputBudget {
 
 impl OutputBudget {
     pub fn new(max_bytes: usize, max_lines: Option<usize>) -> Self {
-        Self { max_bytes, max_lines, captured: 0, lines: 0, total: 0, truncated: false }
+        Self {
+            max_bytes,
+            max_lines,
+            captured: 0,
+            lines: 0,
+            total: 0,
+            truncated: false,
+        }
     }
     pub fn take<'a>(&mut self, data: &'a [u8]) -> &'a [u8] {
         self.total = self.total.saturating_add(data.len());
-        if data.is_empty() || self.truncated { return &data[..0]; }
+        if data.is_empty() || self.truncated {
+            return &data[..0];
+        }
         let mut end = data.len().min(self.max_bytes - self.captured);
         if let Some(max) = self.max_lines {
             let room = max - self.lines;
             if room == 0 {
                 end = 0;
-            } else if let Some((i, _)) = data[..end].iter().enumerate()
-                .filter(|(_, b)| **b == b'\n').nth(room - 1) {
+            } else if let Some((i, _)) = data[..end]
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'\n')
+                .nth(room - 1)
+            {
                 end = i + 1;
             }
         }
@@ -69,18 +82,33 @@ impl OutputBudget {
         self.truncated = end < data.len();
         kept
     }
-    pub fn truncated(&self) -> bool { self.truncated }
-    pub fn total_bytes(&self) -> usize { self.total }
-    pub fn dropped_bytes(&self) -> usize { self.total - self.captured }
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+    pub fn total_bytes(&self) -> usize {
+        self.total
+    }
+    pub fn dropped_bytes(&self) -> usize {
+        self.total - self.captured
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Capture { Separate, Merged }
+pub enum Capture {
+    Separate,
+    Merged,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Profile { Ud, Omni }
+pub enum Profile {
+    Ud,
+    Omni,
+}
 impl Profile {
     pub fn capture(self) -> Capture {
-        match self { Self::Ud => Capture::Separate, Self::Omni => Capture::Merged }
+        match self {
+            Self::Ud => Capture::Separate,
+            Self::Omni => Capture::Merged,
+        }
     }
     fn budget(self) -> OutputBudget {
         match self {
@@ -103,14 +131,29 @@ pub struct CommandSpec {
 }
 impl CommandSpec {
     pub fn new(program: impl Into<OsString>, profile: Profile) -> Self {
-        Self { program: program.into(), args: Vec::new(), cwd: None, root: None,
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            root: None,
             timeout: Duration::from_secs(if profile == Profile::Ud { 20 } else { 60 }),
-            deadline: None, profile, accepted: vec![0] }
+            deadline: None,
+            profile,
+            accepted: vec![0],
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome { Ok, Failed, Timeout, Cancelled, TimeoutPending, CancellationPending, BackendError }
+pub enum Outcome {
+    Ok,
+    Failed,
+    Timeout,
+    Cancelled,
+    TimeoutPending,
+    CancellationPending,
+    BackendError,
+}
 #[derive(Debug)]
 pub struct CommandResult {
     pub outcome: Outcome,
@@ -128,14 +171,28 @@ pub struct CommandResult {
 }
 impl CommandResult {
     fn empty(capture: Capture, outcome: Outcome) -> Self {
-        Self { outcome, pid: None, code: None, signal: None, stdout: Vec::new(),
-            stderr: Vec::new(), total_bytes: 0, dropped_bytes: 0, truncated: false,
-            still_running: false, may_have_partially_completed: false, capture }
+        Self {
+            outcome,
+            pid: None,
+            code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            total_bytes: 0,
+            dropped_bytes: 0,
+            truncated: false,
+            still_running: false,
+            may_have_partially_completed: false,
+            capture,
+        }
     }
     /// Omni complete-output consumer. Never parse a truncated capture as JSON.
     pub fn complete_output(&self) -> io::Result<&[u8]> {
         if self.truncated || self.still_running || self.capture != Capture::Merged {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "output_limit or incomplete/unsupported capture"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "output_limit or incomplete/unsupported capture",
+            ));
         }
         Ok(&self.stdout)
     }
@@ -147,15 +204,33 @@ impl CommandResult {
     pub fn require_ok(&self) -> Result<&Self, CommandFault<'_>> {
         require_ok(self)
     }
-    pub fn timed_out(&self) -> bool { matches!(self.outcome, Outcome::Timeout | Outcome::TimeoutPending) }
-    pub fn request_interrupted(&self) -> bool { matches!(self.outcome, Outcome::Cancelled | Outcome::CancellationPending) }
+    pub fn timed_out(&self) -> bool {
+        matches!(self.outcome, Outcome::Timeout | Outcome::TimeoutPending)
+    }
+    pub fn request_interrupted(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Cancelled | Outcome::CancellationPending
+        )
+    }
 }
 
-fn invalid(msg: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, msg) }
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
 fn cwd(spec: &CommandSpec) -> io::Result<PathBuf> {
-    let base = match &spec.root { Some(p) => p.canonicalize()?, None => std::env::current_dir()? };
-    let input = spec.cwd.as_deref().unwrap_or_else(|| std::path::Path::new("."));
-    if spec.root.is_some() && !input.is_absolute() && input.components().any(|p| p == Component::ParentDir) {
+    let base = match &spec.root {
+        Some(p) => p.canonicalize()?,
+        None => std::env::current_dir()?,
+    };
+    let input = spec
+        .cwd
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if spec.root.is_some()
+        && !input.is_absolute()
+        && input.components().any(|p| p == Component::ParentDir)
+    {
         return Err(invalid("relative parent-directory paths are not allowed"));
     }
     let resolved = base.join(input).canonicalize()?;
@@ -165,15 +240,35 @@ fn cwd(spec: &CommandSpec) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 fn allowed_env(key: &OsStr) -> bool {
-    let Some(key) = key.to_str() else { return false; };
-    matches!(key, "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG" | "TERM" | "TMPDIR" |
-        "DISPLAY" | "WAYLAND_DISPLAY" | "XDG_RUNTIME_DIR" | "XDG_SESSION_TYPE" | "DBUS_SESSION_BUS_ADDRESS" | "XAUTHORITY") ||
-        key.strip_prefix("LC_").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+    let Some(key) = key.to_str() else {
+        return false;
+    };
+    matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "LANG"
+            | "TERM"
+            | "TMPDIR"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
+            | "XDG_RUNTIME_DIR"
+            | "XDG_SESSION_TYPE"
+            | "DBUS_SESSION_BUS_ADDRESS"
+            | "XAUTHORITY"
+    ) || key
+        .strip_prefix("LC_")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
 }
 fn pipe() -> io::Result<(File, OwnedFd)> {
     let mut fds = [-1; 2];
     // SAFETY: valid two-element output array; successful descriptors are owned once.
-    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 { return Err(io::Error::last_os_error()); }
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let read = unsafe { File::from_raw_fd(fds[0]) };
     let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     // Only the reader is nonblocking; child writes retain ordinary pipe behavior.
@@ -187,13 +282,21 @@ fn drain(stream: &mut Option<File>, budget: &mut OutputBudget, dest: &mut Vec<u8
     let mut buf = [0; 8192];
     // Bound work per iteration so a flood cannot starve timeout or cancellation.
     for _ in 0..8 {
-        let Some(file) = stream.as_mut() else { return true; };
+        let Some(file) = stream.as_mut() else {
+            return true;
+        };
         match file.read(&mut buf) {
-            Ok(0) => { *stream = None; return true; }
+            Ok(0) => {
+                *stream = None;
+                return true;
+            }
             Ok(n) => dest.extend_from_slice(budget.take(&buf[..n])),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => { *stream = None; return false; }
+            Err(_) => {
+                *stream = None;
+                return false;
+            }
         }
     }
     true
@@ -203,41 +306,73 @@ fn drain(stream: &mut Option<File>, budget: &mut OutputBudget, dest: &mut Vec<u8
 fn proc_state(path: PathBuf) -> io::Result<Option<(u8, i32)>> {
     let stat = match fs::read(path) {
         Ok(stat) => stat,
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => {
+            return Ok(None)
+        }
         Err(e) => return Err(e),
     };
-    let end = stat.iter().rposition(|&b| b == b')').ok_or_else(|| invalid("bad proc stat"))?;
+    let end = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .ok_or_else(|| invalid("bad proc stat"))?;
     let tail = std::str::from_utf8(&stat[end + 1..]).map_err(|_| invalid("bad proc stat"))?;
     let mut fields = tail.split_whitespace();
-    let state = fields.next().and_then(|s| s.bytes().next()).ok_or_else(|| invalid("missing proc state"))?;
-    let group = fields.nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| invalid("missing proc group"))?;
+    let state = fields
+        .next()
+        .and_then(|s| s.bytes().next())
+        .ok_or_else(|| invalid("missing proc state"))?;
+    let group = fields
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| invalid("missing proc group"))?;
     Ok(Some((state, group)))
 }
-fn dead(state: u8) -> bool { matches!(state, b'Z' | b'X' | b'x') }
+fn dead(state: u8) -> bool {
+    matches!(state, b'Z' | b'X' | b'x')
+}
 fn group_quiet(pid: i32) -> io::Result<bool> {
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
-        if entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()).is_none() { continue; }
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .is_none()
+        {
+            continue;
+        }
         if let Some((state, group)) = proc_state(entry.path().join("stat"))? {
-            if group == pid && !dead(state) { return Ok(false); }
+            if group == pid && !dead(state) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
 }
 fn signal_group(pid: i32, sig: i32) -> io::Result<()> {
     // SAFETY: positive PID from our unreaped child, negative addresses its group.
-    if unsafe { kill(-pid, sig) } == 0 { return Ok(()); }
+    if unsafe { kill(-pid, sig) } == 0 {
+        return Ok(());
+    }
     let e = io::Error::last_os_error();
-    if e.raw_os_error() == Some(3) { Ok(()) } else { Err(e) }
+    if e.raw_os_error() == Some(3) {
+        Ok(())
+    } else {
+        Err(e)
+    }
 }
 
 pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult> {
     let capture = spec.profile.capture();
-    if cancel.load(Ordering::Acquire) { return Ok(CommandResult::empty(capture, Outcome::Cancelled)); }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(CommandResult::empty(capture, Outcome::Cancelled));
+    }
     if spec.deadline.is_some_and(|d| Instant::now() >= d) || spec.timeout.is_zero() {
         return Ok(CommandResult::empty(capture, Outcome::Timeout));
     }
-    if spec.program.is_empty() { return Err(invalid("empty executable")); }
+    if spec.program.is_empty() {
+        return Err(invalid("empty executable"));
+    }
     let working_dir = cwd(spec)?;
     // Fail before spawning when procfs is unavailable.
     proc_state(PathBuf::from("/proc/self/stat"))?.ok_or_else(|| invalid("procfs unavailable"))?;
@@ -249,13 +384,23 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
         (Some(r), w)
     };
     let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args).current_dir(working_dir).env_clear()
+    cmd.args(&spec.args)
+        .current_dir(working_dir)
+        .env_clear()
         .envs(std::env::vars_os().filter(|(k, _)| allowed_env(k)))
-        .stdin(Stdio::null()).stdout(Stdio::from(out_write)).stderr(Stdio::from(err_write))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_write))
+        .stderr(Stdio::from(err_write))
         .process_group(0);
-    if spec.profile == Profile::Omni { cmd.env("PAGER", "cat").env("SYSTEMD_PAGER", "cat"); }
-    if cancel.load(Ordering::Acquire) { return Ok(CommandResult::empty(capture, Outcome::Cancelled)); }
-    if spec.deadline.is_some_and(|d| Instant::now() >= d) { return Ok(CommandResult::empty(capture, Outcome::Timeout)); }
+    if spec.profile == Profile::Omni {
+        cmd.env("PAGER", "cat").env("SYSTEMD_PAGER", "cat");
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(CommandResult::empty(capture, Outcome::Cancelled));
+    }
+    if spec.deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(CommandResult::empty(capture, Outcome::Timeout));
+    }
     let mut child = cmd.spawn()?;
     drop(cmd); // close the parent's copies of the write ends
     let pid = child.id() as i32;
@@ -274,11 +419,17 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
         let now = Instant::now();
         let leader_dead = matches!(proc_state(PathBuf::from(format!("/proc/{pid}/stat"))), Ok(Some((s, _))) if dead(s));
         let quiet = leader_dead && matches!(group_quiet(pid), Ok(true));
-        if quiet && out.is_none() && err.is_none() { break; }
+        if quiet && out.is_none() && err.is_none() {
+            break;
+        }
         if stopped.is_none() {
-            let reason = if cancel.load(Ordering::Acquire) { Some(Outcome::Cancelled) }
-                else if started.elapsed() >= spec.timeout || spec.deadline.is_some_and(|d| now >= d) { Some(Outcome::Timeout) }
-                else { None };
+            let reason = if cancel.load(Ordering::Acquire) {
+                Some(Outcome::Cancelled)
+            } else if started.elapsed() >= spec.timeout || spec.deadline.is_some_and(|d| now >= d) {
+                Some(Outcome::Timeout)
+            } else {
+                None
+            };
             if let Some(reason) = reason {
                 stopped = Some((reason, now));
                 let _ = signal_group(pid, SIGTERM);
@@ -291,15 +442,23 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
             }
             if now.duration_since(at) >= GRACE + VERIFY {
                 // An escaped descendant may keep a pipe open. Never claim complete output.
-                if quiet { break; }
-                r.outcome = if reason == Outcome::Cancelled { Outcome::CancellationPending } else { Outcome::TimeoutPending };
+                if quiet {
+                    break;
+                }
+                r.outcome = if reason == Outcome::Cancelled {
+                    Outcome::CancellationPending
+                } else {
+                    Outcome::TimeoutPending
+                };
                 r.still_running = true;
                 r.may_have_partially_completed = true;
                 r.truncated = true;
                 r.total_bytes = budget.total_bytes();
                 r.dropped_bytes = budget.dropped_bytes();
                 // Reap the leader if it eventually exits; no automatic retry or further signal.
-                let _ = thread::Builder::new().spawn(move || { let _ = child.wait(); });
+                let _ = thread::Builder::new().spawn(move || {
+                    let _ = child.wait();
+                });
                 return Ok(r);
             }
         }
@@ -311,10 +470,15 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
     r.total_bytes = budget.total_bytes();
     r.dropped_bytes = budget.dropped_bytes();
     r.truncated = budget.truncated() || !capture_ok || out.is_some() || err.is_some();
-    r.outcome = if let Some((reason, _)) = stopped { reason }
-        else if !capture_ok { Outcome::BackendError }
-        else if r.code.is_some_and(|code| spec.accepted.contains(&code)) { Outcome::Ok }
-        else { Outcome::Failed };
+    r.outcome = if let Some((reason, _)) = stopped {
+        reason
+    } else if !capture_ok {
+        Outcome::BackendError
+    } else if r.code.is_some_and(|code| spec.accepted.contains(&code)) {
+        Outcome::Ok
+    } else {
+        Outcome::Failed
+    };
     r.may_have_partially_completed = stopped.is_some() || r.signal.is_some() || !capture_ok;
     Ok(r)
 }

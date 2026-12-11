@@ -42,37 +42,86 @@ for line in sys.stdin:
 #[test]
 fn synthetic_stdio_handshake_pagination_target_and_error_mapping() {
     let fixture = format!("import os\nassert 'HOME' not in os.environ\n{FIXTURE}");
-    let backend = StdioBackend::new(vec!["python3".to_owned(), "-u".to_owned(), "-c".to_owned(), fixture]).with_timeout(Duration::from_secs(5));
+    let backend = StdioBackend::new(vec![
+        "python3".to_owned(),
+        "-u".to_owned(),
+        "-c".to_owned(),
+        fixture,
+    ])
+    .with_timeout(Duration::from_secs(5));
     let mut b = Browser::with_backend(backend);
-    let r = b.invoke("browser.click", json!({"tab":2,"ref":"e1","element":"button"})).unwrap();
-    assert_eq!(r, json!({"status":"ok","content":[{"type":"text","text":"synthetic"}]}));
-    assert_eq!(b.invoke("browser.snapshot",json!({})).unwrap()["status"], "failed");
+    let r = b
+        .invoke(
+            "browser.click",
+            json!({"tab":2,"ref":"e1","element":"button"}),
+        )
+        .unwrap();
+    assert_eq!(
+        r,
+        json!({"status":"ok","content":[{"type":"text","text":"synthetic"}]})
+    );
+    assert_eq!(
+        b.invoke("browser.snapshot", json!({})).unwrap()["status"],
+        "failed"
+    );
     b.close();
 }
 
 #[test]
 fn synthetic_nonresponding_backend_times_out() {
-    let mut b = StdioBackend::new(vec!["python3".to_owned(), "-u".to_owned(), "-c".to_owned(), "import time; time.sleep(10)".to_owned()]).with_timeout(Duration::from_millis(150));
+    let mut b = StdioBackend::new(vec![
+        "python3".to_owned(),
+        "-u".to_owned(),
+        "-c".to_owned(),
+        "import time; time.sleep(10)".to_owned(),
+    ])
+    .with_timeout(Duration::from_millis(150));
     let f = b.call("browser_snapshot", json!({})).unwrap_err();
-    assert_eq!(f.code,"timeout");
+    assert_eq!(f.code, "timeout");
     b.close();
 }
 
 #[test]
 fn availability_rejects_missing_path_and_attachment_flags() {
     assert_eq!(availability(&[])["status"], "missing_dependency");
-    let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
-    assert_eq!(availability(&[exe.clone(), "--executable-path".to_owned()])["status"], "unsupported");
-    assert_eq!(availability(&[exe.clone(), "--extension".to_owned()])["status"], "unsupported");
-    assert_eq!(availability(&[exe.clone(), "--cdp-endpoint=http://127.0.0.1:1".to_owned()])["status"], "unsupported");
-    assert_eq!(availability(&[exe, "--".to_owned(), "--executable-path".to_owned()])["status"], "available");
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        availability(&[exe.clone(), "--executable-path".to_owned()])["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        availability(&[exe.clone(), "--extension".to_owned()])["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        availability(&[exe.clone(), "--cdp-endpoint=http://127.0.0.1:1".to_owned()])["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        availability(&[exe, "--".to_owned(), "--executable-path".to_owned()])["status"],
+        "available"
+    );
 }
 
 #[test]
 fn forwarded_attachment_options_are_rejected() {
-    let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
-    for flag in ["--extension", "--extension=true", "--cdp-endpoint", "--cdp-endpoint=http://127.0.0.1:1"] {
-        assert_eq!(availability(&[exe.clone(), "--".to_owned(), flag.to_owned()])["status"], "unsupported");
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for flag in [
+        "--extension",
+        "--extension=true",
+        "--cdp-endpoint",
+        "--cdp-endpoint=http://127.0.0.1:1",
+    ] {
+        assert_eq!(
+            availability(&[exe.clone(), "--".to_owned(), flag.to_owned()])["status"],
+            "unsupported"
+        );
     }
 }
 
@@ -83,14 +132,25 @@ fn explicit_child_environment_replaces_inheritance() {
     let fixture = format!(
         "import os\nassert os.environ.get('T1_BROWSER_FIXTURE') == 'synthetic'\nassert 'PATH' not in os.environ\n{FIXTURE}"
     );
-    let environment = BTreeMap::from([
-        (OsString::from("T1_BROWSER_FIXTURE"), OsString::from("synthetic")),
-    ]);
-    let backend = StdioBackend::new(vec!["python3".to_owned(), "-u".to_owned(), "-c".to_owned(), fixture])
-        .with_environment(environment)
-        .with_timeout(Duration::from_secs(5));
+    let environment = BTreeMap::from([(
+        OsString::from("T1_BROWSER_FIXTURE"),
+        OsString::from("synthetic"),
+    )]);
+    let backend = StdioBackend::new(vec![
+        "python3".to_owned(),
+        "-u".to_owned(),
+        "-c".to_owned(),
+        fixture,
+    ])
+    .with_environment(environment)
+    .with_timeout(Duration::from_secs(5));
     let mut browser = Browser::with_backend(backend);
-    let result = browser.invoke("browser.click", json!({"tab":2,"ref":"e1","element":"button"})).unwrap();
+    let result = browser
+        .invoke(
+            "browser.click",
+            json!({"tab":2,"ref":"e1","element":"button"}),
+        )
+        .unwrap();
     assert_eq!(result["status"], "ok");
 }
 

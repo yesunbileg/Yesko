@@ -3,36 +3,84 @@
 use super::{q, record, Db, Result, Store, StoreError};
 
 pub(super) enum Action<'a> {
-    Checkpoint, Complete, Plan,
-    Recover { body: &'a str, provenance: &'a str },
-    Review { event: &'a str, owner_alive: bool, kind: &'a str },
-    ResolveJob { job: &'a str },
+    Checkpoint,
+    Complete,
+    Plan,
+    Recover {
+        body: &'a str,
+        provenance: &'a str,
+    },
+    Review {
+        event: &'a str,
+        owner_alive: bool,
+        kind: &'a str,
+    },
+    ResolveJob {
+        job: &'a str,
+    },
 }
 pub(super) struct Prepared<'a> {
-    pub id: &'a str, pub revision: u64, pub now: &'a str,
-    pub action: Action<'a>, pub summary: &'a str, pub next: Option<&'a str>,
-    pub plan: Option<&'a str>, pub evidence: Option<&'a str>,
+    pub id: &'a str,
+    pub revision: u64,
+    pub now: &'a str,
+    pub action: Action<'a>,
+    pub summary: &'a str,
+    pub next: Option<&'a str>,
+    pub plan: Option<&'a str>,
+    pub evidence: Option<&'a str>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvidenceSummary { pub count: u64, pub verified: u64, pub missing: u64, pub changed: u64, pub unverified: u64 }
+pub struct EvidenceSummary {
+    pub count: u64,
+    pub verified: u64,
+    pub missing: u64,
+    pub changed: u64,
+    pub unverified: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MutationReceipt { pub task_id: String, pub revision: u64, pub state: &'static str, pub evidence: Option<EvidenceSummary> }
+pub struct MutationReceipt {
+    pub task_id: String,
+    pub revision: u64,
+    pub state: &'static str,
+    pub evidence: Option<EvidenceSummary>,
+}
 
-fn exists(db: &Db, sql: &str) -> Result<bool> { Ok(db.scalar(sql)?.is_some()) }
+fn exists(db: &Db, sql: &str) -> Result<bool> {
+    Ok(db.scalar(sql)?.is_some())
+}
 fn array(db: &Db, value: &str) -> Result<()> {
-    if db.scalar(&format!("SELECT json_type({})", q(value)))?.as_deref() != Some("array") { return Err(StoreError::InvalidInput); }
+    if db
+        .scalar(&format!("SELECT json_type({})", q(value)))?
+        .as_deref()
+        != Some("array")
+    {
+        return Err(StoreError::InvalidInput);
+    }
     Ok(())
 }
 fn summary(db: &Db, evidence: &str) -> Result<EvidenceSummary> {
     let e = q(evidence);
     let rows = db.query(&format!("SELECT json_array_length({e}),count(CASE WHEN json_extract(value,'$.status')='verified' THEN 1 END),count(CASE WHEN json_extract(value,'$.status')='missing' THEN 1 END),count(CASE WHEN json_extract(value,'$.status')='changed' THEN 1 END),count(CASE WHEN COALESCE(json_extract(value,'$.status'),'') NOT IN ('verified','missing','changed') THEN 1 END) FROM json_each({e})"))?;
     let r = rows.first().ok_or(StoreError::InvalidInput)?;
-    let n = |i: usize| r.get(i).and_then(|v| v.as_deref()).and_then(|s| s.parse::<u64>().ok()).ok_or(StoreError::InvalidInput);
-    Ok(EvidenceSummary { count:n(0)?, verified:n(1)?, missing:n(2)?, changed:n(3)?, unverified:n(4)? })
+    let n = |i: usize| {
+        r.get(i)
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(StoreError::InvalidInput)
+    };
+    Ok(EvidenceSummary {
+        count: n(0)?,
+        verified: n(1)?,
+        missing: n(2)?,
+        changed: n(3)?,
+        unverified: n(4)?,
+    })
 }
 impl Store {
     pub(super) fn mutate_prepared(&mut self, r: Prepared<'_>) -> Result<MutationReceipt> {
-        if r.revision >= i64::MAX as u64 { return Err(StoreError::InvalidInput); }
+        if r.revision >= i64::MAX as u64 {
+            return Err(StoreError::InvalidInput);
+        }
         self.db.txn(|| {
             let db = &self.db;
             let key = q(r.id);

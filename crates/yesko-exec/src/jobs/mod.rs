@@ -1,12 +1,12 @@
 //! Linux durable-job ledger and single-owner supervisor. The command runner
 //! owns spawning, process-identity verification, signalling and output capture.
 //! A runner MUST keep a new child gated until `mark_running` is durable.
-#[path = "native_worker.rs"]
-pub mod native_worker;
-#[path = "native_runtime.rs"]
-pub mod native_runtime;
 #[path = "native_pty.rs"]
 pub mod native_pty;
+#[path = "native_runtime.rs"]
+pub mod native_runtime;
+#[path = "native_worker.rs"]
+pub mod native_worker;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -83,10 +83,16 @@ impl Identity {
 /// Long commands retain the original v1 record encoding. Interactive jobs use
 /// the additive v2 format and deliberately do not participate in deduplication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum JobKind { LongCommand, Interactive }
+pub enum JobKind {
+    LongCommand,
+    Interactive,
+}
 impl JobKind {
     pub fn as_str(self) -> &'static str {
-        match self { Self::LongCommand => "long_command", Self::Interactive => "process" }
+        match self {
+            Self::LongCommand => "long_command",
+            Self::Interactive => "process",
+        }
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,7 +193,11 @@ impl Job {
         let exit = self.exit_code.map(|c| c.to_string()).unwrap_or_default();
         let mut record = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-            if self.kind == JobKind::LongCommand { "ud-job-v1" } else { "ud-job-v2" },
+            if self.kind == JobKind::LongCommand {
+                "ud-job-v1"
+            } else {
+                "ud-job-v2"
+            },
             self.id,
             self.status.as_str(),
             self.fingerprint,
@@ -195,7 +205,9 @@ impl Job {
             process,
             exit
         );
-        if self.kind == JobKind::Interactive { record.push_str("process\n"); }
+        if self.kind == JobKind::Interactive {
+            record.push_str("process\n");
+        }
         record
     }
     fn decode(s: &str) -> io::Result<Self> {
@@ -380,7 +392,12 @@ impl Supervisor {
     pub fn reserve_interactive(&mut self) -> io::Result<Reservation> {
         self.reserve_kind(JobKind::Interactive, &"0".repeat(64), None)
     }
-    fn reserve_kind(&mut self, kind: JobKind, fingerprint: &str, request_id: Option<&str>) -> io::Result<Reservation> {
+    fn reserve_kind(
+        &mut self,
+        kind: JobKind,
+        fingerprint: &str,
+        request_id: Option<&str>,
+    ) -> io::Result<Reservation> {
         self.check()?;
         if self.recovery_required {
             return Err(invalid("startup recovery required"));
@@ -389,7 +406,9 @@ impl Supervisor {
             return Err(invalid("invalid request identity"));
         }
         for job in self.jobs.values() {
-            if kind != JobKind::LongCommand || job.kind != JobKind::LongCommand { continue; }
+            if kind != JobKind::LongCommand || job.kind != JobKind::LongCommand {
+                continue;
+            }
             let same = job.fingerprint == fingerprint;
             if request_id.is_some() && job.request_id.as_deref() == request_id {
                 if !same {
@@ -532,16 +551,27 @@ impl Supervisor {
             return Err(invalid("startup recovery required"));
         }
         let eligible = |j: &&Job| !j.status.active() && j.identity.is_some();
-        let next = self.jobs.values().filter(eligible).find(|j| {
-            after.is_none_or(|cursor| j.id.as_str() > cursor)
-        }).or_else(|| self.jobs.values().find(eligible));
-        let Some(job) = next.cloned() else { return Ok(None); };
-        let identity = job.identity.ok_or_else(|| invalid("missing cleanup identity"))?;
+        let next = self
+            .jobs
+            .values()
+            .filter(eligible)
+            .find(|j| after.is_none_or(|cursor| j.id.as_str() > cursor))
+            .or_else(|| self.jobs.values().find(eligible));
+        let Some(job) = next.cloned() else {
+            return Ok(None);
+        };
+        let identity = job
+            .identity
+            .ok_or_else(|| invalid("missing cleanup identity"))?;
         let outcome = stop(identity);
         if outcome != Recovery::Retry {
             self.confirm_cleanup(&job.id, identity)?;
         }
-        Ok(Some(RecoveryEvent { job_id: job.id, identity, outcome }))
+        Ok(Some(RecoveryEvent {
+            job_id: job.id,
+            identity,
+            outcome,
+        }))
     }
     /// Startup/shutdown recovery, never a periodic poll on a running supervisor.
     /// Backend must verify boot identity, PID birth and PGID before signalling;
@@ -619,19 +649,28 @@ mod tests {
         s.mark_running(&active, i).unwrap();
         s.mark_running(&terminal, other).unwrap();
         s.finish(&terminal, Status::Failed, None).unwrap();
-        let first = s.retry_terminal_cleanup(None, |seen| {
-            assert_eq!(seen, other);
-            Recovery::Retry
-        }).unwrap().unwrap();
+        let first = s
+            .retry_terminal_cleanup(None, |seen| {
+                assert_eq!(seen, other);
+                Recovery::Retry
+            })
+            .unwrap()
+            .unwrap();
         assert_eq!(first.job_id, terminal);
         assert_eq!(s.job(&active).unwrap().status, Status::Running);
         assert_eq!(s.job(&terminal).unwrap().identity, Some(other));
-        let second = s.retry_terminal_cleanup(Some(&first.job_id), |_| Recovery::Stopped)
-            .unwrap().unwrap();
+        let second = s
+            .retry_terminal_cleanup(Some(&first.job_id), |_| Recovery::Stopped)
+            .unwrap()
+            .unwrap();
         assert_eq!(second.job_id, terminal);
         assert_eq!(s.job(&terminal).unwrap().identity, None);
         assert_eq!(s.job(&active).unwrap().identity, Some(i));
-        assert_eq!(s.retry_terminal_cleanup(None, |_| panic!("active identity signalled")).unwrap(), None);
+        assert_eq!(
+            s.retry_terminal_cleanup(None, |_| panic!("active identity signalled"))
+                .unwrap(),
+            None
+        );
     }
     #[test]
     fn request_is_idempotent_across_restart_and_conflicts_are_rejected() {

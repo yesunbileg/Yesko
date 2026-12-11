@@ -32,15 +32,29 @@ fn invalid_input_never_submits() {
     for turn in [
         request(" "),
         request("a\0b"),
-        Turn { timeout_s: 0, ..request("hi") },
-        Turn { timeout_s: 3601, ..request("hi") },
-        Turn { previous_response_id: Some("resp_fixture"), ..request("hi") },
-        Turn { previous_response_id: Some("legacy-uuid"), store: true, ..request("hi") },
+        Turn {
+            timeout_s: 0,
+            ..request("hi")
+        },
+        Turn {
+            timeout_s: 3601,
+            ..request("hi")
+        },
+        Turn {
+            previous_response_id: Some("resp_fixture"),
+            ..request("hi")
+        },
+        Turn {
+            previous_response_id: Some("legacy-uuid"),
+            store: true,
+            ..request("hi")
+        },
     ] {
         let error = execute(turn, |_, _| {
             calls.set(calls.get() + 1);
             unreachable!()
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert_eq!(error.kind, FaultKind::InvalidParams);
         assert_eq!(error.submission, Submission::NotAttempted);
     }
@@ -51,21 +65,30 @@ fn invalid_input_never_submits() {
 fn public_api_payload_and_final_text() {
     let result = execute(request("hi"), |body, timeout| {
         assert_eq!(timeout, Duration::from_secs(30));
-        assert_eq!(body, &json!({"model":"fixture-model", "input":"hi", "stream":false,"store":false}));
+        assert_eq!(
+            body,
+            &json!({"model":"fixture-model", "input":"hi", "stream":false,"store":false})
+        );
         Ok((200, completed()))
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(result.response_id, "resp_fixture");
     assert_eq!(result.text, "first\nsecond");
 }
 
 #[test]
 fn continuation_requires_explicit_storage() {
-    let turn = Turn { previous_response_id: Some("resp_prior"), store: true, ..request("next") };
+    let turn = Turn {
+        previous_response_id: Some("resp_prior"),
+        store: true,
+        ..request("next")
+    };
     execute(turn, |body, _| {
         assert_eq!(body["previous_response_id"], "resp_prior");
         assert_eq!(body["store"], true);
         Ok((200, completed()))
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -74,7 +97,8 @@ fn ambiguous_transport_failure_never_replays() {
     let error = execute(request("hi"), |_, _| {
         calls.set(calls.get() + 1);
         Err(FaultKind::Timeout)
-    }).unwrap_err();
+    })
+    .unwrap_err();
     assert_eq!(calls.get(), 1);
     assert_eq!(error.submission, Submission::Unknown);
     assert_eq!(error.kind, FaultKind::Timeout);
@@ -82,12 +106,19 @@ fn ambiguous_transport_failure_never_replays() {
 
 #[test]
 fn errors_are_redacted_and_never_replayed() {
-    for (status, expected) in [(401, FaultKind::AuthenticationRequired), (403, FaultKind::PermissionDenied), (429, FaultKind::RateLimited), (500, FaultKind::RemoteError), (302, FaultKind::RemoteError)] {
+    for (status, expected) in [
+        (401, FaultKind::AuthenticationRequired),
+        (403, FaultKind::PermissionDenied),
+        (429, FaultKind::RateLimited),
+        (500, FaultKind::RemoteError),
+        (302, FaultKind::RemoteError),
+    ] {
         let calls = Cell::new(0);
         let error = execute(request("hi"), |_, _| {
             calls.set(calls.get() + 1);
             Ok((status, b"fixture-sensitive-response".to_vec()))
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert_eq!(calls.get(), 1);
         assert_eq!(error.kind, expected);
         assert_eq!(error.submission, Submission::Unknown);
@@ -110,11 +141,27 @@ fn malformed_or_incomplete_output_is_not_success() {
 #[test]
 fn output_and_input_limits() {
     let long = "x".repeat(MAX_PROMPT + 1);
-    assert_eq!(execute(request(&long), |_, _| unreachable!()).unwrap_err().kind, FaultKind::InvalidParams);
-    assert_eq!(execute(request("hi"), |_, _| Ok((200, vec![b'x'; MAX_RESPONSE + 1]))).unwrap_err().kind, FaultKind::OutputLimit);
+    assert_eq!(
+        execute(request(&long), |_, _| unreachable!())
+            .unwrap_err()
+            .kind,
+        FaultKind::InvalidParams
+    );
+    assert_eq!(
+        execute(request("hi"), |_, _| Ok((
+            200,
+            vec![b'x'; MAX_RESPONSE + 1]
+        )))
+        .unwrap_err()
+        .kind,
+        FaultKind::OutputLimit
+    );
 }
 
 #[test]
 fn invalid_key_is_redacted() {
-    assert_eq!(Provider::new("bad\nsecret").err().unwrap().kind, FaultKind::AuthenticationRequired);
+    assert_eq!(
+        Provider::new("bad\nsecret").err().unwrap().kind,
+        FaultKind::AuthenticationRequired
+    );
 }

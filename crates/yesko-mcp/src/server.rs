@@ -29,11 +29,15 @@ impl ServerConfig {
 }
 
 fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
-    let canon_root = root.canonicalize().map_err(|_| ToolFailure::PermissionRequired)?;
+    let canon_root = root
+        .canonicalize()
+        .map_err(|_| ToolFailure::PermissionRequired)?;
     let canon_target = if target.exists() {
         target.canonicalize().map_err(|_| ToolFailure::Backend)?
     } else if let Some(parent) = target.parent() {
-        let cp = parent.canonicalize().map_err(|_| ToolFailure::PermissionRequired)?;
+        let cp = parent
+            .canonicalize()
+            .map_err(|_| ToolFailure::PermissionRequired)?;
         let name = target.file_name().ok_or(ToolFailure::InvalidArguments)?;
         cp.join(name)
     } else {
@@ -66,7 +70,8 @@ fn descriptor_for(name: &str, read_only: bool, destructive: bool) -> Value {
             "properties": {"timezone": {"type": "string", "minLength": 1, "maxLength": 128}},
             "additionalProperties": false
         }),
-        _ => tools().get(name)
+        _ => tools()
+            .get(name)
             .and_then(|t| t.get("inputSchema"))
             .cloned()
             .expect("all registered tools must have a schema"),
@@ -87,16 +92,30 @@ fn descriptor_for(name: &str, read_only: bool, destructive: bool) -> Value {
 fn validate_server_tool(name: &str, args: &Value) -> Result<(), ToolFailure> {
     match name {
         "machine_status" if args.as_object().is_some_and(|v| v.is_empty()) => Ok(()),
-        "read_file" if args.as_object().is_some_and(|v| {
-            v.len() == 1 && v.get("path").and_then(Value::as_str)
-                .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
-        }) => Ok(()),
-        "codex_usage" if args.as_object().is_some_and(|v| {
-            v.is_empty() || v.len() == 1 && v.get("timezone")
-                .and_then(Value::as_str).is_some_and(|tz| !tz.is_empty() && tz.len() <= 128)
-        }) => Ok(()),
+        "read_file"
+            if args.as_object().is_some_and(|v| {
+                v.len() == 1
+                    && v.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
+            }) =>
+        {
+            Ok(())
+        }
+        "codex_usage"
+            if args.as_object().is_some_and(|v| {
+                v.is_empty()
+                    || v.len() == 1
+                        && v.get("timezone")
+                            .and_then(Value::as_str)
+                            .is_some_and(|tz| !tz.is_empty() && tz.len() <= 128)
+            }) =>
+        {
+            Ok(())
+        }
         "machine_status" | "read_file" | "codex_usage" => Err(ToolFailure::InvalidArguments),
-        _ => validate_tool(name, args).map(|_| ())
+        _ => validate_tool(name, args)
+            .map(|_| ())
             .map_err(|_| ToolFailure::InvalidArguments),
     }
 }
@@ -109,11 +128,7 @@ fn register_validated(
     handler: impl Fn(Value, &CallContext) -> Result<Value, ToolFailure> + Send + Sync + 'static,
 ) -> Result<(), &'static str> {
     let desc = descriptor_for(name, read_only, destructive);
-    let tool = Tool::new(
-        desc,
-        move |args| validate_server_tool(name, args),
-        handler,
-    )?;
+    let tool = Tool::new(desc, move |args| validate_server_tool(name, args), handler)?;
     reg.register(tool)
 }
 
@@ -124,15 +139,21 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     // 1. machine_status
     {
         let c = Arc::clone(&cfg);
-        register_validated(&mut reg, "machine_status", true, false, move |_args, ctx| {
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let status = machine_status(c.root.to_string_lossy().into_owned())
-                .map_err(|_| ToolFailure::Backend)?;
-            let val = serde_json::to_value(status).map_err(|_| ToolFailure::Backend)?;
-            Ok(json_text(val))
-        })?;
+        register_validated(
+            &mut reg,
+            "machine_status",
+            true,
+            false,
+            move |_args, ctx| {
+                if ctx.is_cancelled() {
+                    return Err(ToolFailure::Backend);
+                }
+                let status = machine_status(c.root.to_string_lossy().into_owned())
+                    .map_err(|_| ToolFailure::Backend)?;
+                let val = serde_json::to_value(status).map_err(|_| ToolFailure::Backend)?;
+                Ok(json_text(val))
+            },
+        )?;
     }
 
     // 2. list_files
@@ -149,7 +170,11 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
                 c.root.join(raw)
             };
             let confined = check_confined(&c.root, &target)?;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).min(200) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .min(200) as usize;
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let mut entries = Vec::new();
             for entry in fs::read_dir(&confined).map_err(|_| ToolFailure::Backend)? {
@@ -180,8 +205,15 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
-            let raw = args.get("path").and_then(Value::as_str).ok_or(ToolFailure::InvalidArguments)?;
-            let target = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { c.root.join(raw) };
+            let raw = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or(ToolFailure::InvalidArguments)?;
+            let target = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                c.root.join(raw)
+            };
             // Canonicalize against the authorized root before any file handle is
             // opened. A lexical prefix alone is insufficient for ../ and symlinks.
             let confined = check_confined(&c.root, &target)?;
@@ -193,11 +225,14 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
                 }
                 Ok(p.to_path_buf())
             });
-            let cur = vf.current(&confined, 256 * 1024).map_err(|_| ToolFailure::PermissionRequired)?;
+            let cur = vf
+                .current(&confined, 256 * 1024)
+                .map_err(|_| ToolFailure::PermissionRequired)?;
             if cur.metadata.is_none() {
                 return Err(ToolFailure::Backend);
             }
-            let content = std::str::from_utf8(&cur.bytes).map_err(|_| ToolFailure::InvalidArguments)?;
+            let content =
+                std::str::from_utf8(&cur.bytes).map_err(|_| ToolFailure::InvalidArguments)?;
             if content.contains('\0') {
                 return Err(ToolFailure::InvalidArguments);
             }
@@ -218,7 +253,10 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
-            let tz = args.get("timezone").and_then(Value::as_str).unwrap_or("UTC");
+            let tz = args
+                .get("timezone")
+                .and_then(Value::as_str)
+                .unwrap_or("UTC");
             let val = codex_usage::read_usage(codex_usage::DEFAULT_TIMEOUT_S, tz);
             Ok(json_text(val))
         })?;
@@ -245,7 +283,11 @@ pub fn serve_stdio(cfg: ServerConfig) -> io::Result<()> {
     serve(stdin.lock(), &mut out, &reg)
 }
 
-pub fn serve_rw<R: BufRead, W: Write + Send>(reader: R, writer: &mut W, cfg: ServerConfig) -> io::Result<()> {
+pub fn serve_rw<R: BufRead, W: Write + Send>(
+    reader: R,
+    writer: &mut W,
+    cfg: ServerConfig,
+) -> io::Result<()> {
     let reg = build_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     serve(reader, writer, &reg)
 }
@@ -273,16 +315,34 @@ mod tests {
         let mut out = Vec::new();
         let mut req = String::from(INIT);
         req.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n");
-        serve_rw(Cursor::new(req.as_bytes()), &mut out, ServerConfig::new(&root, &root)).unwrap();
+        serve_rw(
+            Cursor::new(req.as_bytes()),
+            &mut out,
+            ServerConfig::new(&root, &root),
+        )
+        .unwrap();
         let txt = String::from_utf8(out).unwrap();
         let listing: Value = serde_json::from_str(txt.lines().last().unwrap()).unwrap();
-        let names: Vec<_> = listing["result"]["tools"].as_array().unwrap()
-            .iter().filter_map(|v| v["name"].as_str()).collect();
+        let names: Vec<_> = listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
         for t in ["machine_status", "list_files", "read_file", "codex_usage"] {
             assert!(names.contains(&t), "missing tool: {t}");
         }
-        for denied in ["write_file", "edit_block", "run_command", "memory_ask", "memory_status"] {
-            assert!(!names.contains(&denied), "read-only server advertised {denied}");
+        for denied in [
+            "write_file",
+            "edit_block",
+            "run_command",
+            "memory_ask",
+            "memory_status",
+        ] {
+            assert!(
+                !names.contains(&denied),
+                "read-only server advertised {denied}"
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -295,7 +355,12 @@ mod tests {
         reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_files\",\"arguments\":{\"path\":\".\"}}}\n");
         reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"/etc/passwd\"}}}\n");
         let mut out = Vec::new();
-        serve_rw(Cursor::new(reqs.as_bytes()), &mut out, ServerConfig::new(&root, &root)).unwrap();
+        serve_rw(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            ServerConfig::new(&root, &root),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("\"hello.txt\""), "output was: {s}");
         assert!(s.contains("\"id\":3"));
@@ -314,11 +379,18 @@ mod tests {
         reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"write_file\",\"arguments\":{\"path\":\"keep.txt\",\"content\":\"changed\"}}}\n");
         let mut out = Vec::new();
         serve_rw(Cursor::new(reqs.as_bytes()), &mut out, cfg).unwrap();
-        let replies: Vec<Value> = String::from_utf8(out).unwrap()
-            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         let listing = replies.iter().find(|v| v["id"] == 2).unwrap();
-        let names: Vec<_> = listing["result"]["tools"].as_array().unwrap()
-            .iter().filter_map(|v| v["name"].as_str()).collect();
+        let names: Vec<_> = listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
         assert!(!names.contains(&"write_file"));
         assert!(!names.contains(&"edit_block"));
         assert!(!names.contains(&"run_command"));

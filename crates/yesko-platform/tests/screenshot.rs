@@ -32,35 +32,84 @@ impl Backend for Fake {
     }
 }
 fn fake(frames: Vec<Result<Vec<u8>, Error>>) -> Fake {
-    Fake { frames: frames.into(), ..Fake::default() }
+    Fake {
+        frames: frames.into(),
+        ..Fake::default()
+    }
 }
 fn scale_arg(args: &[String]) -> Option<f64> {
-    args.windows(2).find(|p| p[0] == "-s").map(|p| p[1].parse().unwrap())
+    args.windows(2)
+        .find(|p| p[0] == "-s")
+        .map(|p| p[1].parse().unwrap())
 }
 fn unlocked_window(visible: bool) -> Window {
-    Window { geometry: rect(10, 20, 1000, 600), stable_id: Some("1800002a".into()), own_scale: 2.0, screen_scale: 2.0, visible, popup_over: false, lock: LockState::Unlocked }
+    Window {
+        geometry: rect(10, 20, 1000, 600),
+        stable_id: Some("1800002a".into()),
+        own_scale: 2.0,
+        screen_scale: 2.0,
+        visible,
+        popup_over: false,
+        lock: LockState::Unlocked,
+    }
 }
 #[test]
 fn region_parsing_and_zoom() {
     assert_eq!(parse_region("-5, -7, 8x9").unwrap(), rect(-5, -7, 8, 9));
-    assert_eq!(parse_region("10,20 300x400").unwrap(), rect(10, 20, 300, 400));
-    for bad in ["", "10,20", "10,20,0x50", "10;20;3x4", "10,20 3 4x5", "10,20,,3x4"] {
+    assert_eq!(
+        parse_region("10,20 300x400").unwrap(),
+        rect(10, 20, 300, 400)
+    );
+    for bad in [
+        "",
+        "10,20",
+        "10,20,0x50",
+        "10;20;3x4",
+        "10,20 3 4x5",
+        "10,20,,3x4",
+    ] {
         assert!(parse_region(bad).is_err(), "{bad}");
     }
-    assert_eq!(clamp_box(0.0, 0.0, 480, 360, rect(-10, -10, 100, 100)).unwrap(), rect(-10, -10, 100, 100));
+    assert_eq!(
+        clamp_box(0.0, 0.0, 480, 360, rect(-10, -10, 100, 100)).unwrap(),
+        rect(-10, -10, 100, 100)
+    );
 }
 #[test]
 fn mixed_dpi_uses_max_intersecting_logical_scale() {
-    let monitors = [(rect(0, 0, 1920, 1080), 1.0), (rect(1920, 0, 1920, 1080), 2.0)];
-    assert_eq!(scale_for_rect(rect(1800, 100, 300, 100), &monitors).unwrap(), 2.0);
-    assert_eq!(scale_for_rect(rect(100, 100, 300, 100), &monitors).unwrap(), 1.0);
-    assert_eq!(scale_for_rect(rect(-100, -100, 20, 20), &monitors).unwrap(), 1.0);
+    let monitors = [
+        (rect(0, 0, 1920, 1080), 1.0),
+        (rect(1920, 0, 1920, 1080), 2.0),
+    ];
+    assert_eq!(
+        scale_for_rect(rect(1800, 100, 300, 100), &monitors).unwrap(),
+        2.0
+    );
+    assert_eq!(
+        scale_for_rect(rect(100, 100, 300, 100), &monitors).unwrap(),
+        1.0
+    );
+    assert_eq!(
+        scale_for_rect(rect(-100, -100, 20, 20), &monitors).unwrap(),
+        1.0
+    );
 }
 #[test]
 fn header_bounds_and_format() {
-    assert_eq!(image_size(&png(320, 240, 24)).unwrap(), (Format::Png, 320, 240));
-    assert_eq!(image_size(&jpeg(320, 240, 15)).unwrap(), (Format::Jpeg, 320, 240));
-    for bad in [b"\x89PNG\r\n\x1a\n".to_vec(), png(0, 2, 24), png(u32::MAX, u32::MAX, 24), vec![0xff, 0xd8, 0xff, 0xc0, 0, 40, 8, 0, 2, 0, 2]] {
+    assert_eq!(
+        image_size(&png(320, 240, 24)).unwrap(),
+        (Format::Png, 320, 240)
+    );
+    assert_eq!(
+        image_size(&jpeg(320, 240, 15)).unwrap(),
+        (Format::Jpeg, 320, 240)
+    );
+    for bad in [
+        b"\x89PNG\r\n\x1a\n".to_vec(),
+        png(0, 2, 24),
+        png(u32::MAX, u32::MAX, 24),
+        vec![0xff, 0xd8, 0xff, 0xc0, 0, 40, 8, 0, 2, 0, 2],
+    ] {
         assert!(image_size(&bad).is_err());
     }
 }
@@ -71,16 +120,40 @@ fn ud_requires_explicit_bounded_target_and_exact_region() {
     assert!(capture_ud(&mut b, &UdTarget::Output("-all".into()), &cancel).is_err());
     assert!(capture_ud(&mut b, &UdTarget::Region(rect(0, 0, 8192, 8192)), &cancel).is_err());
     assert!(b.calls.is_empty());
-    assert_eq!(capture_ud(&mut b, &UdTarget::Region(rect(-5, 0, 100, 100)), &cancel), Err(Error::GeometryMismatch));
-    assert_eq!(b.calls[0], ["-t", "png", "-s", "1", "-l", "1", "-g", "-5,0 100x100", "-"].map(String::from));
+    assert_eq!(
+        capture_ud(&mut b, &UdTarget::Region(rect(-5, 0, 100, 100)), &cancel),
+        Err(Error::GeometryMismatch)
+    );
+    assert_eq!(
+        b.calls[0],
+        ["-t", "png", "-s", "1", "-l", "1", "-g", "-5,0 100x100", "-"].map(String::from)
+    );
 }
 #[test]
 fn region_scale_absolute_and_window_scale_relative() {
     let cancel = AtomicBool::new(false);
-    let opts = Options { max_edge: Some(1568), ..Options::default() };
+    let opts = Options {
+        max_edge: Some(1568),
+        ..Options::default()
+    };
     let mut b = fake(vec![Ok(jpeg(1568, 941, 15)), Ok(jpeg(1568, 941, 15))]);
-    let window = capture_omni(&mut b, &Target::Window(unlocked_window(false)), opts, &cancel).unwrap();
-    let region = capture_omni(&mut b, &Target::Region { geometry: rect(10, 20, 1000, 600), base_scale: 2.0 }, opts, &cancel).unwrap();
+    let window = capture_omni(
+        &mut b,
+        &Target::Window(unlocked_window(false)),
+        opts,
+        &cancel,
+    )
+    .unwrap();
+    let region = capture_omni(
+        &mut b,
+        &Target::Region {
+            geometry: rect(10, 20, 1000, 600),
+            base_scale: 2.0,
+        },
+        opts,
+        &cancel,
+    )
+    .unwrap();
     assert!((scale_arg(&b.calls[0]).unwrap() - 0.784).abs() < 1e-9);
     assert!((scale_arg(&b.calls[1]).unwrap() - 1.568).abs() < 1e-9);
     assert_eq!(window.scale, 1.568);
@@ -92,9 +165,20 @@ fn region_scale_absolute_and_window_scale_relative() {
 #[test]
 fn budget_degrades_quality_before_resolution() {
     let cancel = AtomicBool::new(false);
-    let opts = Options { max_bytes: 100, lossless: true, ..Options::default() };
-    let mut b = fake(vec![Ok(png(100, 100, 101)), Ok(jpeg(100, 100, 101)), Ok(jpeg(100, 100, 90))]);
-    let target = Target::Region { geometry: rect(0, 0, 100, 100), base_scale: 1.0 };
+    let opts = Options {
+        max_bytes: 100,
+        lossless: true,
+        ..Options::default()
+    };
+    let mut b = fake(vec![
+        Ok(png(100, 100, 101)),
+        Ok(jpeg(100, 100, 101)),
+        Ok(jpeg(100, 100, 90)),
+    ]);
+    let target = Target::Region {
+        geometry: rect(0, 0, 100, 100),
+        base_scale: 1.0,
+    };
     let frame = capture_omni(&mut b, &target, opts, &cancel).unwrap();
     assert_eq!(frame.format, Format::Jpeg);
     assert_eq!(frame.scale, 1.0);
@@ -107,21 +191,50 @@ fn no_hidden_screen_fallback_and_no_locked_capture() {
     let mut b = fake(vec![]);
     let mut window = unlocked_window(false);
     window.lock = LockState::Unknown;
-    assert_eq!(capture_omni(&mut b, &Target::Window(window.clone()), Options::default(), &cancel), Err(Error::Refused));
+    assert_eq!(
+        capture_omni(
+            &mut b,
+            &Target::Window(window.clone()),
+            Options::default(),
+            &cancel
+        ),
+        Err(Error::Refused)
+    );
     window.lock = LockState::Unlocked;
     window.stable_id = None;
-    assert_eq!(capture_omni(&mut b, &Target::Window(window), Options::default(), &cancel), Err(Error::Refused));
+    assert_eq!(
+        capture_omni(&mut b, &Target::Window(window), Options::default(), &cancel),
+        Err(Error::Refused)
+    );
     assert!(b.calls.is_empty());
 }
 #[test]
 fn visible_fallback_but_never_hidden_fallback() {
     let cancel = AtomicBool::new(false);
-    let mut b = fake(vec![Err(Error::BackendFailed), Ok(jpeg(2000, 1200, 15)), Err(Error::BackendFailed)]);
-    let f = capture_omni(&mut b, &Target::Window(unlocked_window(true)), Options::default(), &cancel).unwrap();
+    let mut b = fake(vec![
+        Err(Error::BackendFailed),
+        Ok(jpeg(2000, 1200, 15)),
+        Err(Error::BackendFailed),
+    ]);
+    let f = capture_omni(
+        &mut b,
+        &Target::Window(unlocked_window(true)),
+        Options::default(),
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(f.source, Source::Screen);
     assert!(b.calls[0].contains(&"-T".into()));
     assert!(b.calls[1].contains(&"-g".into()));
-    assert_eq!(capture_omni(&mut b, &Target::Window(unlocked_window(false)), Options::default(), &cancel), Err(Error::Refused));
+    assert_eq!(
+        capture_omni(
+            &mut b,
+            &Target::Window(unlocked_window(false)),
+            Options::default(),
+            &cancel
+        ),
+        Err(Error::Refused)
+    );
     assert_eq!(b.calls.len(), 3);
 }
 #[test]
@@ -129,18 +242,35 @@ fn stable_never_certifies_hidden_or_refused_frame() {
     let cancel = AtomicBool::new(false);
     let t = Target::Window(unlocked_window(false));
     let mut b = fake(vec![Ok(jpeg(2000, 1200, 15))]);
-    let hidden = capture_stable(|| capture_omni(&mut b, &t, Options::default(), &cancel), std::time::Duration::ZERO, std::time::Duration::from_millis(100), &cancel).unwrap();
+    let hidden = capture_stable(
+        || capture_omni(&mut b, &t, Options::default(), &cancel),
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(100),
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(hidden.stable, None);
     assert_eq!(b.calls.len(), 1);
     let mut b = fake(vec![Ok(jpeg(2000, 1200, 15)), Err(Error::Refused)]);
     let shown = Target::Window(unlocked_window(true));
-    assert_eq!(capture_stable(|| capture_omni(&mut b, &shown, Options::default(), &cancel), std::time::Duration::ZERO, std::time::Duration::from_millis(100), &cancel), Err(Error::Refused));
+    assert_eq!(
+        capture_stable(
+            || capture_omni(&mut b, &shown, Options::default(), &cancel),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(100),
+            &cancel
+        ),
+        Err(Error::Refused)
+    );
 }
 #[test]
 fn cancellation_precedes_backend() {
     let cancel = AtomicBool::new(true);
     let mut b = Fake::default();
-    assert_eq!(capture_ud(&mut b, &UdTarget::Output("eDP-1".into()), &cancel), Err(Error::Cancelled));
+    assert_eq!(
+        capture_ud(&mut b, &UdTarget::Output("eDP-1".into()), &cancel),
+        Err(Error::Cancelled)
+    );
     assert!(b.calls.is_empty());
 }
 #[test]
@@ -160,53 +290,119 @@ use yesko_platform::screenshot::snapshot::*;
 fn state() -> Snapshot {
     Snapshot {
         monitors: vec![
-            Monitor { id: 1, name: "eDP-1".into(), rect: rect(0, 0, 1000, 800), scale: 1.0, focused: true, workspaces: vec!["1".into(), "special:notes".into()] },
-            Monitor { id: 2, name: "DP-1".into(), rect: rect(1000, 0, 1000, 800), scale: 2.0, focused: false, workspaces: vec!["2".into()] },
+            Monitor {
+                id: 1,
+                name: "eDP-1".into(),
+                rect: rect(0, 0, 1000, 800),
+                scale: 1.0,
+                focused: true,
+                workspaces: vec!["1".into(), "special:notes".into()],
+            },
+            Monitor {
+                id: 2,
+                name: "DP-1".into(),
+                rect: rect(1000, 0, 1000, 800),
+                scale: 2.0,
+                focused: false,
+                workspaces: vec!["2".into()],
+            },
         ],
-        clients: vec![Client { address: "0x1".into(), stable_id: Some("123".into()), rect: rect(900, 0, 200, 100), monitor: 1, workspace: "special:notes".into(), hidden: false, floating: false, pinned: false, fullscreen: false, accepts_input: true, xwayland: false, mapped: true }],
-        active: Some("0x1".into()), lock: LockState::Unlocked,
+        clients: vec![Client {
+            address: "0x1".into(),
+            stable_id: Some("123".into()),
+            rect: rect(900, 0, 200, 100),
+            monitor: 1,
+            workspace: "special:notes".into(),
+            hidden: false,
+            floating: false,
+            pinned: false,
+            fullscreen: false,
+            accepts_input: true,
+            xwayland: false,
+            mapped: true,
+        }],
+        active: Some("0x1".into()),
+        lock: LockState::Unlocked,
     }
 }
 #[test]
 fn snapshot_resolves_targets_and_distinct_scales() {
     let s = state();
     assert!(matches!(s.target("", "").unwrap(), Target::Monitor { name, .. } if name == "eDP-1"));
-    assert!(matches!(s.target("", "900,0 200x100").unwrap(), Target::Region { base_scale, .. } if base_scale == 2.0));
-    assert!(matches!(s.target("active", "").unwrap(), Target::Window(w) if w.visible && w.own_scale == 1.0 && w.screen_scale == 2.0));
+    assert!(
+        matches!(s.target("", "900,0 200x100").unwrap(), Target::Region { base_scale, .. } if base_scale == 2.0)
+    );
+    assert!(
+        matches!(s.target("active", "").unwrap(), Target::Window(w) if w.visible && w.own_scale == 1.0 && w.screen_scale == 2.0)
+    );
     assert!(matches!(s.target("absent", ""), Err(Error::Refused)));
-    assert!(matches!(s.target("active", "0,0 10x10"), Err(Error::InvalidTarget)));
+    assert!(matches!(
+        s.target("active", "0,0 10x10"),
+        Err(Error::InvalidTarget)
+    ));
 }
 #[test]
 fn snapshot_hidden_reasons_and_zoom() {
     let mut s = state();
-    assert_eq!(s.zoom_region(1500.0, 400.0, "", "").unwrap(), rect(1260, 220, 480, 360));
-    assert_eq!(s.zoom_region(-100.0, -100.0, "", "").unwrap(), rect(0, 0, 480, 360));
-    assert_eq!(s.zoom_region(950.0, 20.0, "", "active").unwrap(), s.clients[0].rect);
+    assert_eq!(
+        s.zoom_region(1500.0, 400.0, "", "").unwrap(),
+        rect(1260, 220, 480, 360)
+    );
+    assert_eq!(
+        s.zoom_region(-100.0, -100.0, "", "").unwrap(),
+        rect(0, 0, 480, 360)
+    );
+    assert_eq!(
+        s.zoom_region(950.0, 20.0, "", "active").unwrap(),
+        s.clients[0].rect
+    );
     s.clients[0].rect = rect(1100, 0, 100, 100);
-    assert_eq!(s.hidden_reason(&s.clients[0]), Some(HiddenReason::OffMonitor));
-    assert_eq!(s.zoom_region(1100.0, 0.0, "", "active"), Err(Error::Refused));
+    assert_eq!(
+        s.hidden_reason(&s.clients[0]),
+        Some(HiddenReason::OffMonitor)
+    );
+    assert_eq!(
+        s.zoom_region(1100.0, 0.0, "", "active"),
+        Err(Error::Refused)
+    );
     s.clients[0].floating = true;
     assert_eq!(s.hidden_reason(&s.clients[0]), None);
     s.clients[0].rect = rect(2200, 0, 100, 100);
-    assert_eq!(s.hidden_reason(&s.clients[0]), Some(HiddenReason::OffLayout));
+    assert_eq!(
+        s.hidden_reason(&s.clients[0]),
+        Some(HiddenReason::OffLayout)
+    );
     s.clients[0].rect = rect(900, 0, 200, 100);
     s.clients[0].hidden = true;
     assert_eq!(s.hidden_reason(&s.clients[0]), Some(HiddenReason::Group));
     s.clients[0].workspace = "hidden".into();
-    assert_eq!(s.hidden_reason(&s.clients[0]), Some(HiddenReason::Workspace));
+    assert_eq!(
+        s.hidden_reason(&s.clients[0]),
+        Some(HiddenReason::Workspace)
+    );
 }
 #[test]
 fn snapshot_fullscreen_and_xwayland_popup() {
     let mut s = state();
     s.clients[0].xwayland = true;
     let mut other = s.clients[0].clone();
-    other.address = "0x2".into(); other.fullscreen = true;
+    other.address = "0x2".into();
+    other.fullscreen = true;
     s.clients.push(other);
     s.clients[0].accepts_input = false;
-    assert_eq!(s.hidden_reason(&s.clients[0]), Some(HiddenReason::Fullscreen));
+    assert_eq!(
+        s.hidden_reason(&s.clients[0]),
+        Some(HiddenReason::Fullscreen)
+    );
     s.clients[0].accepts_input = true;
     let mut b = fake(vec![Ok(jpeg(400, 200, 15))]);
-    let result = capture_omni(&mut b, &s.target("active", "").unwrap(), Options::default(), &AtomicBool::new(false)).unwrap();
+    let result = capture_omni(
+        &mut b,
+        &s.target("active", "").unwrap(),
+        Options::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(result.source, Source::Screen);
     assert!(b.calls[0].contains(&"-g".into()));
 }
@@ -219,18 +415,41 @@ fn hidden_animation_retries_with_fresh_snapshot_and_pinned_address() {
     refreshed.active = Some("different".into());
     let mut states = VecDeque::from([s, refreshed]);
     let mut b = fake(vec![Ok(jpeg(50, 50, 15)), Ok(jpeg(300, 100, 15))]);
-    let f = capture_snapshot(&mut b, || states.pop_front().ok_or(Error::Refused), "active", "", Options::default(), &AtomicBool::new(false)).unwrap();
+    let f = capture_snapshot(
+        &mut b,
+        || states.pop_front().ok_or(Error::Refused),
+        "active",
+        "",
+        Options::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(f.image, (300, 100));
     assert!(!f.visible);
-    assert!(b.calls.iter().all(|args| args.contains(&"-T".into()) && args.contains(&"123".into())));
+    assert!(b
+        .calls
+        .iter()
+        .all(|args| args.contains(&"-T".into()) && args.contains(&"123".into())));
 }
 #[test]
 fn retry_refuses_newly_locked_session() {
-    let mut s = state(); s.clients[0].hidden = true;
-    let mut locked = s.clone(); locked.lock = LockState::Locked;
+    let mut s = state();
+    s.clients[0].hidden = true;
+    let mut locked = s.clone();
+    locked.lock = LockState::Locked;
     let mut states = VecDeque::from([s, locked]);
     let mut b = fake(vec![Ok(jpeg(50, 50, 15))]);
-    assert_eq!(capture_snapshot(&mut b, || states.pop_front().ok_or(Error::Refused), "active", "", Options::default(), &AtomicBool::new(false)), Err(Error::Refused));
+    assert_eq!(
+        capture_snapshot(
+            &mut b,
+            || states.pop_front().ok_or(Error::Refused),
+            "active",
+            "",
+            Options::default(),
+            &AtomicBool::new(false)
+        ),
+        Err(Error::Refused)
+    );
     assert_eq!(b.calls.len(), 1);
 }
 
@@ -242,7 +461,17 @@ fn retry_refuses_reused_window_address() {
     replacement.clients[0].stable_id = Some("456".into());
     let mut states = VecDeque::from([s, replacement]);
     let mut b = fake(vec![Ok(jpeg(50, 50, 15))]);
-    assert_eq!(capture_snapshot(&mut b, || states.pop_front().ok_or(Error::Refused), "active", "", Options::default(), &AtomicBool::new(false)), Err(Error::Refused));
+    assert_eq!(
+        capture_snapshot(
+            &mut b,
+            || states.pop_front().ok_or(Error::Refused),
+            "active",
+            "",
+            Options::default(),
+            &AtomicBool::new(false)
+        ),
+        Err(Error::Refused)
+    );
     assert_eq!(b.calls.len(), 1);
 }
 
@@ -251,6 +480,16 @@ fn snapshot_refuses_duplicate_window_address() {
     let mut s = state();
     s.clients.push(s.clients[0].clone());
     let mut b = fake(vec![]);
-    assert_eq!(capture_snapshot(&mut b, || Ok(s.clone()), "active", "", Options::default(), &AtomicBool::new(false)), Err(Error::Refused));
+    assert_eq!(
+        capture_snapshot(
+            &mut b,
+            || Ok(s.clone()),
+            "active",
+            "",
+            Options::default(),
+            &AtomicBool::new(false)
+        ),
+        Err(Error::Refused)
+    );
     assert!(b.calls.is_empty());
 }

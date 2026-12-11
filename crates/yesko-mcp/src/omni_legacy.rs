@@ -37,7 +37,12 @@ const fn spec(
 ) -> ToolSpec {
     ToolSpec {
         name,
-        annotations: Annotations { title, read_only_hint, destructive_hint, open_world_hint },
+        annotations: Annotations {
+            title,
+            read_only_hint,
+            destructive_hint,
+            open_world_hint,
+        },
         structured_output,
     }
 }
@@ -45,33 +50,112 @@ const fn spec(
 use StructuredOutput::{Disabled, Enabled, Infer};
 
 const OBSERVE: &[ToolSpec] = &[
-    spec("codex_usage", "Codex account usage", true, Some(false), Some(true), Disabled),
+    spec(
+        "codex_usage",
+        "Codex account usage",
+        true,
+        Some(false),
+        Some(true),
+        Disabled,
+    ),
     spec("desktop", "Desktop state", true, None, Some(false), Enabled),
-    spec("screenshot", "Screenshot", true, None, Some(false), Disabled),
-    spec("zoom", "Zoom in on a point", true, None, Some(false), Disabled),
+    spec(
+        "screenshot",
+        "Screenshot",
+        true,
+        None,
+        Some(false),
+        Disabled,
+    ),
+    spec(
+        "zoom",
+        "Zoom in on a point",
+        true,
+        None,
+        Some(false),
+        Disabled,
+    ),
     spec("ui", "Read app controls", true, None, Some(false), Enabled),
-    spec("marks", "Number app controls", true, None, Some(false), Enabled),
+    spec(
+        "marks",
+        "Number app controls",
+        true,
+        None,
+        Some(false),
+        Enabled,
+    ),
     spec("binds", "List keybinds", true, None, Some(false), Enabled),
-    spec("wait_for", "Wait for a desktop event", true, None, Some(false), Enabled),
+    spec(
+        "wait_for",
+        "Wait for a desktop event",
+        true,
+        None,
+        Some(false),
+        Enabled,
+    ),
 ];
 
 const ACT: &[ToolSpec] = &[
-    spec("chatgpt_agent", "ChatGPT Project agent", false, Some(true), Some(true), Disabled),
-    spec("agent", "ChatGPT Project agent (send and wait)", false, Some(true), Some(true), Disabled),
-    spec("opencode", "OpenCode subagent", false, Some(true), Some(true), Disabled),
+    spec(
+        "chatgpt_agent",
+        "ChatGPT Project agent",
+        false,
+        Some(true),
+        Some(true),
+        Disabled,
+    ),
+    spec(
+        "agent",
+        "ChatGPT Project agent (send and wait)",
+        false,
+        Some(true),
+        Some(true),
+        Disabled,
+    ),
+    spec(
+        "opencode",
+        "OpenCode subagent",
+        false,
+        Some(true),
+        Some(true),
+        Disabled,
+    ),
     spec("pointer", "Mouse", false, Some(true), None, Infer),
     spec("keyboard", "Keyboard", false, Some(true), None, Infer),
-    spec("click_ui", "Click a control by name", false, Some(true), None, Infer),
-    spec("hypr", "Windows and workspaces", false, Some(true), None, Infer),
+    spec(
+        "click_ui",
+        "Click a control by name",
+        false,
+        Some(true),
+        None,
+        Infer,
+    ),
+    spec(
+        "hypr",
+        "Windows and workspaces",
+        false,
+        Some(true),
+        None,
+        Infer,
+    ),
     spec("launch", "Launch an app", false, Some(true), None, Infer),
-    spec("sequence", "Run several actions", false, Some(true), None, Infer),
+    spec(
+        "sequence",
+        "Run several actions",
+        false,
+        Some(true),
+        None,
+        Infer,
+    ),
 ];
 
 const CLIPBOARD: ToolSpec = spec("clipboard", "Clipboard", false, Some(true), None, Infer);
 
 /// Same flag parsing as the reference: case insensitive, without trimming.
 pub fn enabled_flag(value: &str) -> bool {
-    ["1", "true", "yes", "on"].iter().any(|flag| value.eq_ignore_ascii_case(flag))
+    ["1", "true", "yes", "on"]
+        .iter()
+        .any(|flag| value.eq_ignore_ascii_case(flag))
 }
 
 const DELEGATION: &str = concat!(
@@ -114,8 +198,14 @@ pub enum WireResult<T> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LegacyResult<T> {
-    Text { text: String, outcome: Outcome },
-    Content { blocks: Vec<ContentBlock>, outcome: Outcome },
+    Text {
+        text: String,
+        outcome: Outcome,
+    },
+    Content {
+        blocks: Vec<ContentBlock>,
+        outcome: Outcome,
+    },
     Structured(T),
 }
 
@@ -150,7 +240,11 @@ pub trait LegacyBackend {
 
     fn schema(&self, name: &str, readonly: bool) -> Option<Self::Schema>;
     fn description(&self, name: &str, readonly: bool) -> Option<String>;
-    fn call(&mut self, name: &str, args: Self::Arguments) -> Result<LegacyResult<Self::Structured>, Self::Error>;
+    fn call(
+        &mut self,
+        name: &str,
+        args: Self::Arguments,
+    ) -> Result<LegacyResult<Self::Structured>, Self::Error>;
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -191,9 +285,15 @@ impl<S> LegacyApp<S> {
         readonly: bool,
         clipboard: bool,
     ) -> Result<Self, BuildError> {
-        Self::build_inner(backend, name, version, base_instructions, readonly, clipboard, |name, mode| {
-            backend.description(name, mode)
-        })
+        Self::build_inner(
+            backend,
+            name,
+            version,
+            base_instructions,
+            readonly,
+            clipboard,
+            |name, mode| backend.description(name, mode),
+        )
     }
 
     /// Snapshot-backed help for native tools, retaining backend schemas and
@@ -205,8 +305,13 @@ impl<S> LegacyApp<S> {
         profile: &profile::LegacyProfile<'_>,
     ) -> Result<Self, BuildError> {
         Self::build_inner(
-            backend, name, version, &profile.base_instructions(), profile.readonly,
-            profile.clipboard, |name, mode| {
+            backend,
+            name,
+            version,
+            &profile.base_instructions(),
+            profile.readonly,
+            profile.clipboard,
+            |name, mode| {
                 profile::native_description(name, mode)
                     .map(str::to_owned)
                     .or_else(|| backend.description(name, mode))
@@ -234,17 +339,37 @@ impl<S> LegacyApp<S> {
         }
         let mut tools = Vec::with_capacity(specs.len());
         for spec in specs {
-            let schema = backend.schema(spec.name, readonly).ok_or(BuildError::MissingSchema(spec.name))?;
-            let description = description_for(spec.name, readonly).ok_or(BuildError::MissingDescription(spec.name))?;
-            tools.push(RegisteredTool { spec, schema, description });
+            let schema = backend
+                .schema(spec.name, readonly)
+                .ok_or(BuildError::MissingSchema(spec.name))?;
+            let description = description_for(spec.name, readonly)
+                .ok_or(BuildError::MissingDescription(spec.name))?;
+            tools.push(RegisteredTool {
+                spec,
+                schema,
+                description,
+            });
         }
-        Ok(Self { name: name.into(), version: version.into(), instructions, tools })
+        Ok(Self {
+            name: name.into(),
+            version: version.into(),
+            instructions,
+            tools,
+        })
     }
 
-    pub fn name(&self) -> &str { &self.name }
-    pub fn version(&self) -> &str { &self.version }
-    pub fn instructions(&self) -> &str { &self.instructions }
-    pub fn tools(&self) -> &[RegisteredTool<S>] { &self.tools }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+    pub fn instructions(&self) -> &str {
+        &self.instructions
+    }
+    pub fn tools(&self) -> &[RegisteredTool<S>] {
+        &self.tools
+    }
 
     /// Exactly one backend invocation for a registered tool; unknown outcomes
     /// are returned unchanged. An unregistered tool never reaches the backend.
@@ -269,7 +394,10 @@ pub enum ActionObservation {
     DesktopJson(String),
     Screenshot(Vec<ContentBlock>),
     ScreenshotFailed(String),
-    Ui { payload: String, typed_failure: bool },
+    Ui {
+        payload: String,
+        typed_failure: bool,
+    },
 }
 
 /// Compose the action head and observation using the snapshot's `_acted` rules.
@@ -286,11 +414,13 @@ pub fn action_result<T>(
         ActionObservation::DesktopJson(payload) => (vec![ContentBlock::Text(payload)], false),
         ActionObservation::Screenshot(blocks) => (blocks, false),
         ActionObservation::ScreenshotFailed(error) => (
-            vec![ContentBlock::Text(format!("screenshot failed: {error}"))], true,
+            vec![ContentBlock::Text(format!("screenshot failed: {error}"))],
+            true,
         ),
-        ActionObservation::Ui { payload, typed_failure } => (
-            vec![ContentBlock::Text(payload)], typed_failure,
-        ),
+        ActionObservation::Ui {
+            payload,
+            typed_failure,
+        } => (vec![ContentBlock::Text(payload)], typed_failure),
     };
     let mut blocks = vec![ContentBlock::Text(text)];
     blocks.append(&mut tail);

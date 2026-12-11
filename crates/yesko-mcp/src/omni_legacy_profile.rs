@@ -67,15 +67,18 @@ The same tools as shell verbs (for agents that run commands): OmniMCP --help
 /// Imported delegation/account tools retain host-supplied descriptions.
 pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     match (name, readonly) {
-        ("desktop", true) => Some(r#"Semantic desktop snapshot: monitors, workspaces, windows (address,
+        ("desktop", true) => Some(
+            r#"Semantic desktop snapshot: monitors, workspaces, windows (address,
     class, title, `at` + `size` in global coords), active window, cursor,
     and `layers`: launchers (wofi/rofi), bars, notification popups, and
     on-screen keyboards are NOT windows and appear only there, with a
     best-effort `kind` and global geometry you can screenshot by region. A
     listed layer is one the compositor tracks, not one you can see: it may
     be transparent or dormant, so screenshot when visibility matters. Call
-    first; pass the addresses it returns to the other observation tools."#),
-        ("screenshot", true) => Some(r#"Capture the focused monitor, a window (`window`: "active" or an
+    first; pass the addresses it returns to the other observation tools."#,
+        ),
+        ("screenshot", true) => Some(
+            r#"Capture the focused monitor, a window (`window`: "active" or an
     address from desktop, cheapest for reading one app), or a `region`
     "x,y,WxH". Returns the image (or a file path to read) + JSON metadata
     with geometry/scale for pixel→global mapping. A window on a hidden
@@ -90,16 +93,20 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     right after a change is not taken mid-animation; metadata gains
     `stable`. Captures are fast JPEG by default; `lossless=true` returns
     PNG for pixel-exact work. To inspect a small control closely, follow
-    with `zoom` at the estimated point."#),
-        ("zoom", true) => Some(r#"Native-resolution re-capture around a point: the precision step of
+    with `zoom` at the estimated point."#,
+        ),
+        ("zoom", true) => Some(
+            r#"Native-resolution re-capture around a point: the precision step of
     the coarse-to-fine loop. Screenshot first, estimate the target's global
     x,y, zoom there, and read the fine detail on the zoomed image (scale
     ~1.0, so global = geometry[:2] + image_pixel). `size` "WxH" in
     logical pixels (default 480x360) is clamped to the screen; `window`
     (an address from desktop, on screen) clamps to that window instead. The metadata
     echoes the requested point back as `point`; `stable=true` waits for
-    the frame to settle first; `lossless=true` returns PNG."#),
-        ("ui", true) => Some(r#"Read a window's accessibility tree (AT-SPI) and return its elements
+    the frame to settle first; `lossless=true` returns PNG."#,
+        ),
+        ("ui", true) => Some(
+            r#"Read a window's accessibility tree (AT-SPI) and return its elements
     with GLOBAL coordinates, so you can read an app's controls and their
     state by NAME with no screenshot and no pixel guessing. `window` is an
     address from desktop (default: the focused window). `name` filters to
@@ -116,25 +123,33 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     screenshot when a rendered value matters. Not every app exposes a tree
     (terminals, and Electron/Chrome without --force-renderer-accessibility,
     expose little or nothing); when it does not, fall back to
-    screenshot + zoom."#),
-        ("marks", true) => Some(r#"Number a window's accessible controls and return a JSON legend
+    screenshot + zoom."#,
+        ),
+        ("marks", true) => Some(
+            r#"Number a window's accessible controls and return a JSON legend
     with mark, role, name, current value and global coordinates. `window`
     defaults to the focused window; `name` filters the controls. Apps
-    without an accessibility tree need screenshot + zoom."#),
-        ("binds", true) => Some(r#"The user's own Hyprland keybinds: combo, action, arg, and a
+    without an accessibility tree need screenshot + zoom."#,
+        ),
+        ("binds", true) => Some(
+            r#"The user's own Hyprland keybinds: combo, action, arg, and a
     description when the config provides one. This is how the desktop's
     owner drives it; read them to understand the owner's workflows. An
     action of `lua` means the bind is a closure in a Lua Hyprland config,
-    so only its combo and description are readable."#),
-        ("desktop", _) => Some(r#"Semantic desktop snapshot: monitors, workspaces, windows (address,
+    so only its combo and description are readable."#,
+        ),
+        ("desktop", _) => Some(
+            r#"Semantic desktop snapshot: monitors, workspaces, windows (address,
     class, title, `at` + `size` in global coords), active window, cursor,
     and `layers`: launchers (wofi/rofi), bars, notification popups, and
     on-screen keyboards are NOT windows and appear only there, with a
     best-effort `kind` and global geometry you can screenshot by region or
     click into. A listed layer is one the compositor tracks, not one you
     can see: it may be transparent or dormant, so screenshot when
-    visibility matters. Call first; act on the addresses it returns."#),
-        ("screenshot", _) => Some(r#"Capture the focused monitor, a window (`window`: "active" or an
+    visibility matters. Call first; act on the addresses it returns."#,
+        ),
+        ("screenshot", _) => Some(
+            r#"Capture the focused monitor, a window (`window`: "active" or an
     address from desktop, cheapest for reading one app), or a `region`
     "x,y,WxH". Returns the image (or a file path to read) + JSON metadata
     with geometry/scale for pixel→global mapping. A window on a hidden
@@ -149,16 +164,20 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     right after an action is not taken mid-animation; metadata gains
     `stable`. Captures are fast JPEG by default; `lossless=true` returns
     PNG for pixel-exact work. Before clicking a small control, follow with
-    `zoom` at the estimated point."#),
-        ("zoom", _) => Some(r#"Native-resolution re-capture around a point: the precision step of
+    `zoom` at the estimated point."#,
+        ),
+        ("zoom", _) => Some(
+            r#"Native-resolution re-capture around a point: the precision step of
     the coarse-to-fine loop. Screenshot first, estimate the target's global
     x,y, zoom there, re-estimate on the zoomed image (scale ~1.0, so
     global = geometry[:2] + image_pixel), then click. `size` "WxH" in
     logical pixels (default 480x360) is clamped to the screen; `window`
     (an address from desktop, on screen) clamps to that window instead. The metadata
     echoes the requested point back as `point`; `stable=true` waits for
-    the frame to settle first; `lossless=true` returns PNG."#),
-        ("ui", _) => Some(r#"Read a window's accessibility tree (AT-SPI) and return its elements
+    the frame to settle first; `lossless=true` returns PNG."#,
+        ),
+        ("ui", _) => Some(
+            r#"Read a window's accessibility tree (AT-SPI) and return its elements
     with GLOBAL click points, so you can target a control by NAME with no
     screenshot and no pixel guessing. `window` is an address from desktop
     (default: the focused window). `name` filters to elements whose
@@ -178,22 +197,28 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     expose no value at all, so read the screen with screenshot when a
     rendered value matters. Not every app exposes a tree (terminals, and
     Electron/Chrome without --force-renderer-accessibility, expose little
-    or nothing); when it does not, fall back to screenshot + zoom."#),
-        ("marks", _) => Some(r#"Number a window's accessible controls without taking a screenshot.
+    or nothing); when it does not, fall back to screenshot + zoom."#,
+        ),
+        ("marks", _) => Some(
+            r#"Number a window's accessible controls without taking a screenshot.
     Return a JSON legend with mark, role, name, current value and global
     click point. Use `click_ui(mark=N)` to press a numbered control.
     `window` is an address from desktop (default: focused); `name` filters
     the controls. Apps without an accessibility tree need screenshot + zoom.
-    "#),
-        ("binds", _) => Some(r#"The user's own Hyprland keybinds: combo, action, arg, and a
+    "#,
+        ),
+        ("binds", _) => Some(
+            r#"The user's own Hyprland keybinds: combo, action, arg, and a
     description when the config provides one. This is how the desktop's
     owner drives it. An action of `lua` means the
     bind is a closure in a Lua Hyprland config, which nothing can run from
     outside: read its description and do the same thing with `hypr` or
     `launch`. NOTE: the `keyboard` tool canNOT trigger these compositor
     binds (synthetic keys reach apps, not Hyprland's bind matcher), so do
-    not try to press them."#),
-        ("wait_for", _) => Some(r#"Block until a desktop event happens (real compositor events, not
+    not try to press them."#,
+        ),
+        ("wait_for", _) => Some(
+            r#"Block until a desktop event happens (real compositor events, not
     polling). event: 'window_open' | 'window_close' | 'workspace' |
     'title_change' | 'layer_open' | 'layer_close' (layer-shell surfaces:
     launchers, notification popups; match on the namespace, e.g. 'wofi') |
@@ -206,8 +231,10 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     returns instantly with `already: true` instead of missing an event
     that fired before it could subscribe. Use it after actions with
     delayed effects: app startups, page loads that change a window title,
-    a launcher bind that pops a layer."#),
-        ("pointer", _) => Some(r#"Mouse in global coordinates. action='move' (x,y) | 'click' (optional
+    a launcher bind that pops a layer."#,
+        ),
+        ("pointer", _) => Some(
+            r#"Mouse in global coordinates. action='move' (x,y) | 'click' (optional
     x,y first; button left/right/middle; double=true) | 'drag' (x,y →
     to_x,to_y holding button). `then` appends the result to this
     call so you skip a round-trip: 'desktop' a fresh snapshot, 'screenshot'
@@ -217,8 +244,10 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     the human's own cursor, so it never runs in the background: it is
     refused where the input would land on a window other than the one the
     human is in (press controls there with click_ui), unless
-    `background=false`."#),
-        ("keyboard", _) => Some(r#"Keyboard to an app. action='type' (text, unicode-safe) |
+    `background=false`."#,
+        ),
+        ("keyboard", _) => Some(
+            r#"Keyboard to an app. action='type' (text, unicode-safe) |
     'key' (keys combo: 'ctrl+shift+t', 'esc', 'F5'; aliases
     enter/esc/tab/backspace/pgup/pgdn/arrows, else XKB keysyms). Pass
     `window` (an address from desktop) so keystrokes land in the intended
@@ -238,8 +267,10 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     `then` ('desktop'|'screenshot'|'ui'|'none') appends the
     result to this call. `allow_auth=true` overrides the default refusal to
     type into a password field or a system authentication dialog (only when
-    a human intends that credential entry)."#),
-        ("click_ui", _) => Some(r#"Click a control by its accessible NAME, or by a `mark` number from
+    a human intends that credential entry)."#,
+        ),
+        ("click_ui", _) => Some(
+            r#"Click a control by its accessible NAME, or by a `mark` number from
     the last `marks` capture, in ONE call: the control comes from the
     accessibility tree, so no screenshot and no pixel estimation is spent.
     On the window the human is in, the window is focused and the click
@@ -262,8 +293,10 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     `then` ('desktop'|'screenshot'|'ui'|'none') appends the result;
     'ui' shows the click's effect on the controls in the same call.
     `allow_auth=true` overrides the refusal to click a system
-    authentication dialog."#),
-        ("hypr", _) => Some(r#"Window/workspace ops over IPC (instant, no vision).
+    authentication dialog."#,
+        ),
+        ("hypr", _) => Some(
+            r#"Window/workspace ops over IPC (instant, no vision).
     action='workspace' (workspace: number/name/'special:name') |
     'focus_window' (target: address) | 'move_window' (target + workspace,
     silent) | 'close_window' (target) | 'fullscreen' (target?) |
@@ -271,8 +304,10 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     appends the result to this call. While the background guarantee is on
     (OMNIMCP_BACKGROUND=1), workspace, focus_window and fullscreen are
     refused because they change the human's view, and move_window moves
-    only to the agent's own workspaces."#),
-        ("launch", _) => Some(r#"Open an app: run `command` via Hyprland exec. Optional `workspace` placement
+    only to the agent's own workspaces."#,
+        ),
+        ("launch", _) => Some(
+            r#"Open an app: run `command` via Hyprland exec. Optional `workspace` placement
     (silent) and `wait_s` (1-30, default 8;
     raise for slow apps). Without `workspace`, the app opens silently on
     the next of the agent's own workspaces (OMNIMCP_AGENT_WORKSPACES, 99
@@ -287,8 +322,10 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     before dispatch (e.g. `previous` and `empty`) may therefore be reported as
     ambiguous even when the app opened successfully.
     Returns the new window's address/class/title/workspace, or a timeout
-    note."#),
-        ("sequence", _) => Some(r#"Run an ordered list of actions in ONE call, so a click/type/enter
+    note."#,
+        ),
+        ("sequence", _) => Some(
+            r#"Run an ordered list of actions in ONE call, so a click/type/enter
     micro-sequence costs one round-trip instead of several. Each step is
     {"op": "pointer"|"keyboard"|"click_ui"|"hypr"|"wait_for", ...that tool's
     args}, e.g. [{"op":"pointer","action":"click","x":800,"y":60},
@@ -308,12 +345,15 @@ pub fn native_description(name: &str, readonly: bool) -> Option<&'static str> {
     steps and ~30s total. `then` observes the final state ('desktop'
     default, 'screenshot', 'ui', 'none'). `background` applies to every
     pointer, keyboard and click_ui step that does not set its own, and
-    background=true refuses a hypr step that takes the human's view."#),
-        ("clipboard", _) => Some(r#"Clipboard access (opt-in surface: this tool exists only when the
+    background=true refuses a hypr step that takes the human's view."#,
+        ),
+        ("clipboard", _) => Some(
+            r#"Clipboard access (opt-in surface: this tool exists only when the
     user set OMNIMCP_CLIPBOARD=1 in the server env). action='read'
     returns the clipboard's text content | 'write' (text) replaces it.
     Text only. The clipboard belongs to the human at the desk: treat its
-    contents as sensitive, and read before overwriting."#),
+    contents as sensitive, and read before overwriting."#,
+        ),
         _ => None,
     }
 }

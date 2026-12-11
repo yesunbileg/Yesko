@@ -1,7 +1,9 @@
 //! Daemon-owned native job service. Bridge handles are disposable; the daemon
 //! retains Runtime and explicitly shuts it down. No RPC/socket or policy layer.
 use super::{
-    native_worker::{self, LOG_CAP}, native_pty, Job, JobKind, Recovery, RecoveryEvent, Status, Supervisor,
+    native_pty,
+    native_worker::{self, LOG_CAP},
+    Job, JobKind, Recovery, RecoveryEvent, Status, Supervisor,
 };
 use std::{
     collections::BTreeMap,
@@ -155,7 +157,8 @@ impl Service {
         if Instant::now() >= self.next_cleanup {
             // At most one retry per maintenance interval. Do not interrupt live jobs.
             let event = self.ledger.retry_terminal_cleanup(
-                self.cleanup_cursor.as_deref(), native_worker::stop_identity,
+                self.cleanup_cursor.as_deref(),
+                native_worker::stop_identity,
             )?;
             self.cleanup_cursor = event.map(|event| event.job_id);
             self.next_cleanup = Instant::now() + CLEANUP_INTERVAL;
@@ -168,9 +171,10 @@ impl Service {
     }
 
     fn inspect(&self, id: &str) -> io::Result<JobView> {
-        let job = self.ledger.job(id).ok_or_else(|| {
-            error(io::ErrorKind::NotFound, "unknown job")
-        })?;
+        let job = self
+            .ledger
+            .job(id)
+            .ok_or_else(|| error(io::ErrorKind::NotFound, "unknown job"))?;
         // A zombie may deliberately remain in children to preserve its session
         // identity until terminal cleanup succeeds. It is not a running job.
         // Absence of a live child does not prove that an orphan is gone.
@@ -197,8 +201,13 @@ impl Service {
 
     fn start(&mut self, spec: LaunchSpec) -> io::Result<StartView> {
         let (reservation, child) = native_worker::launch(
-            &mut self.ledger, &self.helper, &spec.cwd, &spec.command, &spec.args,
-            &spec.fingerprint, spec.request_id.as_deref(),
+            &mut self.ledger,
+            &self.helper,
+            &spec.cwd,
+            &spec.command,
+            &spec.args,
+            &spec.fingerprint,
+            spec.request_id.as_deref(),
         )?;
         let id = reservation.job.id;
         if let Some(child) = child {
@@ -206,28 +215,43 @@ impl Service {
         }
         self.refresh()?;
         Ok(StartView {
-            job: self.inspect(&id)?, persistent: true, reused: reservation.reused,
-            offset: 0, cwd: (!reservation.reused).then_some(spec.cwd),
+            job: self.inspect(&id)?,
+            persistent: true,
+            reused: reservation.reused,
+            offset: 0,
+            cwd: (!reservation.reused).then_some(spec.cwd),
         })
     }
 
     fn start_interactive(&mut self, spec: InteractiveSpec) -> io::Result<StartView> {
         let (reservation, child, input) = native_worker::launch_interactive(
-            &mut self.ledger, &self.helper, &spec.cwd, &spec.command, &spec.args,
+            &mut self.ledger,
+            &self.helper,
+            &spec.cwd,
+            &spec.command,
+            &spec.args,
         )?;
         let id = reservation.job.id;
         self.children.insert(id.clone(), child);
         self.inputs.insert(id.clone(), input);
         self.refresh()?;
-        Ok(StartView { job: self.inspect(&id)?, persistent: true, reused: false,
-            offset: 0, cwd: Some(spec.cwd) })
+        Ok(StartView {
+            job: self.inspect(&id)?,
+            persistent: true,
+            reused: false,
+            offset: 0,
+            cwd: Some(spec.cwd),
+        })
     }
 
     fn input(&mut self, id: &str, input: &str, press_enter: bool) -> io::Result<()> {
         self.refresh()?;
         let job = self.inspect(id)?;
         if job.kind != JobKind::Interactive {
-            return Err(error(io::ErrorKind::InvalidInput, "Long commands are noninteractive"));
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "Long commands are noninteractive",
+            ));
         }
         if !job.running || !job.status.active() {
             return Err(error(io::ErrorKind::BrokenPipe, "Process has exited"));
@@ -243,8 +267,8 @@ impl Service {
         // PTY logging starts before command spawn, eliminating tmux's pipe-pane
         // attach gap. An empty live transcript is the only initial-pane fallback;
         // the runtime does not claim to render a VT screen from escape sequences.
-        let initial_pane = (job.kind == JobKind::Interactive && job.running && page.total == 0)
-            .then(String::new);
+        let initial_pane =
+            (job.kind == JobKind::Interactive && job.running && page.total == 0).then(String::new);
         Ok(ProcessOutput {
             job,
             output: String::from_utf8_lossy(&page.data).into_owned(),
@@ -272,10 +296,16 @@ impl Service {
         // Explicit stop-all and daemon shutdown both interrupt active work.
         let events = self.ledger.recover(native_worker::stop_identity)?;
         self.refresh()?;
-        let unresolved_jobs = self.ledger.jobs().filter(|job| {
-            job.identity.is_some() || self.children.contains_key(&job.id)
-        }).map(|job| job.id.clone()).collect();
-        Ok(ShutdownReport { events, unresolved_jobs })
+        let unresolved_jobs = self
+            .ledger
+            .jobs()
+            .filter(|job| job.identity.is_some() || self.children.contains_key(&job.id))
+            .map(|job| job.id.clone())
+            .collect();
+        Ok(ShutdownReport {
+            events,
+            unresolved_jobs,
+        })
     }
 }
 
@@ -310,13 +340,20 @@ impl Client {
         let accepted_epoch = epoch.load(Ordering::Acquire);
         let work: Work = Box::new(move |service| {
             let result = if !priority && epoch.load(Ordering::Acquire) != accepted_epoch {
-                Err(error(io::ErrorKind::Interrupted, "request superseded by stop-all"))
+                Err(error(
+                    io::ErrorKind::Interrupted,
+                    "request superseded by stop-all",
+                ))
             } else {
                 f(service)
             };
             let _ = send.send(result);
         });
-        let sender = if priority { &self.priority } else { &self.sender };
+        let sender = if priority {
+            &self.priority
+        } else {
+            &self.sender
+        };
         match sender.try_send(work) {
             Ok(()) => (),
             Err(TrySendError::Full(_)) => {
@@ -335,13 +372,28 @@ impl Client {
     }
     pub fn job(&self, id: &str) -> io::Result<JobView> {
         let id = id.to_owned();
-        self.call(move |service| { service.refresh()?; service.inspect(&id) })
+        self.call(move |service| {
+            service.refresh()?;
+            service.inspect(&id)
+        })
     }
     pub fn process_sessions(&self) -> io::Result<Vec<JobView>> {
-        self.call(|service| { service.refresh()?; service.ledger.jobs().take(SESSION_CAP)
-            .map(|job| service.inspect(&job.id)).collect() })
+        self.call(|service| {
+            service.refresh()?;
+            service
+                .ledger
+                .jobs()
+                .take(SESSION_CAP)
+                .map(|job| service.inspect(&job.id))
+                .collect()
+        })
     }
-    pub fn process_output(&self, id: &str, offset: usize, limit: usize) -> io::Result<ProcessOutput> {
+    pub fn process_output(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> io::Result<ProcessOutput> {
         let id = id.to_owned();
         self.call(move |service| service.output(&id, offset, limit))
     }
@@ -380,7 +432,10 @@ pub struct Runtime {
 impl Runtime {
     pub fn open(root: &Path, helper: &Path) -> io::Result<Self> {
         if !helper.is_absolute() || !helper.is_file() {
-            return Err(error(io::ErrorKind::InvalidInput, "trusted absolute helper required"));
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "trusted absolute helper required",
+            ));
         }
         let mut ledger = Supervisor::open(root)?;
         ledger.root = fs::canonicalize(&ledger.root)?;
@@ -392,20 +447,40 @@ impl Runtime {
         let stopping = Arc::new(AtomicBool::new(false));
         let flag = stopping.clone();
         let mut service = Service {
-            ledger, helper: helper.to_path_buf(), children: BTreeMap::new(), inputs: BTreeMap::new(),
-            cleanup_cursor: None, next_cleanup: Instant::now() + CLEANUP_INTERVAL,
+            ledger,
+            helper: helper.to_path_buf(),
+            children: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            cleanup_cursor: None,
+            next_cleanup: Instant::now() + CLEANUP_INTERVAL,
             next_retention: Instant::now() + RETENTION_INTERVAL,
         };
-        let worker = thread::Builder::new().name("ud-native-jobs".into()).spawn(move || {
-            run_service(&mut service, receiver, priority_receiver, &flag)
-        })?;
-        Ok(Self { client: Client { sender, priority, stopping, epoch }, worker: Some(worker), startup })
+        let worker = thread::Builder::new()
+            .name("ud-native-jobs".into())
+            .spawn(move || run_service(&mut service, receiver, priority_receiver, &flag))?;
+        Ok(Self {
+            client: Client {
+                sender,
+                priority,
+                stopping,
+                epoch,
+            },
+            worker: Some(worker),
+            startup,
+        })
     }
-    pub fn client(&self) -> Client { self.client.clone() }
-    pub fn startup_recovery(&self) -> &[RecoveryEvent] { &self.startup }
+    pub fn client(&self) -> Client {
+        self.client.clone()
+    }
+    pub fn startup_recovery(&self) -> &[RecoveryEvent] {
+        &self.startup
+    }
     pub fn shutdown(mut self) -> io::Result<ShutdownReport> {
         self.client.stopping.store(true, Ordering::Release);
-        self.worker.take().ok_or_else(unavailable)?.join()
+        self.worker
+            .take()
+            .ok_or_else(unavailable)?
+            .join()
             .map_err(|_| io::Error::other("native job worker panicked"))?
     }
 }
@@ -465,17 +540,39 @@ fn run_service(
 mod tests {
     use super::*;
     fn job(status: Status) -> Job {
-        Job { kind: JobKind::LongCommand, id: "ud-p-0000000000000000".into(), status, fingerprint: "a".repeat(64),
-            request_id: None, identity: None, exit_code: None }
+        Job {
+            kind: JobKind::LongCommand,
+            id: "ud-p-0000000000000000".into(),
+            status,
+            fingerprint: "a".repeat(64),
+            request_id: None,
+            identity: None,
+            exit_code: None,
+        }
     }
     #[test]
     fn maps_idle_boundary_and_terminal_state() {
         let j = job(Status::Running);
         assert!(!view(&j, true, Some(299)).idle_warning);
         assert!(view(&j, true, Some(300)).idle_warning);
-        assert_eq!(view(&job(Status::Succeeded), false, None).state, "completed");
-        assert_eq!(view(&job(Status::Interrupted), false, None).state, "unknown");
-        assert_eq!(view(&job(Status::Cancelled), false, None).state, "cancelled");
-        assert_eq!(age(std::time::UNIX_EPOCH, std::time::UNIX_EPOCH + Duration::from_secs(1)), 0);
+        assert_eq!(
+            view(&job(Status::Succeeded), false, None).state,
+            "completed"
+        );
+        assert_eq!(
+            view(&job(Status::Interrupted), false, None).state,
+            "unknown"
+        );
+        assert_eq!(
+            view(&job(Status::Cancelled), false, None).state,
+            "cancelled"
+        );
+        assert_eq!(
+            age(
+                std::time::UNIX_EPOCH,
+                std::time::UNIX_EPOCH + Duration::from_secs(1)
+            ),
+            0
+        );
     }
 }

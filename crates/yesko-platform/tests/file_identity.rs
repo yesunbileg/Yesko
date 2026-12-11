@@ -42,11 +42,17 @@ fn bounded_and_revision_page() {
     fs::write(&p, b"abc").unwrap();
     let reader = VerifiedFiles::new(|p| f.policy(p));
     assert_eq!(reader.read_bounded_file(&p, 3).unwrap(), b"abc");
-    assert!(matches!(reader.read_bounded_file(&p, 2), Err(FileError::TooLarge { .. })));
+    assert!(matches!(
+        reader.read_bounded_file(&p, 2),
+        Err(FileError::TooLarge { .. })
+    ));
     let page = reader.read_revision_page(&p, 1, 1).unwrap();
     assert_eq!(page.text, "b");
     assert_eq!(page.next, Some(2));
-    assert_eq!(page.revision, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(
+        page.revision,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
     assert_eq!(reader.read_revision_page(&p, 99, 1).unwrap().next, None);
     assert_eq!(reader.get_info(&p).unwrap().size_bytes, Some(3));
     assert_eq!(reader.get_info(&f.0).unwrap().size_bytes, None);
@@ -62,10 +68,22 @@ fn rejects_symlink_socket_and_directory() {
     let socket = f.path("socket");
     let _listener = UnixListener::bind(&socket).unwrap();
     let reader = VerifiedFiles::new(|p| f.policy(p));
-    assert!(matches!(reader.read_bounded_file(&link, 10), Err(FileError::Symlink)));
-    assert!(matches!(reader.read_bounded_file(&socket, 10), Err(FileError::Unsupported)));
-    assert!(matches!(reader.read_bounded_file(&f.0, 10), Err(FileError::Unsupported)));
-    assert!(matches!(reader.read_bounded_file(&f.path("missing"), 10), Err(FileError::NotFound)));
+    assert!(matches!(
+        reader.read_bounded_file(&link, 10),
+        Err(FileError::Symlink)
+    ));
+    assert!(matches!(
+        reader.read_bounded_file(&socket, 10),
+        Err(FileError::Unsupported)
+    ));
+    assert!(matches!(
+        reader.read_bounded_file(&f.0, 10),
+        Err(FileError::Unsupported)
+    ));
+    assert!(matches!(
+        reader.read_bounded_file(&f.path("missing"), 10),
+        Err(FileError::NotFound)
+    ));
 }
 
 #[test]
@@ -79,9 +97,14 @@ fn range_and_batch_contracts() {
     fs::write(&small, b"x").unwrap();
     let reader = VerifiedFiles::new(|p| f.policy(p));
     let page = reader.read_text_range(&p, -1, 100, 10).unwrap();
-    assert_eq!((page.offset, page.total_lines, page.text.as_str()), (1, 2, "b\n"));
+    assert_eq!(
+        (page.offset, page.total_lines, page.text.as_str()),
+        (1, 2, "b\n")
+    );
     assert_eq!(page.next_offset, None);
-    let batch = reader.read_multiple_files(&[p.clone(), binary, p, small], 6).unwrap();
+    let batch = reader
+        .read_multiple_files(&[p.clone(), binary, p, small], 6)
+        .unwrap();
     assert_eq!(batch.total_bytes, 6);
     assert!(batch.results[0].result.is_ok());
     assert!(batch.results[1].result.is_err());
@@ -105,7 +128,10 @@ fn replacement_during_policy_recheck_is_rejected() {
         }
         f.policy(candidate)
     });
-    assert!(matches!(reader.read_bounded_file(&p, 100), Err(FileError::StaleRevision)));
+    assert!(matches!(
+        reader.read_bounded_file(&p, 100),
+        Err(FileError::StaleRevision)
+    ));
 }
 
 #[test]
@@ -122,7 +148,10 @@ fn mutation_at_final_policy_check_is_rejected() {
         }
         f.policy(candidate)
     });
-    assert!(matches!(reader.read_revision_page(&p, 0, 1), Err(FileError::StaleRevision)));
+    assert!(matches!(
+        reader.read_revision_page(&p, 0, 1),
+        Err(FileError::StaleRevision)
+    ));
 }
 
 #[test]
@@ -131,8 +160,14 @@ fn rejects_escape_and_device() {
     let link = f.path("parent");
     symlink("/dev", &link).unwrap();
     let reader = VerifiedFiles::new(|p| f.policy(p));
-    assert!(matches!(reader.read_bounded_file(&link.join("null"), 10), Err(FileError::Unsupported) | Err(FileError::StaleRevision)));
-    assert!(matches!(reader.read_bounded_file(Path::new("/dev/null"), 10), Err(FileError::Denied)));
+    assert!(matches!(
+        reader.read_bounded_file(&link.join("null"), 10),
+        Err(FileError::Unsupported) | Err(FileError::StaleRevision)
+    ));
+    assert!(matches!(
+        reader.read_bounded_file(Path::new("/dev/null"), 10),
+        Err(FileError::Denied)
+    ));
 }
 
 #[test]
@@ -149,7 +184,10 @@ fn disappearance_at_final_check_is_stale() {
         }
         f.policy(candidate)
     });
-    assert!(matches!(reader.read_revision_page(&p, 0, 1), Err(FileError::StaleRevision)));
+    assert!(matches!(
+        reader.read_revision_page(&p, 0, 1),
+        Err(FileError::StaleRevision)
+    ));
 }
 
 #[test]
@@ -161,13 +199,26 @@ fn empty_and_invalid_utf8_behavior() {
     assert!(reader.read_bounded_file(&p, 0).unwrap().is_empty());
     assert_eq!(reader.read_text_range(&p, 0, 1, 0).unwrap().total_lines, 0);
     fs::write(&p, [0xff]).unwrap();
-    assert_eq!(reader.read_revision_page(&p, 0, 1).unwrap().text, "\u{fffd}");
-    assert!(matches!(reader.read_text_range(&p, 0, 1, 1), Err(FileError::InvalidText)));
+    assert_eq!(
+        reader.read_revision_page(&p, 0, 1).unwrap().text,
+        "\u{fffd}"
+    );
+    assert!(matches!(
+        reader.read_text_range(&p, 0, 1, 1),
+        Err(FileError::InvalidText)
+    ));
     let device = Path::new("/dev/null");
     let device_reader = VerifiedFiles::new(|p: &Path| {
-        if p == device { Ok(p.to_path_buf()) } else { Err(FileError::Denied) }
+        if p == device {
+            Ok(p.to_path_buf())
+        } else {
+            Err(FileError::Denied)
+        }
     });
-    assert!(matches!(device_reader.read_bounded_file(device, 1), Err(FileError::Unsupported)));
+    assert!(matches!(
+        device_reader.read_bounded_file(device, 1),
+        Err(FileError::Unsupported)
+    ));
 }
 
 #[test]
@@ -183,10 +234,19 @@ fn current_snapshot_and_missing_contract() {
     fs::write(&path, b"abc").unwrap();
     let snapshot = reader.current(&path, 3).unwrap();
     assert_eq!(snapshot.bytes, b"abc");
-    assert_eq!(snapshot.revision, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(
+        snapshot.revision,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
     assert_eq!(snapshot.metadata.unwrap().len(), 3);
-    assert!(matches!(reader.current(&path, 2), Err(FileError::TooLarge { .. })));
-    assert!(matches!(reader.current(Path::new("/dev/null"), 3), Err(FileError::Denied)));
+    assert!(matches!(
+        reader.current(&path, 2),
+        Err(FileError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        reader.current(Path::new("/dev/null"), 3),
+        Err(FileError::Denied)
+    ));
 
     let link = f.path("link");
     symlink(&path, &link).unwrap();
@@ -207,7 +267,10 @@ fn current_does_not_treat_disappearance_as_missing() {
         }
         f.policy(candidate)
     });
-    assert!(matches!(reader.current(&path, 3), Err(FileError::StaleRevision)));
+    assert!(matches!(
+        reader.current(&path, 3),
+        Err(FileError::StaleRevision)
+    ));
 }
 
 #[test]
@@ -217,7 +280,10 @@ fn legacy_text_retains_lossy_decoding() {
     fs::write(&path, [0xef, 0xbb, 0xbf, 0xff, 0]).unwrap();
     let reader = VerifiedFiles::new(|p| f.policy(p));
     assert_eq!(reader.read_text(&path, 5).unwrap(), "\u{feff}\u{fffd}\0");
-    assert!(matches!(reader.read_text_range(&path, 0, 1, 5), Err(FileError::InvalidText)));
+    assert!(matches!(
+        reader.read_text_range(&path, 0, 1, 5),
+        Err(FileError::InvalidText)
+    ));
 }
 
 #[test]
@@ -234,5 +300,8 @@ fn current_recheck_not_found_is_stale() {
         }
         f.policy(candidate)
     });
-    assert!(matches!(reader.current(&path, 3), Err(FileError::StaleRevision)));
+    assert!(matches!(
+        reader.current(&path, 3),
+        Err(FileError::StaleRevision)
+    ));
 }

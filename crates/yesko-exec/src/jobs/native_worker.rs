@@ -5,7 +5,11 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{fs::OpenOptionsExt, net::UnixDatagram, process::{CommandExt, ExitStatusExt}},
+        unix::{
+            fs::OpenOptionsExt,
+            net::UnixDatagram,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -266,10 +270,16 @@ pub(super) fn cleanup_own_session() -> io::Result<()> {
             thread::sleep(Duration::from_millis(25));
         }
     }
-    if members(identity)?.iter().all(|(pid, _)| *pid == identity.pid) {
+    if members(identity)?
+        .iter()
+        .all(|(pid, _)| *pid == identity.pid)
+    {
         Ok(())
     } else {
-        Err(io::Error::new(io::ErrorKind::TimedOut, "session cleanup incomplete"))
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "session cleanup incomplete",
+        ))
     }
 }
 
@@ -311,8 +321,18 @@ pub fn worker_main(root: &Path, id: &str, command: &str, args: &[String]) -> io:
     // A helper invoked outside a private new session may not launch or clean up.
     capture_identity(std::process::id())?;
     match execute_long(root, id, command, args) {
-        Ok(status) => receipt(root, id, if status.success() { "completed" } else { "failed" },
-            status.code().or_else(|| status.signal().map(|signal| -signal))),
+        Ok(status) => receipt(
+            root,
+            id,
+            if status.success() {
+                "completed"
+            } else {
+                "failed"
+            },
+            status
+                .code()
+                .or_else(|| status.signal().map(|signal| -signal)),
+        ),
         Err(e) => {
             // The reference worker records a bounded launch/I/O diagnostic.
             // Do not let a second log error prevent the durable failure receipt.
@@ -342,12 +362,20 @@ fn append_worker_error(root: &Path, id: &str, error: &io::Error) -> io::Result<(
     let path = side(root, id, "log");
     let mut file = open_private_sidecar(&path, true)?;
     let remaining = LOG_CAP.saturating_sub(file.metadata()?.len().min(LOG_CAP as u64) as usize);
-    let text = format!("Launch or I/O error: {}\n", error.to_string().chars().take(500).collect::<String>());
+    let text = format!(
+        "Launch or I/O error: {}\n",
+        error.to_string().chars().take(500).collect::<String>()
+    );
     file.write_all(&text.as_bytes()[..text.len().min(remaining)])?;
     file.sync_all()
 }
 
-fn execute_long(root: &Path, id: &str, command: &str, args: &[String]) -> io::Result<std::process::ExitStatus> {
+fn execute_long(
+    root: &Path,
+    id: &str,
+    command: &str,
+    args: &[String],
+) -> io::Result<std::process::ExitStatus> {
     let mut log = file_new(&side(root, id, "log"))?;
     let activity = side(root, id, "activity");
     file_new(&activity)?;
@@ -355,8 +383,10 @@ fn execute_long(root: &Path, id: &str, command: &str, args: &[String]) -> io::Re
     // observed byte order; two independently drained pipes cannot do so.
     let (mut reader, writer) = io::pipe()?;
     let mut cmd = Command::new(command);
-    cmd.args(args).stdin(Stdio::null())
-        .stdout(Stdio::from(writer.try_clone()?)).stderr(Stdio::from(writer));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(writer.try_clone()?))
+        .stderr(Stdio::from(writer));
     let mut child = cmd.spawn()?;
     drop(cmd); // close the parent's pipe writer copies before reading EOF.
     let mut written = 0usize;
@@ -374,7 +404,11 @@ fn execute_long(root: &Path, id: &str, command: &str, args: &[String]) -> io::Re
             log.write_all(&buffer[..count])?;
             written += count;
             if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-                OpenOptions::new().write(true).truncate(true).open(&activity)?.write_all(b"active")?;
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&activity)?
+                    .write_all(b"active")?;
                 last = Some(Instant::now());
             }
         }
@@ -406,37 +440,70 @@ pub fn launch(
     fingerprint: &str,
     request: Option<&str>,
 ) -> io::Result<(Reservation, Option<Child>)> {
-    let (reservation, child, _) = launch_job(supervisor, helper, cwd, command, args,
-        LaunchMode::Long { fingerprint, request })?;
+    let (reservation, child, _) = launch_job(
+        supervisor,
+        helper,
+        cwd,
+        command,
+        args,
+        LaunchMode::Long {
+            fingerprint,
+            request,
+        },
+    )?;
     Ok((reservation, child))
 }
 
 /// Native interactive launch. The datagram endpoint is kept by the daemon,
 /// not by bridge clients; each packet is one accepted input request.
 pub fn launch_interactive(
-    supervisor: &mut Supervisor, helper: &Path, cwd: &Path,
-    command: &str, args: &[String],
+    supervisor: &mut Supervisor,
+    helper: &Path,
+    cwd: &Path,
+    command: &str,
+    args: &[String],
 ) -> io::Result<(Reservation, Child, UnixDatagram)> {
-    let (reservation, child, input) = launch_job(supervisor, helper, cwd, command, args,
-        LaunchMode::Interactive)?;
-    Ok((reservation, child.ok_or_else(|| bad("missing interactive worker"))?,
-        input.ok_or_else(|| bad("missing interactive endpoint"))?))
+    let (reservation, child, input) = launch_job(
+        supervisor,
+        helper,
+        cwd,
+        command,
+        args,
+        LaunchMode::Interactive,
+    )?;
+    Ok((
+        reservation,
+        child.ok_or_else(|| bad("missing interactive worker"))?,
+        input.ok_or_else(|| bad("missing interactive endpoint"))?,
+    ))
 }
 
 enum LaunchMode<'a> {
-    Long { fingerprint: &'a str, request: Option<&'a str> },
+    Long {
+        fingerprint: &'a str,
+        request: Option<&'a str>,
+    },
     Interactive,
 }
 fn launch_job(
-    supervisor: &mut Supervisor, helper: &Path, cwd: &Path,
-    command: &str, args: &[String], mode: LaunchMode<'_>,
+    supervisor: &mut Supervisor,
+    helper: &Path,
+    cwd: &Path,
+    command: &str,
+    args: &[String],
+    mode: LaunchMode<'_>,
 ) -> io::Result<(Reservation, Option<Child>, Option<UnixDatagram>)> {
     if !helper.is_absolute() || !cwd.is_absolute() {
         return Err(bad("absolute helper and cwd required"));
     }
     // Match the existing UD argument limits; authorization remains with the caller.
-    if command.is_empty() || command.chars().count() > 256 || command.contains('\0')
-        || args.len() > 64 || args.iter().any(|a| a.chars().count() > 4096 || a.contains('\0'))
+    if command.is_empty()
+        || command.chars().count() > 256
+        || command.contains('\0')
+        || args.len() > 64
+        || args
+            .iter()
+            .any(|a| a.chars().count() > 4096 || a.contains('\0'))
         || !cwd.is_dir()
     {
         return Err(bad("invalid command, argv or directory"));
@@ -445,7 +512,10 @@ fn launch_job(
     // Allocate the control channel before reserving a durable job, so a socket
     // setup error does not leave an unused record. Datagrams are atomic/bounded.
     let (reservation, controls) = match mode {
-        LaunchMode::Long { fingerprint, request } => (supervisor.reserve(fingerprint, request)?, None),
+        LaunchMode::Long {
+            fingerprint,
+            request,
+        } => (supervisor.reserve(fingerprint, request)?, None),
         LaunchMode::Interactive => {
             let (parent, worker) = UnixDatagram::pair()?;
             parent.set_nonblocking(true)?;
@@ -494,10 +564,16 @@ fn launch_job(
         let identity = capture_identity(child.id())?;
         supervisor.mark_running(id, identity)?;
         if let Some(channel) = &input {
-            if channel.send(&[1])? != 1 { return Err(bad("short interactive gate")); }
+            if channel.send(&[1])? != 1 {
+                return Err(bad("short interactive gate"));
+            }
             Ok(())
         } else {
-            child.stdin.take().ok_or_else(|| bad("missing worker gate"))?.write_all(&[1])
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| bad("missing worker gate"))?
+                .write_all(&[1])
         }
     })();
     if let Err(e) = result {
@@ -533,15 +609,25 @@ fn launch_job(
 fn read_receipt(root: &Path, id: &str) -> Option<(Status, Option<i32>)> {
     let path = side(root, id, "exit");
     let file = open_private_sidecar(&path, false).ok()?;
-    if file.metadata().ok()?.len() > 128 { return None; }
+    if file.metadata().ok()?.len() > 128 {
+        return None;
+    }
     let mut raw = String::new();
     file.take(129).read_to_string(&mut raw).ok()?;
-    if raw.len() > 128 || !raw.ends_with('\n') { return None; }
+    if raw.len() > 128 || !raw.ends_with('\n') {
+        return None;
+    }
     let mut fields = raw.split_terminator('\n');
     let state = fields.next()?;
     let value = fields.next()?;
-    if fields.next().is_some() { return None; }
-    let code = if value.is_empty() { None } else { Some(value.parse::<i32>().ok()?) };
+    if fields.next().is_some() {
+        return None;
+    }
+    let code = if value.is_empty() {
+        None
+    } else {
+        Some(value.parse::<i32>().ok()?)
+    };
     match (state, code) {
         ("completed", Some(0)) => Some((Status::Succeeded, code)),
         ("failed", None) => Some((Status::Failed, None)),
@@ -565,14 +651,25 @@ pub(super) fn child_running(child: &Child) -> io::Result<bool> {
 /// identity is retried by the service's periodic retry_terminal_cleanup (or
 /// explicitly by a standalone caller), not on every poll.
 pub fn poll(supervisor: &mut Supervisor, id: &str, child: &mut Child) -> io::Result<bool> {
-    let job = supervisor.job(id).cloned().ok_or_else(|| bad("unknown job"))?;
+    let job = supervisor
+        .job(id)
+        .cloned()
+        .ok_or_else(|| bad("unknown job"))?;
     let Some(identity) = job.identity else {
-        if job.status.active() { return Err(bad("active worker has no identity")); }
+        if job.status.active() {
+            return Err(bad("active worker has no identity"));
+        }
         return Ok(child.try_wait()?.is_some());
     };
-    if identity.pid != child.id() { return Err(bad("child mismatch")); }
+    if identity.pid != child.id() {
+        return Err(bad("child mismatch"));
+    }
     match proc_stat(child.id()) {
-        Ok(p) if p.ticks != identity.start_ticks || p.session != identity.pid || p.group != identity.pgid => {
+        Ok(p)
+            if p.ticks != identity.start_ticks
+                || p.session != identity.pid
+                || p.group != identity.pgid =>
+        {
             return Err(bad("owned worker identity changed"));
         }
         Ok(p) if !p.zombie => return Ok(false),
@@ -580,7 +677,9 @@ pub fn poll(supervisor: &mut Supervisor, id: &str, child: &mut Child) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // A caller may already have reaped the child. Never infer exit from
             // a missing proc entry alone, and never signal a recycled PID.
-            if child.try_wait()?.is_none() { return Ok(false); }
+            if child.try_wait()?.is_none() {
+                return Ok(false);
+            }
         }
         Err(e) => return Err(e),
     }
@@ -589,8 +688,7 @@ pub fn poll(supervisor: &mut Supervisor, id: &str, child: &mut Child) -> io::Res
         // Let the periodic cleanup retry preserve the anchor until confirmed.
         return Ok(false);
     }
-    let (status, code) = read_receipt(&supervisor.root, id)
-        .unwrap_or((Status::Interrupted, None));
+    let (status, code) = read_receipt(&supervisor.root, id).unwrap_or((Status::Interrupted, None));
     supervisor.finish(id, status, code)?;
     if stop_identity(identity) == Recovery::Retry {
         return Ok(false);
@@ -662,12 +760,15 @@ mod sidecar_tests {
     #[test]
     fn private_sidecar_reads_and_appends_reject_symlink_and_public_mode() {
         let root = std::env::temp_dir().join(format!(
-            "ud-sidecar-{}", super::super::random_hex().unwrap()
+            "ud-sidecar-{}",
+            super::super::random_hex().unwrap()
         ));
         let _ledger = Supervisor::open(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
         }
         let _cleanup = Cleanup(root.clone());
         let regular = root.join("regular");

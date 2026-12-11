@@ -1,7 +1,6 @@
 //! Pure authorization decisions; no privileged I/O or compositor access.
 //! The caller must obtain observations from trusted runtime sources, not MCP parameters.
 
-
 use std::collections::BTreeSet;
 
 pub const MAX_REQUEST: usize = 1024 * 1024;
@@ -340,7 +339,7 @@ pub fn validate_admin_request(
     }
 }
 
-pub mod scene;
-pub mod state;
-pub mod skill;
 pub mod admin;
+pub mod scene;
+pub mod skill;
+pub mod state;

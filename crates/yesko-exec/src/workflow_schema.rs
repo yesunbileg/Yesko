@@ -59,9 +59,9 @@ fn invalid(message: impl Into<String>) -> Fault {
 }
 
 fn is_ref(value: &Value) -> bool {
-    value.as_object().is_some_and(|map| {
-        map.len() == 1 && map.get("$ref").is_some_and(Value::is_string)
-    })
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.get("$ref").is_some_and(Value::is_string))
 }
 
 fn contains_ref(value: &Value) -> bool {
@@ -73,7 +73,9 @@ fn contains_ref(value: &Value) -> bool {
 }
 
 fn select<'v, 'a>(value: &'v Value, path: &[PathPart<'a>]) -> Option<(&'a str, &'v Value)> {
-    let PathPart::Key(root) = path.first()? else { return None };
+    let PathPart::Key(root) = path.first()? else {
+        return None;
+    };
     let mut current = value.get(*root)?;
     for part in &path[1..] {
         current = match part {
@@ -104,20 +106,31 @@ pub fn validate_static(shape: &Shape<'_>, value: &Value) -> Result<(), Fault> {
         Shape::Any => Ok(()),
         Shape::Leaf(check) => {
             if contains_ref(value) {
-                return Err(invalid("Cannot validate static fields for this parameter type."));
+                return Err(invalid(
+                    "Cannot validate static fields for this parameter type.",
+                ));
             }
             check(value)
         }
         Shape::Array { item, min, max } => {
-            let items = value.as_array().ok_or_else(|| invalid("Expected an array."))?;
+            let items = value
+                .as_array()
+                .ok_or_else(|| invalid("Expected an array."))?;
             length(items.len(), *min, *max)?;
             for value in items {
                 validate_static(item, value)?;
             }
             Ok(())
         }
-        Shape::Map { key, item, min, max } => {
-            let map = value.as_object().ok_or_else(|| invalid("Expected an object."))?;
+        Shape::Map {
+            key,
+            item,
+            min,
+            max,
+        } => {
+            let map = value
+                .as_object()
+                .ok_or_else(|| invalid("Expected an object."))?;
             length(map.len(), *min, *max)?;
             for (name, value) in map {
                 key(name)?;
@@ -126,10 +139,13 @@ pub fn validate_static(shape: &Shape<'_>, value: &Value) -> Result<(), Fault> {
             Ok(())
         }
         Shape::Object { fields, extra } => {
-            let map = value.as_object().ok_or_else(|| invalid("Expected an object."))?;
+            let map = value
+                .as_object()
+                .ok_or_else(|| invalid("Expected an object."))?;
             let mut used = std::collections::HashSet::new();
             for field in *fields {
-                if let Some((root, item)) = field.inputs.iter().find_map(|path| select(value, path)) {
+                if let Some((root, item)) = field.inputs.iter().find_map(|path| select(value, path))
+                {
                     used.insert(root);
                     validate_static(field.schema, item)?;
                 } else if field.required {
@@ -139,7 +155,7 @@ pub fn validate_static(shape: &Shape<'_>, value: &Value) -> Result<(), Fault> {
             for (key, item) in map {
                 if !used.contains(key.as_str()) {
                     match extra {
-                        Extra::Ignore => {},
+                        Extra::Ignore => {}
                         Extra::Forbid => return Err(invalid(format!("Unknown field: {key}."))),
                         Extra::Validate(shape) => validate_static(shape, item)?,
                     }
@@ -148,7 +164,10 @@ pub fn validate_static(shape: &Shape<'_>, value: &Value) -> Result<(), Fault> {
             Ok(())
         }
         Shape::Union(options) => {
-            if options.iter().any(|shape| validate_static(shape, value).is_ok()) {
+            if options
+                .iter()
+                .any(|shape| validate_static(shape, value).is_ok())
+            {
                 Ok(())
             } else {
                 Err(invalid("Static fields do not match any allowed type."))

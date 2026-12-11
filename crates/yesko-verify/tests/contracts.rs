@@ -57,15 +57,23 @@ fn compact_exact_names_and_no_output_schema() {
     listing["tools"][0]["outputSchema"] = Value::Null;
     listing["tools"].as_array_mut().unwrap().pop();
     assert!(verify_compact_inventory(&listing).is_err());
-    listing["tools"].as_array_mut().unwrap().push(json!({"name":"extra"}));
+    listing["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"extra"}));
     assert!(verify_compact_inventory(&listing).is_err());
 }
 
 #[test]
 fn inventory_rejects_malformed_and_duplicate_rows() {
-    for bad in [json!({}), json!({"tools":{}}), json!({"tools":[{}]}),
-        json!({"tools":[{"name":42}]}), json!({"tools":[{"name":""}]}),
-        json!({"tools":[{"name":"act"},{"name":"act"}]})] {
+    for bad in [
+        json!({}),
+        json!({"tools":{}}),
+        json!({"tools":[{}]}),
+        json!({"tools":[{"name":42}]}),
+        json!({"tools":[{"name":""}]}),
+        json!({"tools":[{"name":"act"},{"name":"act"}]}),
+    ] {
         assert!(verify_compact_inventory(&bad).is_err());
     }
 }
@@ -74,7 +82,13 @@ fn inventory_rejects_malformed_and_duplicate_rows() {
 fn bridge_memory_and_removed_tools_fail_closed() {
     let expected = bridge();
     assert_eq!(verify_bridge_inventory(&expected), Ok(()));
-    for bad in ["memory_ask", "memory_status", "memory_unknown", "agent_start", "developer_settings_update"] {
+    for bad in [
+        "memory_ask",
+        "memory_status",
+        "memory_unknown",
+        "agent_start",
+        "developer_settings_update",
+    ] {
         let mut names = expected.clone();
         names.push(bad.to_owned());
         assert!(verify_bridge_inventory(&names).is_err());
@@ -92,12 +106,21 @@ fn ud_inventory_strict_without_legacy_memory_tools() {
     assert_eq!(verify_ud_inventory(&listing, &bridge), Ok(()));
     let mut wrong = listing.clone();
     let rows = wrong["tools"].as_array_mut().unwrap();
-    let route = rows.iter_mut().find(|row| row["name"] == "developer_route").unwrap();
+    let route = rows
+        .iter_mut()
+        .find(|row| row["name"] == "developer_route")
+        .unwrap();
     route["annotations"]["readOnlyHint"] = json!("true");
     assert!(verify_ud_inventory(&wrong, &bridge).is_err());
     let mut extra = listing.clone();
-    extra["tools"].as_array_mut().unwrap().push(json!({"name":"memory_ask"}));
-    assert_eq!(verify_ud_inventory(&extra, &bridge), Err(VerifyError::InventoryMismatch));
+    extra["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"memory_ask"}));
+    assert_eq!(
+        verify_ud_inventory(&extra, &bridge),
+        Err(VerifyError::InventoryMismatch)
+    );
     let mut missing = listing;
     missing["tools"].as_array_mut().unwrap().pop();
     assert!(verify_ud_inventory(&missing, &bridge).is_err());
@@ -109,16 +132,35 @@ fn ud_inventory_requires_authoritative_bridge_extras() {
     names.push("synthetic_extra".into());
     let mut listing = ud_listing();
     assert!(verify_ud_inventory(&listing, &names).is_err());
-    listing["tools"].as_array_mut().unwrap().push(json!({"name":"synthetic_extra"}));
+    listing["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"synthetic_extra"}));
     assert_eq!(verify_ud_inventory(&listing, &names), Ok(()));
 }
 
 #[test]
 fn exact_golden_ignores_object_order_but_not_array_order_or_types() {
     let expected = fixture(include_str!("fixtures/compact-projection.json"));
-    assert_eq!(verify_exact_golden(&expected, &json!({"next":3,"total":5,"items":[{"id":3},{"id":5}]})), Ok(()));
-    assert_eq!(verify_exact_golden(&expected, &json!({"next":3,"total":5,"items":[{"id":5},{"id":3}]})), Err(VerifyError::GoldenMismatch));
-    assert!(verify_exact_golden(&expected, &json!({"next":"3","total":5,"items":[{"id":3},{"id":5}]})).is_err());
+    assert_eq!(
+        verify_exact_golden(
+            &expected,
+            &json!({"next":3,"total":5,"items":[{"id":3},{"id":5}]})
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        verify_exact_golden(
+            &expected,
+            &json!({"next":3,"total":5,"items":[{"id":5},{"id":3}]})
+        ),
+        Err(VerifyError::GoldenMismatch)
+    );
+    assert!(verify_exact_golden(
+        &expected,
+        &json!({"next":"3","total":5,"items":[{"id":3},{"id":5}]})
+    )
+    .is_err());
 }
 
 #[test]
@@ -136,11 +178,22 @@ fn status_assertion_does_not_confuse_false_or_missing_values() {
 fn mcp_errors_fail_closed() {
     let cases = fixture(include_str!("fixtures/ud-rejected-calls.json"));
     assert_eq!(cases.as_array().unwrap().len(), 6);
-    assert_eq!(verify_mcp_error(&json!({"error":{"code":-32602,"message":"invalid"}})), Ok(()));
-    assert_eq!(verify_mcp_error(&json!({"result":{"isError":true}})), Ok(()));
-    for malformed in [json!({}), json!({"error":null}), json!({"error":{}}),
-        json!({"result":{"isError":"true"}}), json!({"result":{"isError":false}}),
-        json!({"error":{"code":-32602,"message":"invalid"},"result":{"isError":false}})] {
+    assert_eq!(
+        verify_mcp_error(&json!({"error":{"code":-32602,"message":"invalid"}})),
+        Ok(())
+    );
+    assert_eq!(
+        verify_mcp_error(&json!({"result":{"isError":true}})),
+        Ok(())
+    );
+    for malformed in [
+        json!({}),
+        json!({"error":null}),
+        json!({"error":{}}),
+        json!({"result":{"isError":"true"}}),
+        json!({"result":{"isError":false}}),
+        json!({"error":{"code":-32602,"message":"invalid"},"result":{"isError":false}}),
+    ] {
         assert!(verify_mcp_error(&malformed).is_err());
     }
 }

@@ -42,7 +42,9 @@ impl FileError {
 impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLarge { limit } => write!(f, "File exceeds {limit} bytes. Use a smaller copy."),
+            Self::TooLarge { limit } => {
+                write!(f, "File exceeds {limit} bytes. Use a smaller copy.")
+            }
             Self::InvalidParams => f.write_str("Invalid path or read range."),
             Self::Symlink => f.write_str("Select the symlink target explicitly."),
             Self::Unsupported => f.write_str("Unsupported filesystem object."),
@@ -247,7 +249,8 @@ where
     }
 
     pub fn read_bounded_file(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-        self.read_bounded_snapshot(path, max_bytes).map(|(data, _)| data)
+        self.read_bounded_snapshot(path, max_bytes)
+            .map(|(data, _)| data)
     }
 
     /// Legacy no-range text response; the range/batch APIs instead require
@@ -289,7 +292,9 @@ where
         let mut data = Vec::new();
         data.try_reserve_exact(probe).map_err(|_| too_large())?;
         let mut limited = (&file).take(probe as u64);
-        limited.read_to_end(&mut data).map_err(|e| io_error(e, false))?;
+        limited
+            .read_to_end(&mut data)
+            .map_err(|e| io_error(e, false))?;
         let end = file.metadata().map_err(|e| io_error(e, false))?;
         if data.len() > max_bytes || end.len() > max_bytes as u64 {
             return Err(too_large());
@@ -303,7 +308,12 @@ where
 
     /// OMNI file.read: hash the entire file while retaining only the requested
     /// byte range. Hashing and the page use the same descriptor and pass.
-    pub fn read_revision_page(&self, path: &Path, offset: u64, length: usize) -> Result<RevisionPage> {
+    pub fn read_revision_page(
+        &self,
+        path: &Path,
+        offset: u64,
+        length: usize,
+    ) -> Result<RevisionPage> {
         if !(1..=TEXT_BYTES).contains(&length) {
             return Err(FileError::InvalidParams);
         }
@@ -350,13 +360,23 @@ where
         })
     }
 
-    pub fn read_text_range(&self, path: &Path, offset: i64, length: usize, max_bytes: usize) -> Result<LinePage> {
+    pub fn read_text_range(
+        &self,
+        path: &Path,
+        offset: i64,
+        length: usize,
+        max_bytes: usize,
+    ) -> Result<LinePage> {
         if offset.unsigned_abs() > JS_MAX_SAFE || !(1..=1000).contains(&length) {
             return Err(FileError::InvalidParams);
         }
         let text = verified_text(self.read_bounded_file(path, max_bytes)?)?;
         let total_lines = text.bytes().filter(|b| *b == b'\n').count()
-            + if !text.is_empty() && !text.ends_with('\n') { 1 } else { 0 };
+            + if !text.is_empty() && !text.ends_with('\n') {
+                1
+            } else {
+                0
+            };
         let start = if offset < 0 {
             total_lines.saturating_sub(usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX))
         } else {
@@ -367,7 +387,9 @@ where
             if n == 0 {
                 0
             } else {
-                text.match_indices('\n').nth(n - 1).map_or(text.len(), |(i, _)| i + 1)
+                text.match_indices('\n')
+                    .nth(n - 1)
+                    .map_or(text.len(), |(i, _)| i + 1)
             }
         };
         let next_offset = (start + count < total_lines).then_some(start + count);
@@ -389,13 +411,21 @@ where
         let mut total_bytes = 0;
         let mut results = Vec::with_capacity(paths.len());
         for path in paths {
-            let result = self.read_bounded_file(path, max_bytes - total_bytes).and_then(verified_text);
+            let result = self
+                .read_bounded_file(path, max_bytes - total_bytes)
+                .and_then(verified_text);
             if let Ok(text) = &result {
                 total_bytes += text.len();
             }
-            results.push(BatchItem { path: path.clone(), result });
+            results.push(BatchItem {
+                path: path.clone(),
+                result,
+            });
         }
-        Ok(BatchRead { results, total_bytes })
+        Ok(BatchRead {
+            results,
+            total_bytes,
+        })
     }
 }
 
@@ -448,10 +478,12 @@ mod pre_open_tests {
         fs::write(&path, b"original").unwrap();
         fs::write(&target, b"synthetic target").unwrap();
         let reader = VerifiedFiles::new(|p| f.policy(p));
-        let error = reader.pin_with(&path, false, || {
-            fs::remove_file(&path).unwrap();
-            symlink(&target, &path).unwrap();
-        }).unwrap_err();
+        let error = reader
+            .pin_with(&path, false, || {
+                fs::remove_file(&path).unwrap();
+                symlink(&target, &path).unwrap();
+            })
+            .unwrap_err();
         assert_eq!(error.code(), "invalid_params");
     }
 
@@ -462,10 +494,12 @@ mod pre_open_tests {
         fs::write(&path, b"original").unwrap();
         let reader = VerifiedFiles::new(|p| f.policy(p));
         let mut endpoint = None;
-        let error = reader.pin_with(&path, false, || {
-            fs::remove_file(&path).unwrap();
-            endpoint = Some(UnixListener::bind(&path).unwrap());
-        }).unwrap_err();
+        let error = reader
+            .pin_with(&path, false, || {
+                fs::remove_file(&path).unwrap();
+                endpoint = Some(UnixListener::bind(&path).unwrap());
+            })
+            .unwrap_err();
         assert_eq!(error.code(), "unsupported");
         assert!(endpoint.is_some());
     }
@@ -476,9 +510,11 @@ mod pre_open_tests {
         let path = f.0.join("file");
         fs::write(&path, b"original").unwrap();
         let reader = VerifiedFiles::new(|p| f.policy(p));
-        let error = reader.pin_with(&path, false, || {
-            fs::remove_file(&path).unwrap();
-        }).unwrap_err();
+        let error = reader
+            .pin_with(&path, false, || {
+                fs::remove_file(&path).unwrap();
+            })
+            .unwrap_err();
         assert_eq!(error.code(), "stale_revision");
     }
 }

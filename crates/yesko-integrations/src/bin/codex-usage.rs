@@ -7,8 +7,12 @@ fn main() -> ExitCode {
     let mut timezone = String::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        let Some(arg) = arg.to_str() else { return invalid(); };
-        let (key, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let Some(arg) = arg.to_str() else {
+            return invalid();
+        };
+        let (key, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
         match key {
             "--help" | "-h" if inline.is_none() => {
                 println!("Usage: codex-usage [--timeout-s SECONDS] [--timezone IANA_ZONE]");
@@ -23,15 +27,24 @@ fn main() -> ExitCode {
                     },
                 };
                 if key == "--timeout-s" {
-                    match value.parse() { Ok(n) => timeout = n, Err(_) => return invalid() }
-                } else { timezone = value; }
+                    match value.parse() {
+                        Ok(n) => timeout = n,
+                        Err(_) => return invalid(),
+                    }
+                } else {
+                    timezone = value;
+                }
             }
             _ => return invalid(),
         }
     }
     let result = read_usage(timeout, &timezone);
     println!("{result}");
-    if result["status"] == "ok" { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if result["status"] == "ok" {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 fn invalid() -> ExitCode {
     eprintln!("Usage: codex-usage [--timeout-s SECONDS] [--timezone IANA_ZONE]");

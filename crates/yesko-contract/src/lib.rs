@@ -14,7 +14,10 @@ pub struct Fault {
 
 impl Fault {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
     pub fn result(&self) -> Value {
         json!({"status": self.code, "message": self.message})
@@ -35,7 +38,24 @@ fn readonly_fault() -> Fault {
 /// The UTF-16 length mode matches Zod/JavaScript string length.
 fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault> {
     let rules = schema.as_object().ok_or_else(invalid)?;
-    const SUPPORTED: &[&str] = &["type", "properties", "required", "additionalProperties", "default", "items", "enum", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "pattern", "title", "description"];
+    const SUPPORTED: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "default",
+        "items",
+        "enum",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "pattern",
+        "title",
+        "description",
+    ];
     if rules.keys().any(|k| !SUPPORTED.contains(&k.as_str())) {
         return Err(invalid());
     }
@@ -47,10 +67,14 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
     }
     let check_bounds = |value: f64, min: &str, max: &str| -> Result<(), Fault> {
         if let Some(bound) = schema.get(min) {
-            if value < bound.as_f64().ok_or_else(invalid)? { return Err(invalid()); }
+            if value < bound.as_f64().ok_or_else(invalid)? {
+                return Err(invalid());
+            }
         }
         if let Some(bound) = schema.get(max) {
-            if value > bound.as_f64().ok_or_else(invalid)? { return Err(invalid()); }
+            if value > bound.as_f64().ok_or_else(invalid)? {
+                return Err(invalid());
+            }
         }
         Ok(())
     };
@@ -60,13 +84,18 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
             let mut output = Map::new();
             if let Some(properties) = schema.get("properties") {
                 let properties = properties.as_object().ok_or_else(invalid)?;
-                let required = schema.get("required").map(|v| v.as_array().ok_or_else(invalid)).transpose()?;
+                let required = schema
+                    .get("required")
+                    .map(|v| v.as_array().ok_or_else(invalid))
+                    .transpose()?;
                 for (k, v) in values {
                     if let Some(rule) = properties.get(k) {
                         output.insert(k.clone(), normalize(rule, v, utf16)?);
                     } else if schema["additionalProperties"] == false {
                         return Err(invalid());
-                    } else if schema.get("additionalProperties").is_none() || schema["additionalProperties"] == true {
+                    } else if schema.get("additionalProperties").is_none()
+                        || schema["additionalProperties"] == true
+                    {
                         output.insert(k.clone(), v.clone());
                     } else {
                         return Err(invalid());
@@ -76,13 +105,18 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
                     if !output.contains_key(k) {
                         if let Some(default) = rule.get("default") {
                             output.insert(k.clone(), normalize(rule, default, utf16)?);
-                        } else if required.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(k.as_str()))) {
+                        } else if required
+                            .is_some_and(|r| r.iter().any(|v| v.as_str() == Some(k.as_str())))
+                        {
                             return Err(invalid());
                         }
                     }
                 }
             } else {
-                if schema.get("additionalProperties").is_some() || schema.get("required").is_some() { return Err(invalid()); }
+                if schema.get("additionalProperties").is_some() || schema.get("required").is_some()
+                {
+                    return Err(invalid());
+                }
                 output = values.clone();
             }
             Ok(Value::Object(output))
@@ -91,26 +125,44 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
             let values = input.as_array().ok_or_else(invalid)?;
             check_bounds(values.len() as f64, "minItems", "maxItems")?;
             let rule = schema.get("items").ok_or_else(invalid)?;
-            values.iter().map(|v| normalize(rule, v, utf16)).collect::<Result<Vec<_>, _>>().map(Value::Array)
+            values
+                .iter()
+                .map(|v| normalize(rule, v, utf16))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array)
         }
         "string" => {
             let text = input.as_str().ok_or_else(invalid)?;
-            let len = if utf16 { text.encode_utf16().count() } else { text.chars().count() };
+            let len = if utf16 {
+                text.encode_utf16().count()
+            } else {
+                text.chars().count()
+            };
             check_bounds(len as f64, "minLength", "maxLength")?;
             if let Some(pattern) = schema.get("pattern") {
-                if !Regex::new(pattern.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?.is_match(text) { return Err(invalid()); }
+                if !Regex::new(pattern.as_str().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?
+                    .is_match(text)
+                {
+                    return Err(invalid());
+                }
             }
             Ok(input.clone())
         }
         "integer" => {
             // JSON.parse/Zod accept 1.0 as an integer; Python strict int does not.
             let n = input.as_f64().ok_or_else(invalid)?;
-            if !(input.is_i64() || input.is_u64() || utf16 && n.fract() == 0.0 && n.is_finite()) { return Err(invalid()); }
+            if !(input.is_i64() || input.is_u64() || utf16 && n.fract() == 0.0 && n.is_finite()) {
+                return Err(invalid());
+            }
             check_bounds(n, "minimum", "maximum")?;
             Ok(input.clone())
         }
         "number" => {
-            let n = input.as_f64().filter(|n| n.is_finite()).ok_or_else(invalid)?;
+            let n = input
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(invalid)?;
             check_bounds(n, "minimum", "maximum")?;
             Ok(input.clone())
         }
@@ -128,41 +180,95 @@ pub struct Registry {
 
 impl Registry {
     pub fn add(&mut self, mut action: Value) -> Result<(), Fault> {
-        let name = action["action"].as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
-        if self.actions.iter().any(|a| a["action"].as_str() == Some(name)) {
+        let name = action["action"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
+        if self
+            .actions
+            .iter()
+            .any(|a| a["action"].as_str() == Some(name))
+        {
             return Err(Fault::new("invalid_params", "Duplicate capability."));
         }
-        if !action["readonly"].is_boolean() || !action["description"].is_string() || !action["parameters"].is_object() || !action["availability"]["status"].is_string() { return Err(invalid()); }
+        if !action["readonly"].is_boolean()
+            || !action["description"].is_string()
+            || !action["parameters"].is_object()
+            || !action["availability"]["status"].is_string()
+        {
+            return Err(invalid());
+        }
         let obj = action.as_object_mut().ok_or_else(invalid)?;
-        for (k, v) in [("privilege", json!("user")), ("dependencies", json!([])), ("verification", json!("Result includes backend exit status; inspect state after changes.")), ("undo", Value::Null), ("idempotent", json!(false)), ("example", Value::Null)] {
+        for (k, v) in [
+            ("privilege", json!("user")),
+            ("dependencies", json!([])),
+            (
+                "verification",
+                json!("Result includes backend exit status; inspect state after changes."),
+            ),
+            ("undo", Value::Null),
+            ("idempotent", json!(false)),
+            ("example", Value::Null),
+        ] {
             obj.entry(k.to_owned()).or_insert(v);
         }
         self.actions.push(action);
         Ok(())
     }
     pub fn get(&self, name: &str, readonly: bool) -> Result<&Value, Fault> {
-        let found = self.actions.iter().find(|a| a["action"].as_str() == Some(name)).ok_or_else(unsupported)?;
-        if readonly && found["readonly"] != true { return Err(readonly_fault()); }
+        let found = self
+            .actions
+            .iter()
+            .find(|a| a["action"].as_str() == Some(name))
+            .ok_or_else(unsupported)?;
+        if readonly && found["readonly"] != true {
+            return Err(readonly_fault());
+        }
         Ok(found)
     }
     pub fn validate(&self, name: &str, params: &Value, readonly: bool) -> Result<Value, Fault> {
         normalize(&self.get(name, readonly)?["parameters"], params, false)
     }
-    pub fn discover(&self, query: &str, action: &str, offset: usize, limit: usize, readonly: bool) -> Result<Value, Fault> {
-        if !action.is_empty() { return self.get(action, readonly).cloned(); }
+    pub fn discover(
+        &self,
+        query: &str,
+        action: &str,
+        offset: usize,
+        limit: usize,
+        readonly: bool,
+    ) -> Result<Value, Fault> {
+        if !action.is_empty() {
+            return self.get(action, readonly).cloned();
+        }
         let query = query.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
-        let found: Vec<_> = self.actions.iter().filter(|a| {
-            let text = format!("{} {}", a["action"].as_str().unwrap_or_default(), a["description"].as_str().unwrap_or_default()).to_lowercase();
-            (!readonly || a["readonly"] == true) && words.iter().all(|w| text.contains(*w))
-        }).collect();
-        let items: Vec<_> = found.iter().skip(offset).take(limit).map(|a| {
-            let mut row = a["availability"].as_object().cloned().unwrap_or_default();
-            row.insert("action".into(), a["action"].clone());
-            row.insert("readonly".into(), a["readonly"].clone());
-            Value::Object(row)
-        }).collect();
+        let found: Vec<_> = self
+            .actions
+            .iter()
+            .filter(|a| {
+                let text = format!(
+                    "{} {}",
+                    a["action"].as_str().unwrap_or_default(),
+                    a["description"].as_str().unwrap_or_default()
+                )
+                .to_lowercase();
+                (!readonly || a["readonly"] == true) && words.iter().all(|w| text.contains(*w))
+            })
+            .collect();
+        let items: Vec<_> = found
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|a| {
+                let mut row = a["availability"].as_object().cloned().unwrap_or_default();
+                row.insert("action".into(), a["action"].clone());
+                row.insert("readonly".into(), a["readonly"].clone());
+                Value::Object(row)
+            })
+            .collect();
         let next = offset.saturating_add(limit);
-        Ok(json!({"items": items, "total": found.len(), "next": (next < found.len()).then_some(next)}))
+        Ok(
+            json!({"items": items, "total": found.len(), "next": (next < found.len()).then_some(next)}),
+        )
     }
 }

@@ -1,8 +1,8 @@
 //! Host-neutral compact catalog and legacy MCP boundary. The host owns registry
 //! registration; both paths use the same native, read-only implementation.
 use super::{
-    read_usage, Zone, CAPABILITY_ID, DEFAULT_TIMEOUT_S, IDEMPOTENT, LEGACY_TOOL,
-    READONLY, VERIFICATION,
+    read_usage, Zone, CAPABILITY_ID, DEFAULT_TIMEOUT_S, IDEMPOTENT, LEGACY_TOOL, READONLY,
+    VERIFICATION,
 };
 use serde_json::{json, Value};
 
@@ -33,8 +33,13 @@ struct Params<'a> {
 }
 
 fn parse(params: &Value) -> Result<Params<'_>, &'static str> {
-    let obj = params.as_object().ok_or("Parameters must be a JSON object.")?;
-    if obj.keys().any(|key| key != "timeout_s" && key != "timezone") {
+    let obj = params
+        .as_object()
+        .ok_or("Parameters must be a JSON object.")?;
+    if obj
+        .keys()
+        .any(|key| key != "timeout_s" && key != "timezone")
+    {
         return Err("Unknown Codex usage parameter.");
     }
     let timeout_s = match obj.get("timeout_s") {
@@ -46,10 +51,15 @@ fn parse(params: &Value) -> Result<Params<'_>, &'static str> {
     }
     let timezone = match obj.get("timezone") {
         None => "",
-        Some(value) => value.as_str().ok_or("timezone must be an IANA timezone or empty.")?,
+        Some(value) => value
+            .as_str()
+            .ok_or("timezone must be an IANA timezone or empty.")?,
     };
     Zone::parse(timezone).map_err(|err| err.message)?;
-    Ok(Params { timeout_s, timezone })
+    Ok(Params {
+        timeout_s,
+        timezone,
+    })
 }
 
 fn dispatch(params: &Value, handler: impl FnOnce(f64, &str) -> Value) -> Value {
@@ -81,21 +91,40 @@ mod tests {
         assert_eq!(meta["readonly"], true);
         assert_eq!(meta["idempotent"], true);
         assert_eq!(meta["example"]["timezone"], "Asia/Ulaanbaatar");
-        assert_eq!(dispatch(&json!({}), |seconds, zone| json!([seconds, zone])), json!([25.0, ""]));
-        assert_eq!(dispatch(&json!({"timeout_s":60,"timezone":"Asia/Ulaanbaatar"}), |seconds, zone| json!([seconds, zone])), json!([60.0, "Asia/Ulaanbaatar"]));
+        assert_eq!(
+            dispatch(&json!({}), |seconds, zone| json!([seconds, zone])),
+            json!([25.0, ""])
+        );
+        assert_eq!(
+            dispatch(
+                &json!({"timeout_s":60,"timezone":"Asia/Ulaanbaatar"}),
+                |seconds, zone| json!([seconds, zone])
+            ),
+            json!([60.0, "Asia/Ulaanbaatar"])
+        );
     }
 
     #[test]
     fn invalid_params_do_not_call_backend_or_echo_input() {
-        for params in [json!(null), json!([]), json!({"timeout_s": true}),
-            json!({"timeout_s": 0}), json!({"timeout_s": 61}), json!({"timeout_s": "25"}),
-            json!({"timezone": null}), json!({"timezone": "unknown/fixture-secret"}),
-            json!({"fixture-secret": "ignored"})] {
+        for params in [
+            json!(null),
+            json!([]),
+            json!({"timeout_s": true}),
+            json!({"timeout_s": 0}),
+            json!({"timeout_s": 61}),
+            json!({"timeout_s": "25"}),
+            json!({"timezone": null}),
+            json!({"timezone": "unknown/fixture-secret"}),
+            json!({"fixture-secret": "ignored"}),
+        ] {
             let result = dispatch(&params, |_, _| panic!("must not invoke backend"));
             assert_eq!(result["status"], "invalid_params");
             assert!(!result.to_string().contains("fixture-secret"));
         }
         let params = json!({"timeout_s": false});
-        assert_eq!(serde_json::from_str::<Value>(&legacy(&params)).unwrap(), observe(&params));
+        assert_eq!(
+            serde_json::from_str::<Value>(&legacy(&params)).unwrap(),
+            observe(&params)
+        );
     }
 }

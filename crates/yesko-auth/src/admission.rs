@@ -130,9 +130,9 @@ impl Window {
     }
 
     fn check_at(&mut self, now: Instant) -> RateLimitDecision {
-        let elapsed = self
-            .start
-            .map_or(self.limit.window, |start| now.saturating_duration_since(start));
+        let elapsed = self.start.map_or(self.limit.window, |start| {
+            now.saturating_duration_since(start)
+        });
         if elapsed >= self.limit.window {
             self.start = Some(now);
             self.used = 0;

@@ -65,9 +65,9 @@ pub fn lua_string(text: &str) -> Result<String, Error> {
     Ok(out)
 }
 fn valid_address(address: &str) -> bool {
-    address.strip_prefix("0x").is_some_and(|s| {
-        !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
-    })
+    address
+        .strip_prefix("0x")
+        .is_some_and(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowAction {
@@ -129,7 +129,10 @@ fn array(v: &Value) -> Result<&[Value], Error> {
     v.as_array().map(Vec::as_slice).ok_or(Error::Json)
 }
 pub fn logical_rect(m: &Value) -> Result<[i64; 4], Error> {
-    let scale = m.get("scale").map_or(Some(1.0), Value::as_f64).ok_or(Error::Json)?;
+    let scale = m
+        .get("scale")
+        .map_or(Some(1.0), Value::as_f64)
+        .ok_or(Error::Json)?;
     if !scale.is_finite() || scale <= 0.0 {
         return Err(Error::Json);
     }
@@ -141,7 +144,12 @@ pub fn logical_rect(m: &Value) -> Result<[i64; 4], Error> {
     if m["transform"].as_i64().unwrap_or(0) % 2 != 0 {
         std::mem::swap(&mut w, &mut h);
     }
-    Ok([integer(&m["x"])?, integer(&m["y"])?, w.round_ties_even() as i64, h.round_ties_even() as i64])
+    Ok([
+        integer(&m["x"])?,
+        integer(&m["y"])?,
+        w.round_ties_even() as i64,
+        h.round_ties_even() as i64,
+    ])
 }
 pub fn contains(rect: [i64; 4], x: f64, y: f64) -> bool {
     let [rx, ry, rw, rh] = rect.map(|v| v as f64);
@@ -151,134 +159,275 @@ fn field(v: &Value, key: &str, default: Value) -> Value {
     v.get(key).cloned().unwrap_or(default)
 }
 fn truth(v: &Value) -> bool {
-    v.as_bool().unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0))
+    v.as_bool()
+        .unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0))
 }
 fn layer_kind(ns: &str) -> &'static str {
     let ns = ns.to_lowercase();
-    if ns.contains("polkit") { return "auth"; }
+    if ns.contains("polkit") {
+        return "auth";
+    }
     let groups: &[(&str, &[&str])] = &[
-        ("launcher", &["wofi", "rofi", "fuzzel", "tofi", "anyrun", "walker", "launcher", "omarchy-menu", "omarchy-clipboard", "omarchy-emojis", "omarchy-image-selector", "omarchy-keyboard-panel", "omarchy-reminders", "omarchy-network-qr", "omarchy-network-speedtest", "omarchy-disk-speedtest"]),
-        ("bar", &["waybar", "hyprpanel", "ags-", "bar", "omarchy-bar"]),
-        ("notifications", &["mako", "dunst", "swaync", "notification", "omarchy-notifications"]),
+        (
+            "launcher",
+            &[
+                "wofi",
+                "rofi",
+                "fuzzel",
+                "tofi",
+                "anyrun",
+                "walker",
+                "launcher",
+                "omarchy-menu",
+                "omarchy-clipboard",
+                "omarchy-emojis",
+                "omarchy-image-selector",
+                "omarchy-keyboard-panel",
+                "omarchy-reminders",
+                "omarchy-network-qr",
+                "omarchy-network-speedtest",
+                "omarchy-disk-speedtest",
+            ],
+        ),
+        (
+            "bar",
+            &["waybar", "hyprpanel", "ags-", "bar", "omarchy-bar"],
+        ),
+        (
+            "notifications",
+            &[
+                "mako",
+                "dunst",
+                "swaync",
+                "notification",
+                "omarchy-notifications",
+            ],
+        ),
         ("lock-preview", &["omarchy-lock-preview"]),
         ("lock", &["hyprlock", "swaylock", "lockscreen"]),
         ("osk", &["wvkbd", "squeekboard", "osk"]),
     ];
     for (kind, prefixes) in groups {
-        if prefixes.iter().any(|p| ns.starts_with(*p)) { return kind; }
+        if prefixes.iter().any(|p| ns.starts_with(*p)) {
+            return kind;
+        }
     }
     "unknown"
 }
 pub fn parse_layers(raw: &Value) -> Result<Vec<Value>, Error> {
     let mut out = Vec::new();
     for (monitor, entry) in raw.as_object().ok_or(Error::Json)? {
-        let Some(levels) = entry.get("levels") else { continue; };
-        if levels.is_null() { continue; }
+        let Some(levels) = entry.get("levels") else {
+            continue;
+        };
+        if levels.is_null() {
+            continue;
+        }
         for (level, surfaces) in levels.as_object().ok_or(Error::Json)? {
             let n = level.parse::<usize>().map_err(|_| Error::Json)?;
-            if n == 0 { continue; }
-            let name = ["background", "bottom", "top", "overlay"].get(n).copied().unwrap_or(level);
+            if n == 0 {
+                continue;
+            }
+            let name = ["background", "bottom", "top", "overlay"]
+                .get(n)
+                .copied()
+                .unwrap_or(level);
             for s in array(surfaces)? {
                 let ns = s["namespace"].as_str().unwrap_or("");
-                out.push(json!({"namespace":ns,"kind":layer_kind(ns),"level":name,"monitor":monitor,
-                    "geometry":[s["x"],s["y"],s["w"],s["h"]]}));
+                out.push(
+                    json!({"namespace":ns,"kind":layer_kind(ns),"level":name,"monitor":monitor,
+                    "geometry":[s["x"],s["y"],s["w"],s["h"]]}),
+                );
             }
         }
     }
     Ok(out)
 }
-pub fn snapshot_from(monitors: &Value, workspaces: &Value, clients: &Value, active: &Value,
-    cursor: &Value, layers: &Value) -> Result<Value, Error> {
+pub fn snapshot_from(
+    monitors: &Value,
+    workspaces: &Value,
+    clients: &Value,
+    active: &Value,
+    cursor: &Value,
+    layers: &Value,
+) -> Result<Value, Error> {
     let mut visible = Vec::new();
     let mut ms = Vec::new();
     for m in array(monitors)? {
         let active_ws = workspace_ref(&m["activeWorkspace"]);
         for ws in [&active_ws, &workspace_ref(&m["specialWorkspace"])] {
-            if !ws.is_null() { visible.push(ws.clone()); }
+            if !ws.is_null() {
+                visible.push(ws.clone());
+            }
         }
         let mut item = json!({"name":m["name"],"geometry":logical_rect(m)?,
             "scale":field(m,"scale",json!(1.0)),"focused":field(m,"focused",json!(false)),
             "active_workspace":active_ws});
-        if m["transform"].as_i64().unwrap_or(0) != 0 { item["transform"] = m["transform"].clone(); }
+        if m["transform"].as_i64().unwrap_or(0) != 0 {
+            item["transform"] = m["transform"].clone();
+        }
         ms.push(item);
     }
     let mut ws = array(workspaces)?.to_vec();
     ws.sort_by_key(|w| {
         let r = workspace_ref(w);
-        (r.as_i64().is_none(), r.as_i64().unwrap_or(0), r.as_str().unwrap_or("").to_owned())
+        (
+            r.as_i64().is_none(),
+            r.as_i64().unwrap_or(0),
+            r.as_str().unwrap_or("").to_owned(),
+        )
     });
-    let ws: Vec<_> = ws.iter().map(|w| {
-        let r = workspace_ref(w);
-        json!({"visible":visible.contains(&r),"id":r,"name":field(w,"name",json!("")),
+    let ws: Vec<_> = ws
+        .iter()
+        .map(|w| {
+            let r = workspace_ref(w);
+            json!({"visible":visible.contains(&r),"id":r,"name":field(w,"name",json!("")),
             "monitor":field(w,"monitor",json!("")),"windows":field(w,"windows",json!(0))})
-    }).collect();
+        })
+        .collect();
     let mut windows = Vec::new();
     validate_clients(array(clients)?)?;
     for c in array(clients)? {
-        if !mapped(c) { continue; }
-        if !c["address"].as_str().is_some_and(valid_address) { return Err(Error::Json); }
+        if !mapped(c) {
+            continue;
+        }
+        if !c["address"].as_str().is_some_and(valid_address) {
+            return Err(Error::Json);
+        }
         let mut win = json!({"address":c["address"],"workspace":workspace_ref(&c["workspace"]),
             "class":field(c,"class",json!("")),"title":field(c,"title",json!("")),
             "at":c["at"],"size":c["size"],"floating":field(c,"floating",json!(false)),"pid":c["pid"]});
-        for key in ["fullscreen", "hidden"] { if truth(&c[key]) { win[key] = json!(true); } }
+        for key in ["fullscreen", "hidden"] {
+            if truth(&c[key]) {
+                win[key] = json!(true);
+            }
+        }
         windows.push(win);
     }
-    let cursor = if cursor.is_null() || cursor.as_object().is_some_and(|v| v.is_empty()) { Value::Null }
-        else { json!([integer(&cursor["x"])?, integer(&cursor["y"]) ?]) };
+    let cursor = if cursor.is_null() || cursor.as_object().is_some_and(|v| v.is_empty()) {
+        Value::Null
+    } else {
+        json!([integer(&cursor["x"])?, integer(&cursor["y"])?])
+    };
     let mut snap = json!({"monitors":ms,"workspaces":ws,"windows":windows,"active_window":active["address"],"cursor":cursor});
     let surfaces = parse_layers(layers)?;
-    if !surfaces.is_empty() { snap["layers"] = json!(surfaces); }
+    if !surfaces.is_empty() {
+        snap["layers"] = json!(surfaces);
+    }
     Ok(snap)
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Identity { address: String, stable: Value, pid: Option<u64>, birth: Option<u64> }
+struct Identity {
+    address: String,
+    stable: Value,
+    pid: Option<u64>,
+    birth: Option<u64>,
+}
 impl Identity {
     fn from_client(c: &Value, birth: &impl Fn(u64) -> Option<u64>) -> Result<Self, Error> {
-        let address = c["address"].as_str().filter(|v| valid_address(v)).ok_or(Error::Json)?.to_owned();
+        let address = c["address"]
+            .as_str()
+            .filter(|v| valid_address(v))
+            .ok_or(Error::Json)?
+            .to_owned();
         let stable = c["stableId"].clone();
         let pid = c["pid"].as_u64();
-        let born = if stable.is_null() { pid.filter(|p| *p > 0).and_then(birth) } else { None };
-        if stable.is_null() && born.is_none() { return Err(Error::Unsupported); }
-        Ok(Self { address, stable, pid, birth: born })
+        let born = if stable.is_null() {
+            pid.filter(|p| *p > 0).and_then(birth)
+        } else {
+            None
+        };
+        if stable.is_null() && born.is_none() {
+            return Err(Error::Unsupported);
+        }
+        Ok(Self {
+            address,
+            stable,
+            pid,
+            birth: born,
+        })
     }
 }
 /// Linux /proc start ticks (field 22), not wall-clock time. PID birth is
 /// weaker than stableId: reuse by another window in the same process is possible.
 pub fn process_birth(pid: u64) -> Option<u64> {
     let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    raw.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    raw.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 #[derive(Clone)]
-pub struct WindowRefs { session: String, prefix: String, entries: HashMap<String, Identity>, next: u64 }
+pub struct WindowRefs {
+    session: String,
+    prefix: String,
+    entries: HashMap<String, Identity>,
+    next: u64,
+}
 impl WindowRefs {
     /// One table per selected session/seat. Replace it when the session changes.
     pub fn new(session: &str) -> Result<Self, Error> {
-        if session.is_empty() { return Err(Error::Invalid("session")); }
+        if session.is_empty() {
+            return Err(Error::Invalid("session"));
+        }
         let mut bytes = [0u8; 8];
-        fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(|_| Error::Unsupported)?;
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|_| Error::Unsupported)?;
         let prefix = format!("w{:016x}-", u64::from_ne_bytes(bytes));
-        Ok(Self { session: session.to_owned(), prefix, entries: HashMap::new(), next: 1 })
+        Ok(Self {
+            session: session.to_owned(),
+            prefix,
+            entries: HashMap::new(),
+            next: 1,
+        })
     }
-    pub fn remember(&mut self, client: &Value, birth: impl Fn(u64) -> Option<u64>) -> Result<String, Error> {
-        if !mapped(client) { return Err(Error::StaleReference); }
+    pub fn remember(
+        &mut self,
+        client: &Value,
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<String, Error> {
+        if !mapped(client) {
+            return Err(Error::StaleReference);
+        }
         let id = Identity::from_client(client, &birth)?;
-        if let Some((key, _)) = self.entries.iter().find(|(_, saved)| *saved == &id) { return Ok(key.clone()); }
+        if let Some((key, _)) = self.entries.iter().find(|(_, saved)| *saved == &id) {
+            return Ok(key.clone());
+        }
         let key = format!("{}{}", self.prefix, self.next);
         self.next = self.next.checked_add(1).ok_or(Error::Unsupported)?;
         self.entries.insert(key.clone(), id);
         Ok(key)
     }
-    pub fn resolve(&self, reference: &str, clients: &[Value], birth: impl Fn(u64) -> Option<u64>) -> Result<String, Error> {
+    pub fn resolve(
+        &self,
+        reference: &str,
+        clients: &[Value],
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<String, Error> {
         validate_clients(clients)?;
         let saved = self.entries.get(reference).ok_or(Error::StaleReference)?;
-        if clients.iter().filter(|c| mapped(c)).any(|c| Identity::from_client(c, &birth).is_ok_and(|id| &id == saved)) {
+        if clients
+            .iter()
+            .filter(|c| mapped(c))
+            .any(|c| Identity::from_client(c, &birth).is_ok_and(|id| &id == saved))
+        {
             Ok(saved.address.clone())
-        } else { Err(Error::StaleReference) }
+        } else {
+            Err(Error::StaleReference)
+        }
     }
     /// Commit a complete observation atomically to the reference table. A
     /// reference retired by an observed disappearance is never reissued.
-    pub fn shorten_snapshot(&mut self, snapshot: &mut Value, clients: &[Value], birth: impl Fn(u64) -> Option<u64>) -> Result<(), Error> {
+    pub fn shorten_snapshot(
+        &mut self,
+        snapshot: &mut Value,
+        clients: &[Value],
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<(), Error> {
         validate_clients(clients)?;
         let mut staged = self.clone();
         let mut mapping = HashMap::new();
@@ -286,7 +435,10 @@ impl WindowRefs {
         for c in clients.iter().filter(|c| mapped(c)) {
             let reference = staged.remember(c, &birth)?;
             live.insert(reference.clone());
-            mapping.insert(c["address"].as_str().ok_or(Error::Json)?.to_owned(), reference);
+            mapping.insert(
+                c["address"].as_str().ok_or(Error::Json)?.to_owned(),
+                reference,
+            );
         }
         staged.entries.retain(|key, _| live.contains(key));
         let mut state = snapshot.clone();
@@ -295,22 +447,28 @@ impl WindowRefs {
             let address = w["address"].as_str().ok_or(Error::Json)?;
             w["address"] = json!(mapping.get(address).ok_or(Error::Json)?);
         }
-        state["active_window"] = state["active_window"].as_str()
-            .and_then(|a| mapping.get(a)).map_or(Value::Null, |r| json!(r));
+        state["active_window"] = state["active_window"]
+            .as_str()
+            .and_then(|a| mapping.get(a))
+            .map_or(Value::Null, |r| json!(r));
         *self = staged;
         *snapshot = state;
         Ok(())
     }
-
 }
 
 fn mapped(client: &Value) -> bool {
-    client.get("mapped").map_or(true, |v| v.as_bool() == Some(true))
+    client
+        .get("mapped")
+        .map_or(true, |v| v.as_bool() == Some(true))
 }
 fn validate_clients(clients: &[Value]) -> Result<(), Error> {
     let mut addresses = HashSet::new();
     for c in clients {
-        let address = c["address"].as_str().filter(|a| valid_address(a)).ok_or(Error::Json)?;
+        let address = c["address"]
+            .as_str()
+            .filter(|a| valid_address(a))
+            .ok_or(Error::Json)?;
         if !addresses.insert(address) || c.get("mapped").is_some_and(|v| !v.is_boolean()) {
             return Err(Error::Json);
         }
@@ -320,60 +478,121 @@ fn validate_clients(clients: &[Value]) -> Result<(), Error> {
 
 pub trait Runner {
     fn run(&mut self, argv: &[String]) -> Result<String, Error>;
-    fn session(&self) -> Option<&str> { None }
+    fn session(&self) -> Option<&str> {
+        None
+    }
 }
 /// Explicit instance selection; no shell and no ambient session discovery.
-pub struct CommandRunner { session: String }
+pub struct CommandRunner {
+    session: String,
+}
 impl CommandRunner {
     pub fn new(session: &str) -> Result<Self, Error> {
-        if session.is_empty() || !session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        if session.is_empty()
+            || !session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return Err(Error::Invalid("session"));
         }
-        Ok(Self { session: session.to_owned() })
+        Ok(Self {
+            session: session.to_owned(),
+        })
     }
 }
 impl Runner for CommandRunner {
-    fn session(&self) -> Option<&str> { Some(&self.session) }
+    fn session(&self) -> Option<&str> {
+        Some(&self.session)
+    }
     fn run(&mut self, argv: &[String]) -> Result<String, Error> {
-        let mut child = Command::new("hyprctl").arg("-i").arg(&self.session).args(argv)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Error::Ipc)?;
+        let mut child = Command::new("hyprctl")
+            .arg("-i")
+            .arg(&self.session)
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Error::Ipc)?;
         let mut stdout = child.stdout.take().ok_or(Error::Ipc)?;
-        let reader = thread::spawn(move || { let mut data = Vec::new(); stdout.by_ref().take(16 * 1024 * 1024 + 1).read_to_end(&mut data).map(|_| data) });
+        let reader = thread::spawn(move || {
+            let mut data = Vec::new();
+            stdout
+                .by_ref()
+                .take(16 * 1024 * 1024 + 1)
+                .read_to_end(&mut data)
+                .map(|_| data)
+        });
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) if start.elapsed() < Duration::from_secs(5) => thread::sleep(Duration::from_millis(10)),
+                Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+                    thread::sleep(Duration::from_millis(10))
+                }
                 result => {
-                    let _ = child.kill(); let _ = child.wait();
-                    break Err(if result.is_err() { Error::Ipc } else { Error::Timeout });
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(if result.is_err() {
+                        Error::Ipc
+                    } else {
+                        Error::Timeout
+                    });
                 }
             }
         };
-        let data = reader.join().map_err(|_| Error::Ipc)?.map_err(|_| Error::Ipc)?;
-        if !status?.success() || data.len() > 16 * 1024 * 1024 { return Err(Error::Ipc); }
-        String::from_utf8(data).map(|s| s.trim().to_owned()).map_err(|_| Error::Json)
+        let data = reader
+            .join()
+            .map_err(|_| Error::Ipc)?
+            .map_err(|_| Error::Ipc)?;
+        if !status?.success() || data.len() > 16 * 1024 * 1024 {
+            return Err(Error::Ipc);
+        }
+        String::from_utf8(data)
+            .map(|s| s.trim().to_owned())
+            .map_err(|_| Error::Json)
     }
 }
 #[derive(Debug, PartialEq, Eq)]
-pub struct Outcome { pub status: &'static str, pub verified: bool }
+pub struct Outcome {
+    pub status: &'static str,
+    pub verified: bool,
+}
 impl Outcome {
-    fn new(verified: bool) -> Self { Self { status: if verified { "ok" } else { "verification_failed" }, verified } }
+    fn new(verified: bool) -> Self {
+        Self {
+            status: if verified {
+                "ok"
+            } else {
+                "verification_failed"
+            },
+            verified,
+        }
+    }
     /// Registry-shaped result. The nested dispatch acknowledgement is not
     /// independently verified; only the outer compositor readback is.
     pub fn desktop_response(&self, action: WindowAction, reference: &str) -> Value {
         let mut result = json!({"status": self.status, "verified": self.verified,
             "result": {"status": "ok", "verified": false}});
-        if action == WindowAction::Focus { result["window"] = json!(reference); }
+        if action == WindowAction::Focus {
+            result["window"] = json!(reference);
+        }
         result
     }
 }
-pub struct Hyprland<R> { runner: R }
+pub struct Hyprland<R> {
+    runner: R,
+}
 impl<R: Runner> Hyprland<R> {
-    pub fn new(runner: R) -> Self { Self { runner } }
-    pub fn into_runner(self) -> R { self.runner }
+    pub fn new(runner: R) -> Self {
+        Self { runner }
+    }
+    pub fn into_runner(self) -> R {
+        self.runner
+    }
     fn run(&mut self, args: &[&str]) -> Result<String, Error> {
-        self.runner.run(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        self.runner
+            .run(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
     }
     fn query(&mut self, command: &str) -> Result<Value, Error> {
         serde_json::from_str(&self.run(&["-j", command])?).map_err(|_| Error::Json)
@@ -389,9 +608,16 @@ impl<R: Runner> Hyprland<R> {
         }
         Ok(())
     }
-    pub fn snapshot(&mut self, refs: &mut WindowRefs, birth: impl Fn(u64) -> Option<u64>) -> Result<Value, Error> {
+    pub fn snapshot(
+        &mut self,
+        refs: &mut WindowRefs,
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<Value, Error> {
         self.check_session(refs)?;
-        let raw = self.run(&["--batch", "j/monitors ; j/workspaces ; j/clients ; j/activewindow ; j/cursorpos ; j/layers"])?;
+        let raw = self.run(&[
+            "--batch",
+            "j/monitors ; j/workspaces ; j/clients ; j/activewindow ; j/cursorpos ; j/layers",
+        ])?;
         let v = decode_batch(&raw, 6)?;
         let mut snap = snapshot_from(&v[0], &v[1], &v[2], &v[3], &v[4], &v[5])?;
         refs.shorten_snapshot(&mut snap, array(&v[2])?, birth)?;
@@ -399,37 +625,65 @@ impl<R: Runner> Hyprland<R> {
     }
     /// No automatic replay of a failed or timed-out mutation. Verification
     /// is a readback observation, not an atomic transaction.
-    pub fn act(&mut self, refs: &WindowRefs, reference: &str, action: WindowAction, dry_run: bool,
-        birth: impl Fn(u64) -> Option<u64>) -> Result<Outcome, Error> {
-        if dry_run { return Err(Error::DryRun); }
+    pub fn act(
+        &mut self,
+        refs: &WindowRefs,
+        reference: &str,
+        action: WindowAction,
+        dry_run: bool,
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<Outcome, Error> {
+        if dry_run {
+            return Err(Error::DryRun);
+        }
         action.validate()?;
         self.check_session(refs)?;
         let provider = parse_provider(&self.run(&["-j", "status"])?);
         let clients = self.clients()?;
         let address = refs.resolve(reference, array(&clients)?, &birth)?;
         let before_floating = if action == WindowAction::ToggleFloating {
-            Some(array(&clients)?.iter().find(|c| c["address"].as_str() == Some(address.as_str()))
-                .and_then(|c| c["floating"].as_bool()).ok_or(Error::Json)?)
-        } else { None };
+            Some(
+                array(&clients)?
+                    .iter()
+                    .find(|c| c["address"].as_str() == Some(address.as_str()))
+                    .and_then(|c| c["floating"].as_bool())
+                    .ok_or(Error::Json)?,
+            )
+        } else {
+            None
+        };
         let reply = self.runner.run(&action.argv(provider, &address)?)?;
-        if reply.trim() != "ok" { return Err(Error::Ipc); }
+        if reply.trim() != "ok" {
+            return Err(Error::Ipc);
+        }
         let verified = match action {
             WindowAction::Focus => {
                 let active = self.query("activewindow")?;
                 let clients = self.clients()?;
-                active["address"].as_str() == Some(address.as_str()) && refs.resolve(reference, array(&clients)?, &birth).is_ok()
+                active["address"].as_str() == Some(address.as_str())
+                    && refs.resolve(reference, array(&clients)?, &birth).is_ok()
             }
-            WindowAction::Close => !array(&self.clients()?)?.iter().any(|c| c["address"].as_str() == Some(address.as_str())),
+            WindowAction::Close => !array(&self.clients()?)?
+                .iter()
+                .any(|c| c["address"].as_str() == Some(address.as_str())),
             WindowAction::MoveSilent(_) | WindowAction::ToggleFloating => {
                 let clients = self.clients()?;
                 let rows = array(&clients)?;
                 if refs.resolve(reference, rows, &birth).is_err() {
                     false
                 } else {
-                    let c = rows.iter().find(|c| c["address"].as_str() == Some(address.as_str())).ok_or(Error::Json)?;
+                    let c = rows
+                        .iter()
+                        .find(|c| c["address"].as_str() == Some(address.as_str()))
+                        .ok_or(Error::Json)?;
                     match action {
-                        WindowAction::MoveSilent(id) => workspace_ref(&c["workspace"]).as_i64() == Some(id),
-                        WindowAction::ToggleFloating => c["floating"].as_bool().zip(before_floating).is_some_and(|(after, before)| after != before),
+                        WindowAction::MoveSilent(id) => {
+                            workspace_ref(&c["workspace"]).as_i64() == Some(id)
+                        }
+                        WindowAction::ToggleFloating => c["floating"]
+                            .as_bool()
+                            .zip(before_floating)
+                            .is_some_and(|(after, before)| after != before),
                         _ => false,
                     }
                 }

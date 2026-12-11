@@ -8,15 +8,19 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommandEdit {
     Executable(&'static str),
-    Argument { index: usize, replacement: &'static str },
+    Argument {
+        index: usize,
+        replacement: &'static str,
+    },
 }
 
 pub fn command_edit(executable: &str, args: &[&str]) -> Option<CommandEdit> {
     match executable {
         "agentic-os-mcp" => Some(CommandEdit::Executable("OmniMCP")),
-        "python" if args.starts_with(&["-m", "agentic_os_mcp"]) => {
-            Some(CommandEdit::Argument { index: 1, replacement: "omnimcp" })
-        }
+        "python" if args.starts_with(&["-m", "agentic_os_mcp"]) => Some(CommandEdit::Argument {
+            index: 1,
+            replacement: "omnimcp",
+        }),
         _ => None,
     }
 }
@@ -29,7 +33,9 @@ pub fn server_key_edit(key: &str) -> Option<&'static str> {
 /// For clients using the documented `mcp__<server>__<tool>` convention only.
 pub fn qualified_tool_edit(name: &str) -> Option<String> {
     let suffix = name.strip_prefix("mcp__agentic-os-mcp__")?;
-    if suffix.is_empty() { return None; }
+    if suffix.is_empty() {
+        return None;
+    }
     Some(format!("mcp__omnimcp__{suffix}"))
 }
 
@@ -57,14 +63,21 @@ pub struct EnvEdit {
 /// Any migration warning must contain names only, never values.
 pub fn environment_edits<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<EnvEdit> {
     let present: BTreeSet<&str> = names.into_iter().collect();
-    present.iter().filter_map(|&old| {
-        let suffix = old.strip_prefix("AGENTIC_OS_")?;
-        let new = format!("OMNIMCP_{suffix}");
-        let disposition = if present.contains(new.as_str()) {
-            EnvDisposition::KeepExistingNew
-        } else {
-            EnvDisposition::MoveOriginal
-        };
-        Some(EnvEdit { old: old.to_owned(), new, disposition })
-    }).collect()
+    present
+        .iter()
+        .filter_map(|&old| {
+            let suffix = old.strip_prefix("AGENTIC_OS_")?;
+            let new = format!("OMNIMCP_{suffix}");
+            let disposition = if present.contains(new.as_str()) {
+                EnvDisposition::KeepExistingNew
+            } else {
+                EnvDisposition::MoveOriginal
+            };
+            Some(EnvEdit {
+                old: old.to_owned(),
+                new,
+                disposition,
+            })
+        })
+        .collect()
 }

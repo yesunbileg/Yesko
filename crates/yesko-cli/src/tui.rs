@@ -36,11 +36,21 @@ pub struct State {
 }
 
 impl State {
-    pub fn page(&self) -> Page { self.page }
-    pub fn page_offset(&self) -> usize { self.page_offset }
-    pub fn connection_generation(&self) -> Option<u64> { (self.page == Page::Connection).then_some(self.generation) }
-    pub fn connection_available(&self) -> bool { self.page == Page::Connection && self.available }
-    pub fn connection_pending(&self) -> bool { self.page == Page::Connection && self.pending }
+    pub fn page(&self) -> Page {
+        self.page
+    }
+    pub fn page_offset(&self) -> usize {
+        self.page_offset
+    }
+    pub fn connection_generation(&self) -> Option<u64> {
+        (self.page == Page::Connection).then_some(self.generation)
+    }
+    pub fn connection_available(&self) -> bool {
+        self.page == Page::Connection && self.available
+    }
+    pub fn connection_pending(&self) -> bool {
+        self.page == Page::Connection && self.pending
+    }
 
     fn open(&mut self, page: Page) -> Effect {
         if page != Page::Connection {
@@ -67,27 +77,36 @@ impl State {
             self.available = false;
             self.pending = false;
             Effect::Redraw
-        } else { Effect::None }
+        } else {
+            Effect::None
+        }
     }
 
     pub fn key(&mut self, ch: char) -> Effect {
         let key = ch.to_ascii_lowercase();
         match key {
-            '\u{3}' => { self.open(Page::Dashboard); return Effect::ExitDashboard; },
+            '\u{3}' => {
+                self.open(Page::Dashboard);
+                return Effect::ExitDashboard;
+            }
             'r' => return Effect::Reconnect,
             's' => return Effect::StopTunnel,
             'c' => {
-                if self.pending { return Effect::None; }
-                let Some(id) = self.generation.checked_add(1) else { return Effect::None };
+                if self.pending {
+                    return Effect::None;
+                }
+                let Some(id) = self.generation.checked_add(1) else {
+                    return Effect::None;
+                };
                 self.generation = id;
                 self.open(Page::Connection);
                 self.pending = true;
                 self.available = false;
                 return Effect::GenerateCode(id);
-            },
+            }
             '?' | 'h' => return self.open(Page::Help),
             ' ' => return self.open(Page::Home),
-            _ => {},
+            _ => {}
         }
         if self.page == Page::Dashboard {
             return match key {
@@ -98,13 +117,24 @@ impl State {
         }
         match key {
             'q' | '\u{1b}' => self.open(Page::Dashboard),
-            '\t' => { self.page_offset = self.page_offset.saturating_add(1); Effect::Redraw },
+            '\t' => {
+                self.page_offset = self.page_offset.saturating_add(1);
+                Effect::Redraw
+            }
             '1' if self.page == Page::Home => self.open(Page::Remote),
             '4' if self.page == Page::Home => self.open(Page::Tools),
-            'v' if self.page == Page::Connection && self.available => Effect::ToggleReveal(self.generation),
-            'y' if self.page == Page::Connection && self.available => Effect::CopyCode(self.generation),
-            'u' if self.page == Page::Connection && self.available => Effect::CopyUrl(self.generation),
-            'b' if self.page == Page::Connection && self.available => Effect::CopyBoth(self.generation),
+            'v' if self.page == Page::Connection && self.available => {
+                Effect::ToggleReveal(self.generation)
+            }
+            'y' if self.page == Page::Connection && self.available => {
+                Effect::CopyCode(self.generation)
+            }
+            'u' if self.page == Page::Connection && self.available => {
+                Effect::CopyUrl(self.generation)
+            }
+            'b' if self.page == Page::Connection && self.available => {
+                Effect::CopyBoth(self.generation)
+            }
             _ => Effect::None,
         }
     }

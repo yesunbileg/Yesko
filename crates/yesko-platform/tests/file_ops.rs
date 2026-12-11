@@ -1,10 +1,17 @@
 #![cfg(target_os = "linux")]
-use std::{fs, os::unix::fs::{symlink, MetadataExt, PermissionsExt}, path::Path};
-use yesko_platform::file_ops::{revision, FileOps, FaultCode, Backup};
+use std::{
+    fs,
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    path::Path,
+};
+use yesko_platform::file_ops::{revision, Backup, FaultCode, FileOps};
 
 #[test]
 fn revision_is_sha256() {
-    assert_eq!(revision(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(
+        revision(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 }
 
 #[test]
@@ -15,15 +22,41 @@ fn exact_edit_and_stale_revision() {
     let old = fs::read(dir.path().join("a")).unwrap();
     let rev = revision(&old);
     let mut backup = None;
-    let mut save = |b: &Backup| { backup = Some(b.clone()); Ok("fixture-backup".to_string()) };
-    assert_eq!(ops.patch(Path::new("a"), "x", "y", &rev, 1, false, &mut save, &|| false).unwrap_err().code, FaultCode::Conflict);
-    let preview = ops.patch(Path::new("a"), "x", "y", &rev, 2, true, &mut save, &|| false).unwrap();
+    let mut save = |b: &Backup| {
+        backup = Some(b.clone());
+        Ok("fixture-backup".to_string())
+    };
+    assert_eq!(
+        ops.patch(Path::new("a"), "x", "y", &rev, 1, false, &mut save, &|| {
+            false
+        })
+        .unwrap_err()
+        .code,
+        FaultCode::Conflict
+    );
+    let preview = ops
+        .patch(Path::new("a"), "x", "y", &rev, 2, true, &mut save, &|| {
+            false
+        })
+        .unwrap();
     assert!(preview.preview);
     assert_eq!(fs::read(dir.path().join("a")).unwrap(), old);
-    let receipt = ops.patch(Path::new("a"), "x", "y", &rev, 2, false, &mut save, &|| false).unwrap();
+    let receipt = ops
+        .patch(Path::new("a"), "x", "y", &rev, 2, false, &mut save, &|| {
+            false
+        })
+        .unwrap();
     assert!(receipt.verified);
-    assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"\xef\xbb\xbfy\r\ny\r\n");
-    assert_eq!(ops.write(Path::new("a"), "stale", &rev, false, &mut save, &|| false).unwrap_err().code, FaultCode::StaleRevision);
+    assert_eq!(
+        fs::read(dir.path().join("a")).unwrap(),
+        b"\xef\xbb\xbfy\r\ny\r\n"
+    );
+    assert_eq!(
+        ops.write(Path::new("a"), "stale", &rev, false, &mut save, &|| false)
+            .unwrap_err()
+            .code,
+        FaultCode::StaleRevision
+    );
     assert_eq!(backup.unwrap().bytes, old);
 }
 
@@ -37,10 +70,17 @@ fn move_is_atomic_no_replace_and_preserves_inode() {
     fs::set_permissions(&a, fs::Permissions::from_mode(0o640)).unwrap();
     let ino = fs::metadata(&a).unwrap().ino();
     symlink("absent", &b).unwrap();
-    assert_eq!(ops.move_file(Path::new("a"), &b, None, &|| false).unwrap_err().code, FaultCode::Conflict);
+    assert_eq!(
+        ops.move_file(Path::new("a"), &b, None, &|| false)
+            .unwrap_err()
+            .code,
+        FaultCode::Conflict
+    );
     assert!(a.exists());
     fs::remove_file(&b).unwrap();
-    let result = ops.move_file(&a, &b, Some(&revision(b"source")), &|| false).unwrap();
+    let result = ops
+        .move_file(&a, &b, Some(&revision(b"source")), &|| false)
+        .unwrap();
     assert!(result.verified);
     assert!(!a.exists());
     assert_eq!(fs::metadata(&b).unwrap().ino(), ino);
@@ -54,10 +94,21 @@ fn policy_and_cancellation_fail_closed() {
     let ops = FileOps::new(dir.path()).unwrap();
     symlink(outside.path(), dir.path().join("alias")).unwrap();
     let mut save = |_: &Backup| Ok("fixture-backup".to_string());
-    for p in [Path::new("../outside"), Path::new("alias/file"), outside.path()] {
-        assert!(ops.write(p, "no", "missing", false, &mut save, &|| false).is_err());
+    for p in [
+        Path::new("../outside"),
+        Path::new("alias/file"),
+        outside.path(),
+    ] {
+        assert!(ops
+            .write(p, "no", "missing", false, &mut save, &|| false)
+            .is_err());
     }
-    assert_eq!(ops.write(Path::new("a"), "no", "missing", false, &mut save, &|| true).unwrap_err().code, FaultCode::Cancelled);
+    assert_eq!(
+        ops.write(Path::new("a"), "no", "missing", false, &mut save, &|| true)
+            .unwrap_err()
+            .code,
+        FaultCode::Cancelled
+    );
     assert!(!dir.path().join("a").exists());
     assert!(!outside.path().join("file").exists());
 }
@@ -68,13 +119,27 @@ fn creation_and_overwrite_revision_guards() {
     let ops = FileOps::new(dir.path()).unwrap();
     let mut save = |_: &Backup| Ok("fixture-backup".to_string());
     let p = Path::new("a");
-    let result = ops.write(p, "first", "missing", false, &mut save, &|| false).unwrap();
+    let result = ops
+        .write(p, "first", "missing", false, &mut save, &|| false)
+        .unwrap();
     assert!(result.verified);
-    assert_eq!(fs::metadata(dir.path().join(p)).unwrap().mode() & 0o777, 0o600);
-    assert_eq!(ops.write(p, "second", "missing", false, &mut save, &|| false).unwrap_err().code, FaultCode::StaleRevision);
+    assert_eq!(
+        fs::metadata(dir.path().join(p)).unwrap().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        ops.write(p, "second", "missing", false, &mut save, &|| false)
+            .unwrap_err()
+            .code,
+        FaultCode::StaleRevision
+    );
     fs::set_permissions(dir.path().join(p), fs::Permissions::from_mode(0o640)).unwrap();
-    ops.write(p, "second", &result.revision, false, &mut save, &|| false).unwrap();
-    assert_eq!(fs::metadata(dir.path().join(p)).unwrap().mode() & 0o777, 0o640);
+    ops.write(p, "second", &result.revision, false, &mut save, &|| false)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(dir.path().join(p)).unwrap().mode() & 0o777,
+        0o640
+    );
 }
 
 #[test]
@@ -84,10 +149,29 @@ fn rejects_fifo_and_invalid_utf8_edits() {
     let ops = FileOps::new(dir.path()).unwrap();
     let fifo = CString::new(dir.path().join("fifo").as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    assert_eq!(ops.move_file(Path::new("fifo"), Path::new("dest"), None, &|| false).unwrap_err().code, FaultCode::Unsupported);
+    assert_eq!(
+        ops.move_file(Path::new("fifo"), Path::new("dest"), None, &|| false)
+            .unwrap_err()
+            .code,
+        FaultCode::Unsupported
+    );
     fs::write(dir.path().join("binary"), [0xff, 0]).unwrap();
     let mut save = |_: &Backup| Ok("fixture-backup".to_string());
-    assert_eq!(ops.patch(Path::new("binary"), "x", "y", &revision(&[0xff, 0]), 1, false, &mut save, &|| false).unwrap_err().code, FaultCode::Unsupported);
+    assert_eq!(
+        ops.patch(
+            Path::new("binary"),
+            "x",
+            "y",
+            &revision(&[0xff, 0]),
+            1,
+            false,
+            &mut save,
+            &|| false
+        )
+        .unwrap_err()
+        .code,
+        FaultCode::Unsupported
+    );
 }
 
 #[test]
@@ -99,7 +183,16 @@ fn independent_writer_during_backup_is_not_overwritten() {
         fs::write(&file, b"independent writer").unwrap();
         Ok("fixture-backup".to_string())
     };
-    let error = ops.write(Path::new("a"), "candidate", "missing", false, &mut save, &|| false).unwrap_err();
+    let error = ops
+        .write(
+            Path::new("a"),
+            "candidate",
+            "missing",
+            false,
+            &mut save,
+            &|| false,
+        )
+        .unwrap_err();
     assert_eq!(error.code, FaultCode::StaleRevision);
     assert_eq!(fs::read(&file).unwrap(), b"independent writer");
 }
@@ -111,13 +204,18 @@ fn simultaneous_moves_have_one_winner() {
     fs::write(dir.path().join("one"), b"one").unwrap();
     fs::write(dir.path().join("two"), b"two").unwrap();
     let (a, b) = std::thread::scope(|s| {
-        let a = s.spawn(|| ops.move_file(Path::new("one"), Path::new("destination"), None, &|| false));
-        let b = s.spawn(|| ops.move_file(Path::new("two"), Path::new("destination"), None, &|| false));
+        let a =
+            s.spawn(|| ops.move_file(Path::new("one"), Path::new("destination"), None, &|| false));
+        let b =
+            s.spawn(|| ops.move_file(Path::new("two"), Path::new("destination"), None, &|| false));
         (a.join().unwrap(), b.join().unwrap())
     });
     assert_ne!(a.is_ok(), b.is_ok());
     let retained = if a.is_ok() { "two" } else { "one" };
-    assert_eq!(fs::read(dir.path().join(retained)).unwrap(), retained.as_bytes());
+    assert_eq!(
+        fs::read(dir.path().join(retained)).unwrap(),
+        retained.as_bytes()
+    );
 }
 
 #[test]
@@ -125,6 +223,8 @@ fn backup_failure_does_not_publish() {
     let dir = tempfile::tempdir().unwrap();
     let ops = FileOps::new(dir.path()).unwrap();
     let mut save = |_: &Backup| Err(std::io::Error::other("fixture backup failure").into());
-    assert!(ops.write(Path::new("a"), "no", "missing", false, &mut save, &|| false).is_err());
+    assert!(ops
+        .write(Path::new("a"), "no", "missing", false, &mut save, &|| false)
+        .is_err());
     assert!(!dir.path().join("a").exists());
 }

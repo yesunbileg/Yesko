@@ -10,10 +10,14 @@ use yesko_exec::{
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("--interactive-worker") {
-        if a.len() < 5 { std::process::exit(2); }
-        if yesko_exec::native_pty::interactive_worker_main(
-            Path::new(&a[2]), &a[3], &a[4], &a[5..],
-        ).is_err() { std::process::exit(1); }
+        if a.len() < 5 {
+            std::process::exit(2);
+        }
+        if yesko_exec::native_pty::interactive_worker_main(Path::new(&a[2]), &a[3], &a[4], &a[5..])
+            .is_err()
+        {
+            std::process::exit(1);
+        }
         return;
     }
     if a.get(1).map(String::as_str) == Some("--test-supervisor") {

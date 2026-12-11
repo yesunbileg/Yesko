@@ -52,7 +52,9 @@ fn select_runtime(own_path: &Path, own: &Metadata) -> Result<PathBuf, &'static s
     if let Some(value) = env::var_os("OMNIMCP_BIN").filter(|value| !value.is_empty()) {
         let error = "OMNIMCP_BIN must name a runtime executable, not this launcher";
         let path = absolute(Path::new(&value)).map_err(|_| error)?;
-        return executable(&path, own_path, own).then_some(path).ok_or(error);
+        return executable(&path, own_path, own)
+            .then_some(path)
+            .ok_or(error);
     }
 
     let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());

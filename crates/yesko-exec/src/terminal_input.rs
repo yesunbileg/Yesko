@@ -14,8 +14,13 @@ enum State {
     Csi(String),
     DiscardCsi,
     Ss3,
-    ControlString { osc: bool, escaped: bool },
-    Paste { matched: usize },
+    ControlString {
+        osc: bool,
+        escaped: bool,
+    },
+    Paste {
+        matched: usize,
+    },
     Intermediate,
 }
 
@@ -43,8 +48,14 @@ impl TerminalInput {
                 State::Ground => match ch {
                     '\x1b' => State::Escape,
                     '\u{9b}' => State::Csi(String::new()),
-                    '\u{9d}' => State::ControlString { osc: true, escaped: false },
-                    '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => State::ControlString { osc: false, escaped: false },
+                    '\u{9d}' => State::ControlString {
+                        osc: true,
+                        escaped: false,
+                    },
+                    '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => State::ControlString {
+                        osc: false,
+                        escaped: false,
+                    },
                     _ => {
                         events.push(TerminalEvent::Key(ch));
                         State::Ground
@@ -53,8 +64,14 @@ impl TerminalInput {
                 State::Escape => match ch {
                     '[' => State::Csi(String::new()),
                     'O' => State::Ss3,
-                    ']' => State::ControlString { osc: true, escaped: false },
-                    'P' | 'X' | '^' | '_' => State::ControlString { osc: false, escaped: false },
+                    ']' => State::ControlString {
+                        osc: true,
+                        escaped: false,
+                    },
+                    'P' | 'X' | '^' | '_' => State::ControlString {
+                        osc: false,
+                        escaped: false,
+                    },
                     '\x1b' => State::Escape,
                     '\x20'..='\x2f' => State::Intermediate,
                     _ => State::Ground,
@@ -98,7 +115,10 @@ impl TerminalInput {
                     if (osc && ch == '\x07') || ch == '\u{9c}' || (escaped && ch == '\\') {
                         State::Ground
                     } else {
-                        State::ControlString { osc, escaped: ch == '\x1b' }
+                        State::ControlString {
+                            osc,
+                            escaped: ch == '\x1b',
+                        }
                     }
                 }
                 State::Paste { matched } => {
@@ -107,10 +127,14 @@ impl TerminalInput {
                         if matched + 1 == END.len() {
                             State::Ground
                         } else {
-                            State::Paste { matched: matched + 1 }
+                            State::Paste {
+                                matched: matched + 1,
+                            }
                         }
                     } else {
-                        State::Paste { matched: if ch == '\x1b' { 1 } else { 0 } }
+                        State::Paste {
+                            matched: if ch == '\x1b' { 1 } else { 0 },
+                        }
                     }
                 }
             };

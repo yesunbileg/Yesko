@@ -1,30 +1,63 @@
 //! Native CLI front door. The runtime adapter is injected; no Python or shell fallback.
-use crate::{rpc_exit, Cli, Gpt, Worker, journal::{JournalOptions, ReplayOptions}};
+use crate::{
+    journal::{JournalOptions, ReplayOptions},
+    rpc_exit, Cli, Gpt, Worker,
+};
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Policy { pub readonly: bool, pub dry_run: bool }
+pub struct Policy {
+    pub readonly: bool,
+    pub dry_run: bool,
+}
 #[derive(Debug, PartialEq)]
 pub enum Route {
-    Serve, Rpc(Value), Worker(Worker), Gpt(Gpt),
-    Doctor { quick: bool }, ConfigMigrate, EmergencyStop,
-    Journal(JournalOptions), Replay(ReplayOptions, (bool, bool)),
+    Serve,
+    Rpc(Value),
+    Worker(Worker),
+    Gpt(Gpt),
+    Doctor {
+        quick: bool,
+    },
+    ConfigMigrate,
+    EmergencyStop,
+    Journal(JournalOptions),
+    Replay(ReplayOptions, (bool, bool)),
     // Native integration handles these verbs; no automatic legacy process.
-    NativeVerb { name: String, args: Vec<String>, policy: (bool, bool) },
+    NativeVerb {
+        name: String,
+        args: Vec<String>,
+        policy: (bool, bool),
+    },
 }
-pub trait Host { fn run(&mut self, route: Route) -> Result<Value, String>; }
+pub trait Host {
+    fn run(&mut self, route: Route) -> Result<Value, String>;
+}
 #[derive(Debug, PartialEq)]
-pub struct Output { pub exit_code: i32, pub body: Value }
+pub struct Output {
+    pub exit_code: i32,
+    pub body: Value,
+}
 const HELP: &str = "OmniMCP: discover observe act workflow job events artifact worker\nOwner: doctor config migrate stop journal replay skill codex-usage serve\nNo arguments: MCP stdio server. Use VERB --help.";
 const GPT_HELP: &str = "gpt: dashboard; tunnel: start; stop: stop; reset: clear counters\nDashboard: Q close, R reconnect, S stop, Space modules, C connection, ? help";
-fn output(code: i32, body: Value) -> Output { Output { exit_code: code, body } }
+fn output(code: i32, body: Value) -> Output {
+    Output {
+        exit_code: code,
+        body,
+    }
+}
 fn run(host: &mut impl Host, route: Route, compact: bool) -> Result<Output, String> {
     let result = host.run(route)?;
     // Unlike compact RPC, native backends must explicitly return a result status.
-    let code = if compact { rpc_exit(&result) } else {
+    let code = if compact {
+        rpc_exit(&result)
+    } else {
         match result.get("status").and_then(Value::as_str) {
-            Some("ok") => 0, Some("refused" | "permission_required") => 3,
-            Some("usage") => 2, Some("no_result") => 4, _ => 1,
+            Some("ok") => 0,
+            Some("refused" | "permission_required") => 3,
+            Some("usage") => 2,
+            Some("no_result") => 4,
+            _ => 1,
         }
     };
     Ok(output(code, result))
@@ -77,5 +110,9 @@ pub fn dispatch(cli: Cli, policy: Policy, host: &mut impl Host) -> Result<Output
     }
 }
 pub fn dispatch_gpt(command: Gpt, host: &mut impl Host) -> Result<Output, String> {
-    if command == Gpt::Help { Ok(output(0, json!(GPT_HELP))) } else { run(host, Route::Gpt(command), false) }
+    if command == Gpt::Help {
+        Ok(output(0, json!(GPT_HELP)))
+    } else {
+        run(host, Route::Gpt(command), false)
+    }
 }

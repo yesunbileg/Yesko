@@ -9,7 +9,10 @@ fn spec() -> Value {
 fn assignment_and_page_protocol() {
     let s = spec();
     assert_eq!(s["taskKey"], "T1:r1");
-    assert_eq!(s["requestId"], "ssa-v2-b8fbacfbe5570b253673956a8bd619e40cbc9594ee06d3c2");
+    assert_eq!(
+        s["requestId"],
+        "ssa-v2-b8fbacfbe5570b253673956a8bd619e40cbc9594ee06d3c2"
+    );
     let a = assignment_block(&s).unwrap();
     let r = receipt_block(&s, "READY_FOR_REVIEW", vec!["fixture".into()], None).unwrap();
     let page = json!({"structuredContent":{"content":{"page_id":s["pageId"],"blocks":[{"id":"a","hash":"h","markdown":a},{"id":"b","hash":"i","markdown":r}]}}});
@@ -18,7 +21,9 @@ fn assignment_and_page_protocol() {
     assert_eq!(decoded.receipt.unwrap()["status"], "READY_FOR_REVIEW");
     assert!(decoded.page_revision.starts_with("sha256:"));
     let mut dup = page.clone();
-    let blocks = dup["structuredContent"]["content"]["blocks"].as_array_mut().unwrap();
+    let blocks = dup["structuredContent"]["content"]["blocks"]
+        .as_array_mut()
+        .unwrap();
     blocks.push(blocks[0].clone());
     assert!(decode_space_page(&dup, s["pageId"].as_str().unwrap()).is_err());
     assert!(decode_space_page(&page, "wrong").is_err());
@@ -28,8 +33,18 @@ fn assignment_and_page_protocol() {
 fn bridge_never_sends_own_to_legacy_local() {
     let s = spec();
     let mut calls = 0;
-    let mut host = |_: Value| { calls += 1; Ok(json!({})) };
-    assert!(submit(BridgeMode::LocalOnly, &s, "synthetic", s["requestId"].as_str().unwrap(), &mut host).is_err());
+    let mut host = |_: Value| {
+        calls += 1;
+        Ok(json!({}))
+    };
+    assert!(submit(
+        BridgeMode::LocalOnly,
+        &s,
+        "synthetic",
+        s["requestId"].as_str().unwrap(),
+        &mut host
+    )
+    .is_err());
     assert_eq!(calls, 0);
     assert!(BridgeMode::environment_aware(false).is_err());
 }
@@ -41,14 +56,29 @@ fn bridge_requires_exact_identity_environment_and_stream() {
     let mode = BridgeMode::environment_aware(true).unwrap();
     let mut host = |req: Value| {
         assert_eq!(req["environment"], "own");
-        Ok(json!({"request_id":id,"job_id":"jfixture","agent_id":s["agentId"],"environment":"own","report_mode":"space","status":"queued","delivery_status":"pending"}))
+        Ok(
+            json!({"request_id":id,"job_id":"jfixture","agent_id":s["agentId"],"environment":"own","report_mode":"space","status":"queued","delivery_status":"pending"}),
+        )
     };
     let sub = submit(mode, &s, "synthetic", id, &mut host).unwrap();
     assert!(sub.queue_accepted);
     assert!(!sub.submitted);
-    let mut observe_host = |_: Value| Ok(json!({"request_id":id,"job_id":"jfixture","agent_id":s["agentId"],"environment":"own","report_mode":"space","status":"completed","remote_state":"finished","stream_confirmed":false}));
-    assert_eq!(observe(mode, &s, id, Some("jfixture"), &mut observe_host).unwrap().chat_status, ChatStatus::Unknown);
-    let mut wrong = |_: Value| Ok(json!({"request_id":id,"job_id":"jfixture","agent_id":s["agentId"],"environment":"local","report_mode":"local","status":"running"}));
+    let mut observe_host = |_: Value| {
+        Ok(
+            json!({"request_id":id,"job_id":"jfixture","agent_id":s["agentId"],"environment":"own","report_mode":"space","status":"completed","remote_state":"finished","stream_confirmed":false}),
+        )
+    };
+    assert_eq!(
+        observe(mode, &s, id, Some("jfixture"), &mut observe_host)
+            .unwrap()
+            .chat_status,
+        ChatStatus::Unknown
+    );
+    let mut wrong = |_: Value| {
+        Ok(
+            json!({"request_id":id,"job_id":"jfixture","agent_id":s["agentId"],"environment":"local","report_mode":"local","status":"running"}),
+        )
+    };
     assert!(submit(mode, &s, "synthetic", id, &mut wrong).is_err());
 }
 
@@ -73,25 +103,51 @@ fn receipt_and_independent_review_gates() {
 
 #[test]
 fn scheduler_does_not_dispatch_when_verified_chat_is_unknown() {
-    struct Fixture { tasks: Vec<TaskSnapshot>, dispatched: usize }
+    struct Fixture {
+        tasks: Vec<TaskSnapshot>,
+        dispatched: usize,
+    }
     impl SchedulerHost for Fixture {
-        fn list(&self) -> Vec<TaskSnapshot> { self.tasks.clone() }
-        fn perform(&mut self, key: &str, op: OperationKind) -> yesko_integrations::statussa::Result<()> {
-            if op == OperationKind::Dispatch { self.dispatched += 1; }
+        fn list(&self) -> Vec<TaskSnapshot> {
+            self.tasks.clone()
+        }
+        fn perform(
+            &mut self,
+            key: &str,
+            op: OperationKind,
+        ) -> yesko_integrations::statussa::Result<()> {
+            if op == OperationKind::Dispatch {
+                self.dispatched += 1;
+            }
             assert_ne!(key, "next");
             Ok(())
         }
     }
-    let mut fixture = Fixture { tasks: vec![
-        TaskSnapshot { key:"previous".into(), task_status:"VERIFIED_DONE".into(), dispatch_status:"SUBMITTED".into(), chat_status:"UNKNOWN".into(), depends_on:vec![] },
-        TaskSnapshot { key:"next".into(), task_status:"ASSIGNED".into(), dispatch_status:"NOT_SENT".into(), chat_status:"NOT_SENT".into(), depends_on:vec!["previous".into()] },
-    ], dispatched:0 };
+    let mut fixture = Fixture {
+        tasks: vec![
+            TaskSnapshot {
+                key: "previous".into(),
+                task_status: "VERIFIED_DONE".into(),
+                dispatch_status: "SUBMITTED".into(),
+                chat_status: "UNKNOWN".into(),
+                depends_on: vec![],
+            },
+            TaskSnapshot {
+                key: "next".into(),
+                task_status: "ASSIGNED".into(),
+                dispatch_status: "NOT_SENT".into(),
+                chat_status: "NOT_SENT".into(),
+                depends_on: vec!["previous".into()],
+            },
+        ],
+        dispatched: 0,
+    };
     let scheduler = Scheduler::new(1, 2).unwrap();
     let tick = scheduler.tick(&mut fixture, || false);
     assert_eq!(tick.status, "TICK_COMPLETE");
     assert_eq!(tick.operations.len(), 1);
     assert_eq!(tick.operations[0].kind, OperationKind::ObserveChat);
-    assert_eq!(fixture.dispatched,0);
+    assert_eq!(fixture.dispatched, 0);
     scheduler.stop();
     assert_eq!(scheduler.tick(&mut fixture, || false).status, "STOPPED");
 }
@@ -102,7 +158,9 @@ fn authorized_space_reader_binds_requested_page() {
     let id = s["pageId"].as_str().unwrap();
     let mut read = |request: Value| {
         assert_eq!(request, json!({"page_id": id}));
-        Ok(json!({"structuredContent":{"content":{"page_id":id,"blocks":[{"id":"a","hash":"h","markdown":assignment_block(&s).unwrap()}]}}}))
+        Ok(
+            json!({"structuredContent":{"content":{"page_id":id,"blocks":[{"id":"a","hash":"h","markdown":assignment_block(&s).unwrap()}]}}}),
+        )
     };
     assert_eq!(read_space_page(id, &mut read).unwrap().assignment, s);
 }
@@ -111,11 +169,27 @@ fn authorized_space_reader_binds_requested_page() {
 fn scheduler_reports_ledger_read_error_as_hold() {
     struct Broken;
     impl SchedulerHost for Broken {
-        fn list(&self) -> Vec<TaskSnapshot> { vec![] }
-        fn read_error(&self) -> Option<&'static str> { Some("ledger_io_failed") }
-        fn perform(&mut self, _: &str, _: OperationKind) -> yesko_integrations::statussa::Result<()> { panic!("must not dispatch") }
+        fn list(&self) -> Vec<TaskSnapshot> {
+            vec![]
+        }
+        fn read_error(&self) -> Option<&'static str> {
+            Some("ledger_io_failed")
+        }
+        fn perform(
+            &mut self,
+            _: &str,
+            _: OperationKind,
+        ) -> yesko_integrations::statussa::Result<()> {
+            panic!("must not dispatch")
+        }
     }
-    assert_eq!(Scheduler::new(1, 2).unwrap().tick(&mut Broken, || false).status, "HOLD");
+    assert_eq!(
+        Scheduler::new(1, 2)
+            .unwrap()
+            .tick(&mut Broken, || false)
+            .status,
+        "HOLD"
+    );
 }
 
 #[test]
