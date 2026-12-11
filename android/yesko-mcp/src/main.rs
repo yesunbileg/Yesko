@@ -287,10 +287,10 @@ fn config(args: &[String]) -> Result<Option<Config>, &'static str> {
     if args == ["--help"] || args == ["-h"] {
         return Ok(None);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)
-        .ok_or("HOME is required; pass --root for an explicit directory")?;
     let raw = match args {
-        [] => home,
+        [] => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME is required; pass --root for an explicit directory")?,
         [flag, value] if flag == "--root" => PathBuf::from(value),
         _ => return Err("Usage: yesko-android-mcp [--root ABSOLUTE_DIRECTORY]"),
     };
