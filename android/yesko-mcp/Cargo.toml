@@ -1,0 +1,13 @@
+[package]
+name = "yesko-android-mcp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Read-only local MCP stdio server for Android Termux"
+
+# Separate workspace: no Linux/Hyprland-only Yesko dependencies are built.
+[workspace]
+resolver = "2"
+
+[dependencies]
+serde_json = "1"
