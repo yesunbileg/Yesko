@@ -1,0 +1,9 @@
+[
+  {"request":{"op":"observe","action":"file.write","params":{"path":"/synthetic/never-created","text":"bad","expected_revision":"missing"}},"status":"permission_required"},
+  {"request":{"op":"act","action":"system.snapshot","params":{"extra":1}},"status":"invalid_params"},
+  {"request":{"op":"observe","action":"file.read","params":{"path":42}},"status":"invalid_params"},
+  {"request":{"op":"observe","action":"unknown"},"status":"unsupported"},
+  {"request":{"op":"discover","limit":-1},"status":"invalid_params"},
+  {"request":{"op":"act","action":"system.snapshot","auth_retry":"false"},"status":"invalid_params"},
+  {"request":{"op":"job","cancel":true},"status":"invalid_params"}
+]

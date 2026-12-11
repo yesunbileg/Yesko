@@ -1,0 +1,213 @@
+{
+  "discover": {
+    "type": "object",
+    "properties": {
+      "readonly": {
+        "type": "boolean",
+        "default": false
+      },
+      "query": {
+        "type": "string",
+        "default": ""
+      },
+      "action": {
+        "type": "string",
+        "default": ""
+      },
+      "offset": {
+        "type": "integer",
+        "default": 0
+      },
+      "limit": {
+        "type": "integer",
+        "default": 30
+      },
+      "exact": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "observe": {
+    "type": "object",
+    "properties": {
+      "readonly": {
+        "type": "boolean",
+        "default": false
+      },
+      "action": {
+        "type": "string"
+      },
+      "params": {
+        "type": "object",
+        "default": {}
+      },
+      "fields": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "filter": {
+        "type": "object",
+        "default": {}
+      },
+      "offset": {
+        "type": "integer",
+        "default": 0
+      },
+      "limit": {
+        "type": "integer",
+        "default": 30
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  },
+  "act": {
+    "type": "object",
+    "properties": {
+      "readonly": {
+        "type": "boolean",
+        "default": false
+      },
+      "action": {
+        "type": "string"
+      },
+      "params": {
+        "type": "object",
+        "default": {}
+      },
+      "background": {
+        "type": "boolean",
+        "default": true
+      },
+      "auth_retry": {
+        "type": "boolean",
+        "default": false
+      },
+      "dryrun": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  },
+  "workflow": {
+    "type": "object",
+    "properties": {
+      "readonly": {
+        "type": "boolean",
+        "default": false
+      },
+      "steps": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "timeout_s": {
+        "type": "number",
+        "default": 3600.0
+      },
+      "dryrun": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "required": [
+      "steps"
+    ],
+    "additionalProperties": false
+  },
+  "job": {
+    "type": "object",
+    "properties": {
+      "readonly": {
+        "type": "boolean",
+        "default": false
+      },
+      "job_id": {
+        "type": "string",
+        "default": ""
+      },
+      "cancel": {
+        "type": "boolean",
+        "default": false
+      },
+      "offset": {
+        "type": "integer",
+        "default": 0
+      },
+      "limit": {
+        "type": "integer",
+        "default": 30
+      },
+      "dryrun": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "events": {
+    "type": "object",
+    "properties": {
+      "readonly": {
+        "type": "boolean",
+        "default": false
+      },
+      "since": {
+        "type": "integer",
+        "default": 0
+      },
+      "limit": {
+        "type": "integer",
+        "default": 50
+      },
+      "kind": {
+        "type": "string",
+        "default": ""
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "artifact": {
+    "type": "object",
+    "properties": {
+      "readonly": {
+        "type": "boolean",
+        "default": false
+      },
+      "ref": {
+        "type": "string"
+      },
+      "offset": {
+        "type": "integer",
+        "default": 0
+      },
+      "length": {
+        "type": "integer",
+        "default": 8192
+      },
+      "binary": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "required": [
+      "ref"
+    ],
+    "additionalProperties": false
+  }
+}

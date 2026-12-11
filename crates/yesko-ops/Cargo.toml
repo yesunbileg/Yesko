@@ -1,0 +1,10 @@
+# Standalone review harness only; do not replace the leader's yesko-ops manifest.
+[package]
+name = "yesko-ops"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "yesko-codex-launcher"
+path = "src/bin/yesko-codex-launcher.rs"

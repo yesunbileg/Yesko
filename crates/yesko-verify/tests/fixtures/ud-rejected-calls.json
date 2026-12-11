@@ -1,0 +1,26 @@
+[
+  {
+    "name": "agent_start",
+    "arguments": {}
+  },
+  {
+    "name": "agent_status",
+    "arguments": {}
+  },
+  {
+    "name": "agent_send",
+    "arguments": {}
+  },
+  {
+    "name": "agent_stop",
+    "arguments": {}
+  },
+  {
+    "name": "developer_settings",
+    "arguments": {}
+  },
+  {
+    "name": "developer_settings_update",
+    "arguments": {}
+  }
+]
