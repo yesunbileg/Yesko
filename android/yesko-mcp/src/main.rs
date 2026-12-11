@@ -288,11 +288,8 @@ fn config(args: &[String]) -> Result<Option<Config>, &'static str> {
         return Ok(None);
     }
     let raw = match args {
-        [] => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or("HOME is required; pass --root for an explicit directory")?,
         [flag, value] if flag == "--root" => PathBuf::from(value),
-        _ => return Err("Usage: yesko-android-mcp [--root ABSOLUTE_DIRECTORY]"),
+        _ => return Err("Usage: yesko-android-mcp --root ABSOLUTE_DIRECTORY"),
     };
     if !raw.is_absolute() {
         return Err("Root must be an absolute directory");
@@ -307,7 +304,7 @@ fn config(args: &[String]) -> Result<Option<Config>, &'static str> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match config(&args) {
-        Ok(None) => println!("Usage: yesko-android-mcp [--root ABSOLUTE_DIRECTORY]\nRead-only stdio MCP server for Termux."),
+        Ok(None) => println!("Usage: yesko-android-mcp --root ABSOLUTE_DIRECTORY\nRead-only stdio MCP server for Termux."),
         Ok(Some(cfg)) => {
             if let Err(error) = serve(io::stdin().lock(), &mut io::stdout().lock(), &cfg) {
                 eprintln!("yesko-android-mcp: {error}");
@@ -390,6 +387,12 @@ mod tests {
         for row in rows.iter().skip(1) {
             assert_eq!(row["result"]["isError"], true);
         }
+    }
+
+    #[test]
+    fn requires_explicit_root_for_private_data_safety() {
+        assert!(config(&[]).is_err());
+        assert!(config(&["--root".to_owned(), "relative".to_owned()]).is_err());
     }
 
     #[test]
