@@ -1,0 +1,53 @@
+#!/bin/sh
+# Yesko Rust MCP plugin launcher; never falls back to legacy OmniMCP.
+set -eu
+
+plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+self=$(readlink -f -- "$0" 2>/dev/null || printf '%s/%s' "$plugin_dir" "$(basename -- "$0")")
+runtime=
+
+choose_runtime() {
+    [ -n "$1" ] && [ -x "$1" ] || return 1
+    resolved=$(readlink -f -- "$1" 2>/dev/null || printf '%s' "$1")
+    [ "$resolved" != "$self" ] || return 1
+    runtime=$1
+}
+
+if [ -n "${YESKO_MCP_BIN:-}" ]; then
+    if ! choose_runtime "$YESKO_MCP_BIN"; then
+        echo 'Yesko plugin: YESKO_MCP_BIN must name a valid yesko-mcp executable, not this launcher' >&2
+        exit 127
+    fi
+else
+    for candidate in \
+        "$(command -v yesko-mcp 2>/dev/null || true)" \
+        "${HOME:-}/.local/bin/yesko-mcp" \
+        "/usr/local/bin/yesko-mcp" \
+        "$plugin_dir/../../../target/release/yesko-mcp" \
+        "$plugin_dir/../../../target/debug/yesko-mcp"
+    do
+        if choose_runtime "$candidate"; then
+            break
+        fi
+    done
+    if [ -z "$runtime" ]; then
+        echo 'Yesko plugin: install yesko-mcp or set YESKO_MCP_BIN to its executable' >&2
+        exit 127
+    fi
+fi
+
+has_root=0
+has_help=0
+for arg in "$@"; do
+    case "$arg" in
+        --root) has_root=1 ;;
+        --help|-h) has_help=1 ;;
+    esac
+done
+
+export WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+if [ "$has_root" -eq 0 ] && [ "$has_help" -eq 0 ]; then
+    root_dir="${YESKO_MCP_ROOT:-${HOME:-/tmp}}"
+    exec "$runtime" --root "$root_dir" "$@"
+fi
+exec "$runtime" "$@"

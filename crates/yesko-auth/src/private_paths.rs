@@ -86,7 +86,7 @@ fn mkdir_at(parent: &File, name: &CString) -> io::Result<()> {
 }
 fn parent(path: &Path, create_ancestors: bool) -> io::Result<(File, CString)> {
     let path = abs(path)?;
-    let mut fd = owned(unsafe { libc::open(b"/\0".as_ptr().cast(), DIR) })?;
+    let mut fd = owned(unsafe { libc::open(c"/".as_ptr(), DIR) })?;
     let root = stat(&fd)?;
     if root.st_uid != 0 || root.st_mode & 0o022 != 0 {
         return Err(deny());

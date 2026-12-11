@@ -223,7 +223,10 @@ impl Controller {
         self.tx(|tx|{
             if let Some(old)=load(tx,key)?{return if old["spec"]==s{Ok(old)}else{Err("revision_conflict")};}
             for dep in s["dependsOn"].as_array().ok_or("invalid_assignment")?{if load(tx,dep.as_str().ok_or("invalid_assignment")?)?.is_none(){return Err("dependency_not_found");}}
-            for p in list(tx)?{let prior=&p["spec"];if prior["agentId"]!=s["agentId"]&&prior["pageId"]!=s["pageId"]{continue;}if prior["agentId"]!=s["agentId"]||prior["pageId"]!=s["pageId"]{return Err("agent_page_binding_conflict");}if !matches!(p["taskStatus"].as_str(),Some("VERIFIED_DONE"|"CANCELLED"))||!matches!(p["chatStatus"].as_str(),Some("IDLE"|"NOT_SENT")){return Err("agent_not_reusable");}if prior["taskId"]==s["taskId"]&&prior["revision"].as_u64()>=s["revision"].as_u64(){return Err("stale_revision");}}
+            for p in list(tx)?{let prior=&p["spec"];if prior["agentId"]!=s["agentId"]&&prior["pageId"]!=s["pageId"]{continue;}
+            if prior["agentId"]!=s["agentId"]||prior["pageId"]!=s["pageId"]{return Err("agent_page_binding_conflict");}
+            if !matches!(p["taskStatus"].as_str(),Some("VERIFIED_DONE"|"CANCELLED"))||!matches!(p["chatStatus"].as_str(),Some("IDLE"|"NOT_SENT")){return Err("agent_not_reusable");}
+            if prior["taskId"]==s["taskId"]&&prior["revision"].as_u64()>=s["revision"].as_u64(){return Err("stale_revision");}}
             let t=json!({"spec":s,"taskStatus":"ASSIGNED","dispatchStatus":"NOT_SENT","chatStatus":"NOT_SENT","jobRef":null,"receipt":null,"reportHash":null,"review":null});
             db(tx.execute("INSERT INTO tasks VALUES(?1,?2,?3,?4,?5)",params![key,s["requestId"].as_str(),s["agentId"].as_str(),s["pageId"].as_str(),t.to_string()]))?;event(tx,key,"ASSIGNED",&json!({}))?;Ok(t)
         })
@@ -447,7 +450,9 @@ impl Controller {
         let v = h.verify(s, &t["receipt"], hash)?;
         statussa::validate_review(s, hash, &v)?;
         self.refresh_page(key, h)?;
-        self.tx(|tx|{let mut cur=must(tx,key)?;if cur["reportHash"]!=hash{return Err("report_changed");}if cur["taskStatus"]=="VERIFIED_DONE"{return Ok(cur);}if cur["taskStatus"]!="READY_FOR_REVIEW"{return Err("review_state_changed");}let review=json!({"reviewerId":v["reviewerId"],"artifactHash":v["artifactHash"],"reportHash":hash});cur["review"]=review.clone();cur["taskStatus"]=json!("VERIFIED_DONE");save(tx,cur,"VERIFIED_DONE",review)})
+        self.tx(|tx|{let mut cur=must(tx,key)?;if cur["reportHash"]!=hash{return Err("report_changed");}
+            if cur["taskStatus"]=="VERIFIED_DONE"{return Ok(cur);}
+            if cur["taskStatus"]!="READY_FOR_REVIEW"{return Err("review_state_changed");}let review=json!({"reviewerId":v["reviewerId"],"artifactHash":v["artifactHash"],"reportHash":hash});cur["review"]=review.clone();cur["taskStatus"]=json!("VERIFIED_DONE");save(tx,cur,"VERIFIED_DONE",review)})
     }
     pub fn cancel_unsent(&mut self, key: &str) -> Result<Value> {
         self.tx(|tx| {

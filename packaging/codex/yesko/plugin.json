@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "yesko",
+  "version": "0.3.0",
+  "description": "Local Yesko Rust MCP tools and safe desktop/workspace workflow for Codex.",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Yesko",
+        "shortDescription": "Yesko Rust MCP tools",
+        "longDescription": "Connect Codex to the native Yesko Rust MCP server with fail-closed security, confined filesystem inspection, and system diagnostics.",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Interactive"
+        ],
+        "defaultPrompt": [
+          "Check machine_status and inspect my workspace with Yesko."
+        ],
+        "logo": "./assets/icon.svg",
+        "composerIcon": "./assets/icon.svg"
+      }
+    }
+  }
+}

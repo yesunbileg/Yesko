@@ -362,7 +362,7 @@ mod tests {
         )
         .unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("\"hello.txt\""), "output was: {s}");
+        assert!(s.contains("\\\"hello.txt\\\""), "output was: {s}");
         assert!(s.contains("\"id\":3"));
         let _ = fs::remove_dir_all(&root);
     }

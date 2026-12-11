@@ -134,9 +134,8 @@ fn private_open_rejects_hard_linked_db_and_sidecars() {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let alias = root.join(format!("state.sqlite3{suffix}"));
         fs::hard_link(&victim, &alias).unwrap();
-        let err = open_private(&root, DatabaseKind::Omni)
-            .err()
-            .expect("accepted hard-linked state path");
+        let err =
+            open_private(&root, DatabaseKind::Omni).expect_err("accepted hard-linked state path");
         assert_eq!(
             err.to_string(),
             "unsafe state path permissions or type",

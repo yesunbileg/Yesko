@@ -193,7 +193,11 @@ fn language_audit_fails_closed() {
         path: "README.md".into(),
         role: FileRole::NonRuntime,
     };
-    assert!(!audit_languages(&[rust.clone()], false).unwrap().all_rust);
+    assert!(
+        !audit_languages(std::slice::from_ref(&rust), false)
+            .unwrap()
+            .all_rust
+    );
     assert!(
         audit_languages(&[rust.clone(), docs], true)
             .unwrap()

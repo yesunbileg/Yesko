@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+pub mod authorized;
 pub mod compact;
 pub mod compact_cli;
 pub mod dispatch;

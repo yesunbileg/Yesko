@@ -69,7 +69,9 @@ fn stale_reference_and_process_birth() {
     let old = json!({"address":"0x2","pid":7});
     assert!(refs.remember(&old, |_| None).is_err());
     let r = refs.remember(&old, |_| Some(10)).unwrap();
-    assert!(refs.resolve(&r, &[old.clone()], |_| Some(11)).is_err());
+    assert!(refs
+        .resolve(&r, std::slice::from_ref(&old), |_| Some(11))
+        .is_err());
     assert_eq!(refs.resolve(&r, &[old], |_| Some(10)).unwrap(), "0x2");
 }
 

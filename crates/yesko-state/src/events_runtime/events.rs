@@ -138,7 +138,7 @@ impl EventStream {
             let Some((name, payload)) = self.next(deadline)? else {
                 break;
             };
-            if names.contains(name.as_str()) && matcher.map_or(true, |f| f(&name, &payload)) {
+            if names.contains(name.as_str()) && matcher.is_none_or(|f| f(&name, &payload)) {
                 return Ok(Some((name, payload)));
             }
         }

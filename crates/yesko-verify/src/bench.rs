@@ -105,7 +105,7 @@ fn nonnegative(n: f64) -> bool {
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     let i = values.len() / 2;
-    if values.len() % 2 == 0 {
+    if values.len().is_multiple_of(2) {
         values[i - 1] / 2.0 + values[i] / 2.0
     } else {
         values[i]

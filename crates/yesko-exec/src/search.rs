@@ -23,7 +23,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 fn other(message: impl ToString) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, message.to_string())
+    io::Error::other(message.to_string())
 }
 fn hex_id() -> io::Result<String> {
     let mut b = [0u8; 8];

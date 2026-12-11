@@ -28,13 +28,28 @@ impl Drop for Temp {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+fn rg_bin() -> PathBuf {
+    let default = PathBuf::from("/usr/bin/rg");
+    if default.exists() {
+        return default;
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("rg");
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    default
+}
 fn store(t: &Temp) -> SearchStore {
     SearchStore::new(
         &t.0,
         vec![t.0.clone()],
         &t.0.join("state"),
         PathBuf::from(env!("CARGO_BIN_EXE_yesko-search-worker")),
-        PathBuf::from("/usr/bin/rg"),
+        rg_bin(),
     )
     .unwrap()
 }

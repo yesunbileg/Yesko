@@ -323,7 +323,7 @@ impl<H: WorkspaceHost> WorkspaceService<H> {
             provenance,
         } = &r.action
         {
-            if requirements.map_or(true, str::is_empty) && files.is_empty() {
+            if requirements.is_none_or(str::is_empty) && files.is_empty() {
                 return Err(StoreError::InvalidInput);
             }
             if self.store.spec(r.id)?.is_some() {

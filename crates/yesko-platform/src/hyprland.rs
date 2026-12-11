@@ -460,7 +460,7 @@ impl WindowRefs {
 fn mapped(client: &Value) -> bool {
     client
         .get("mapped")
-        .map_or(true, |v| v.as_bool() == Some(true))
+        .is_none_or(|v| v.as_bool() == Some(true))
 }
 fn validate_clients(clients: &[Value]) -> Result<(), Error> {
     let mut addresses = HashSet::new();

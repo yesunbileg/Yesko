@@ -136,7 +136,7 @@ pub fn next_workspace(
         if n < fill {
             return Ok(s.clone());
         }
-        if best.as_ref().map_or(true, |(_, previous)| n < *previous) {
+        if best.as_ref().is_none_or(|(_, previous)| n < *previous) {
             best = Some((s, n));
         }
     }
