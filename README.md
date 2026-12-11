@@ -26,3 +26,18 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 The initial Git repository contains source and Cargo manifests only; build outputs and local secrets are ignored. This repository is not automatically the deployed production runtime. A standalone unified MCP/CLI release still requires source integration and independent validation.
 
 No remote is configured by default; repository pushes or deployments require a separate decision.
+
+## Read-only Rust MCP preview (not deployed)
+
+- `yesko --help` and `yesko --version`: offline CLI output.
+- `yesko serve --root /absolute/allowed/folder`: start the **read-only** MCP stdio transport.
+- `yesko-mcp --root /absolute/allowed/folder`: direct MCP stdio entrypoint.
+- No arguments start an MCP stdio server confined to the current directory.
+- Only `machine_status`, `list_files`, `read_file`, and `codex_usage` are advertised in this preview. Legacy `memory_status` and `memory_ask` are not present.
+- File writing, editing, command execution, background work and other CLI verbs remain unavailable until the owner-authorization bridge and full production host are reviewed.
+
+## Cloud-only source verification
+
+The `.github/workflows/rust.yml` workflow runs on GitHub-hosted Ubuntu runners after push/PR. It uses a pinned Rust 1.100.0 toolchain for formatting, `cargo check --locked`, `cargo test --locked` and Clippy. It does not deploy software. Local desktop Cargo compilation was **not run** in this integration pass. CI PASS is **not yet established**.
+
+Source status is **experimental / not production ready**; Universal Developer and OmniMCP active services remain separate and untouched.

@@ -1935,8 +1935,15 @@ name = "yesko-mcp"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde",
  "serde_json",
  "url",
+ "yesko-auth",
+ "yesko-contract",
+ "yesko-exec",
+ "yesko-integrations",
+ "yesko-platform",
+ "yesko-state",
 ]
 
 [[package]]

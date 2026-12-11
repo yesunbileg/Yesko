@@ -4,3 +4,4 @@ pub mod compact_cli;
 pub mod dispatch;
 pub mod http_pilot;
 pub mod omni_legacy;
+pub mod server;

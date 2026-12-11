@@ -1,0 +1,44 @@
+name: Yesko Rust CI (cloud only)
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  formatting:
+    name: Format (Rust 1.100.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+      - name: Cargo format verification
+        run: cargo +1.100.0 fmt --all -- --check
+
+  acceptance:
+    name: Build, tests, Clippy (Rust 1.100.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy
+      - name: Verify locked workspace metadata
+        run: cargo +1.100.0 metadata --locked --no-deps --format-version 1 > /dev/null
+      - name: Cargo check all targets
+        run: cargo +1.100.0 check --locked --workspace --all-targets
+      - name: Cargo test workspace
+        run: cargo +1.100.0 test --locked --workspace --all-targets
+      - name: Clippy all targets
+        if: success() || failure()
+        run: cargo +1.100.0 clippy --locked --workspace --all-targets -- -D warnings

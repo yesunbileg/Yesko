@@ -6,5 +6,15 @@ publish.workspace = true
 
 [dependencies]
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
+yesko-auth.workspace = true
+yesko-contract.workspace = true
+yesko-exec.workspace = true
+yesko-integrations.workspace = true
+yesko-platform.workspace = true
+yesko-state.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

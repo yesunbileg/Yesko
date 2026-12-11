@@ -19,6 +19,16 @@ edition = "2021"
 publish = false
 
 [workspace.dependencies]
+yesko-contract = { path = "crates/yesko-contract" }
+yesko-auth = { path = "crates/yesko-auth" }
+yesko-platform = { path = "crates/yesko-platform" }
+yesko-state = { path = "crates/yesko-state" }
+yesko-exec = { path = "crates/yesko-exec" }
+yesko-integrations = { path = "crates/yesko-integrations" }
+yesko-mcp = { path = "crates/yesko-mcp" }
+yesko-ops = { path = "crates/yesko-ops" }
+yesko-cli = { path = "crates/yesko-cli" }
+yesko-verify = { path = "crates/yesko-verify" }
 base64 = "0.22"
 chrono = "0.4"
 chrono-tz = "0.10"
