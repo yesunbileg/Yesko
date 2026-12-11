@@ -48,19 +48,16 @@ The binary is:
 
 ## 3. Start the MCP process
 
-```sh
-./target/release/yesko-android-mcp
-```
-
-The server now waits on stdin for JSON-RPC messages. **This is normal.**
-It does not show an interactive chat or start a network port.
-
-The default file root is your Termux `$HOME`. To restrict it to one folder:
+The server **requires an explicit folder** to prevent accidentally exposing
+Termux's private GitHub, SSH or app config files:
 
 ```sh
 mkdir -p ~/yesko-shared
 ./target/release/yesko-android-mcp --root "$HOME/yesko-shared"
 ```
+
+The server now waits on stdin for JSON-RPC messages. **This is normal.**
+It does not show an interactive chat or start a network port.
 
 An MCP client that supports stdio should configure the executable with
 the **absolute Termux path**, e.g.:
@@ -90,6 +87,16 @@ cargo test
 A successful test run on Linux or a successful Android cross-compile on GitHub
 does **not** establish a successful Android runtime test. Validate on the
 phone before trusting it.
+
+```sh
+printf '%s\n' \
+'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"termux","version":"1"},"capabilities":{}}}' \
+'{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}' \
+'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+| ./target/release/yesko-android-mcp --root "$HOME/yesko-shared"
+```
+
+The last response should list `device_info`, `list_files`, and `read_file`.
 
 ## Design limits
 
