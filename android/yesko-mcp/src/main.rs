@@ -143,7 +143,7 @@ fn read_file(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
         return Err("Not a bounded regular file");
     }
     let mut data = Vec::new();
-    file.by_ref().take((MAX_FILE + 1) as u64)
+    Read::by_ref(&mut file).take((MAX_FILE + 1) as u64)
         .read_to_end(&mut data).map_err(|_| "Cannot read file")?;
     if data.len() > MAX_FILE {
         return Err("File exceeds size limit");
