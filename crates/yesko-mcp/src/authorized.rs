@@ -82,26 +82,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_secret_path(path: &Path) -> bool {
-    for comp in path.components() {
-        if let Some(name) = comp.as_os_str().to_str() {
-            let lower = name.to_ascii_lowercase();
-            if lower == ".env"
-                || lower.starts_with(".env.")
-                || lower == "auth.json"
-                || lower == "id_rsa"
-                || lower == "id_ed25519"
-                || lower.ends_with(".pem")
-                || lower.ends_with(".key")
-                || lower.contains("secret")
-                || lower.contains("credentials")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
+use crate::server::is_secret_path;
 
 fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
     if is_secret_path(target) {

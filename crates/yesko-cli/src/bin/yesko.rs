@@ -1,49 +1,74 @@
-//! Minimal first-party CLI for the read-only Yesko Rust MCP preview.
-//! Routes only verified entrypoints; no legacy process or implicit shell fallback.
+//! Yesko's native Rust front door. Bare Yesko opens a read-only operator TUI;
+//! MCP protocol is opt-in via Yesko mcp (or serve), never started implicitly.
 use std::{env, path::PathBuf, process::ExitCode};
-use yesko_cli::parse_omni;
+use yesko_cli::{native_dashboard, parse_omni};
 use yesko_mcp::server::{serve_stdio, ServerConfig};
 
-const HELP: &str = "Yesko Rust preview\nUsage: yesko [serve [--root ABSOLUTE_DIRECTORY] | --help | --version]\n\nNo arguments starts the read-only MCP stdio server.\nOther CLI commands require a reviewed native transport and owner authorization.";
+const HELP: &str = "Yesko Rust | OmniMCP | Universal Developer
+Usage:
+  Yesko                     Native Rust service dashboard (interactive TTY)
+  Yesko tui                 Same dashboard
+  Yesko status [--json]     Observe Rust/OmniMCP/UD state, no mutations
+  Yesko omni                Observe existing OmniMCP service
+  Yesko ud                  Observe existing UD services
+  Yesko mcp [--root DIR]    Native Rust read-only MCP stdio server
+  Yesko serve [--root DIR]  Alias of 'mcp'
+  Yesko --help | --version
 
+Note: OmniMCP and UD are existing services, not replaced by this command.
+Service status does not prove a live client connection.";
+
+#[derive(Debug, PartialEq, Eq)]
 enum Action {
+    Dashboard,
+    Status { json: bool },
+    Omni,
+    Ud,
     Help,
     Version,
     Serve(PathBuf),
 }
 
 fn parse(args: &[String]) -> Result<Action, &'static str> {
-    if args == ["--help"] || args == ["-h"] {
-        return Ok(Action::Help);
+    match args {
+        [] => return Ok(Action::Dashboard),
+        [only] if only == "tui" => return Ok(Action::Dashboard),
+        [only] if only == "status" => return Ok(Action::Status { json: false }),
+        [only, format] if only == "status" && format == "--json" => {
+            return Ok(Action::Status { json: true });
+        }
+        [only] if only == "omni" => return Ok(Action::Omni),
+        [only] if only == "ud" => return Ok(Action::Ud),
+        [only] if only == "--help" || only == "-h" => return Ok(Action::Help),
+        [only] if only == "--version" => return Ok(Action::Version),
+        _ => {}
     }
-    if args == ["--version"] {
-        return Ok(Action::Version);
-    }
-    let root = match args {
-        [] => None,
-        [only] if only == "serve" => None,
-        [serve, opt, root] if serve == "serve" && opt == "--root" => Some(PathBuf::from(root)),
+    let raw = match args {
+        [only] if only == "mcp" || only == "serve" => None,
+        [only, opt, root] if (only == "mcp" || only == "serve") && opt == "--root" => {
+            Some(PathBuf::from(root))
+        }
         _ => {
-            // Route known historical verbs through the Rust parser so that
-            // unfinished behavior fails closed rather than falling back.
+            // Existing legacy verbs remain denied instead of falling through
+            // to the Python OmniMCP, UD bridge or a shell.
             let _ = parse_omni(args, true).map_err(|_| "invalid CLI arguments")?;
             return Err("CLI operation not yet wired to an authorized Rust host");
         }
     };
-    let root = match root {
+    let root = match raw {
         Some(root) => root,
         None => env::current_dir().map_err(|_| "cannot determine working directory")?,
     };
     if !root.is_absolute() {
         return Err("root must be absolute");
     }
-    let root = root
+    let canon = root
         .canonicalize()
         .map_err(|_| "root does not exist or is inaccessible")?;
-    if !root.is_dir() {
+    if !canon.is_dir() {
         return Err("root must be a directory");
     }
-    Ok(Action::Serve(root))
+    Ok(Action::Serve(canon))
 }
 
 fn main() -> ExitCode {
@@ -54,7 +79,7 @@ fn main() -> ExitCode {
     {
         Ok(args) => args,
         Err(_) => {
-            eprintln!("yesko: arguments must be valid UTF-8");
+            eprintln!("Yesko: arguments must be valid UTF-8");
             return ExitCode::from(2);
         }
     };
@@ -64,23 +89,55 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Action::Version) => {
-            println!("yesko {}", env!("CARGO_PKG_VERSION"));
+            println!("Yesko Rust {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Ok(Action::Status { json }) => {
+            let status = native_dashboard::Status::probe();
+            if json {
+                println!("{}", status.json());
+            } else {
+                print!("{}", status.text());
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Action::Omni) => {
+            let status = native_dashboard::Status::probe();
+            println!(
+                "OmniMCP [omnimcp.service]: {} (service only)",
+                status.omnimcp
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Action::Ud) => {
+            let status = native_dashboard::Status::probe();
+            println!(
+                "UD remote: {}, UD tunnel: {} (service only, connection unverified)",
+                status.ud_remote, status.ud_tunnel
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Action::Dashboard) => match native_dashboard::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Yesko: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Action::Serve(root)) => {
             let mut cfg = ServerConfig::new(&root, &root);
             cfg.read_only = true;
             match serve_stdio(cfg) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => {
-                    // The MCP protocol owns stdout; diagnostics go to stderr.
-                    eprintln!("yesko: read-only MCP server unavailable");
+                    // MCP protocol owns stdout; diagnostics go only to stderr.
+                    eprintln!("Yesko: read-only MCP server unavailable");
                     ExitCode::FAILURE
                 }
             }
         }
         Err(message) => {
-            eprintln!("yesko: {message}\n{HELP}");
+            eprintln!("Yesko: {message}\n{HELP}");
             ExitCode::from(2)
         }
     }
@@ -89,24 +146,39 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn help_and_version_are_offline() {
-        assert!(matches!(parse(&["--help".into()]), Ok(Action::Help)));
-        assert!(matches!(parse(&["--version".into()]), Ok(Action::Version)));
+    fn defaults_to_dashboard_and_requires_explicit_mcp() {
+        assert_eq!(parse(&[]), Ok(Action::Dashboard));
+        assert_eq!(parse(&["tui".into()]), Ok(Action::Dashboard));
+        assert_eq!(
+            parse(&["status".into()]),
+            Ok(Action::Status { json: false })
+        );
+        assert_eq!(
+            parse(&["status".into(), "--json".into()]),
+            Ok(Action::Status { json: true })
+        );
+        assert_eq!(parse(&["ud".into()]), Ok(Action::Ud));
+        assert_eq!(parse(&["omni".into()]), Ok(Action::Omni));
+        assert_eq!(parse(&["--help".into()]), Ok(Action::Help));
+        assert_eq!(parse(&["--version".into()]), Ok(Action::Version));
     }
+
     #[test]
-    fn unsupported_or_mutating_commands_fail_closed() {
+    fn mutations_and_invalid_roots_stay_disabled() {
         assert!(parse(&["worker".into(), "stop-all".into()]).is_err());
         assert!(parse(&["act".into(), "something".into()]).is_err());
         assert!(parse(&["serve".into(), "--read-write".into()]).is_err());
-        assert!(parse(&["serve".into(), "--root".into(), "relative".into()]).is_err());
+        assert!(parse(&["mcp".into(), "--read-write".into()]).is_err());
+        assert!(parse(&["mcp".into(), "--root".into(), "relative".into()]).is_err());
         assert!(parse(&["serve".into(), "--root".into()]).is_err());
     }
+
     #[test]
-    fn serve_root_is_explicitly_canonical() {
-        let Action::Serve(path) = parse(&["serve".into(), "--root".into(), "/tmp".into()]).unwrap()
-        else {
-            panic!("expected serve")
+    fn mcp_root_is_canonicalized() {
+        let Ok(Action::Serve(path)) = parse(&["mcp".into(), "--root".into(), "/tmp".into()]) else {
+            panic!("expected native MCP");
         };
         assert_eq!(path, PathBuf::from("/tmp").canonicalize().unwrap());
     }

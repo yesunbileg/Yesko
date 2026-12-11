@@ -1,9 +1,21 @@
 # Yesko Codex Plugin
 
-Native Codex plugin for the Yesko Rust MCP server (`yesko-mcp`).
+Codex plugin for the native Yesko Rust MCP **read-only preview**. Existing OmniMCP and UD services are unaffected.
 
-## Quick Start
+## Install
 
-1. Build `yesko-mcp`: `cargo build --release -p yesko-mcp --bin yesko-mcp`
-2. Run `./packaging/codex/install.sh`
-3. Restart Codex or reload plugins; verify `yesko` appears without duplicate MCP registrations.
+1. Build: `cargo build --locked -p yesko-mcp --bin yesko-mcp`.
+2. Ensure `yesko-mcp` is on PATH or set `YESKO_MCP_BIN` in the Codex environment.
+3. Run `sh packaging/codex/install.sh` from the repository root.
+
+The installer calls Codex's official `plugin marketplace add` and `plugin add` commands, then verifies that `yesko@yesko-local` and its MCP server are enabled. It does not manually write to `config.toml` or replace other plugins.
+
+## Verification
+
+- `codex plugin list --json` — `yesko@yesko-local` must be enabled.
+- `codex mcp list --json` — exactly one `yesko` MCP server.
+- `python3 packaging/codex/tests/live_smoke.py` — isolated marketplace installation, live MCP initialize/tools/list handshake, 4 read-only tools, and uninstall.
+
+Update with `sh packaging/codex/update.sh`; uninstall with `sh packaging/codex/uninstall.sh`. Both use Codex's plugin manager and preserve unrelated plugins.
+
+The local marketplace points at this repository's `packaging/codex` directory; keep the checkout at the same location until you uninstall. This preview does not deploy or replace production services.

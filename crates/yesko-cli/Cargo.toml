@@ -3,7 +3,13 @@ name = "yesko-cli"
 version = "0.1.0"
 edition.workspace = true
 publish = false
+autobins = false
+
+[[bin]]
+name = "Yesko"
+path = "src/bin/yesko.rs"
 
 [dependencies]
 serde_json = "1"
+libc.workspace = true
 yesko-mcp.workspace = true

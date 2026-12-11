@@ -1871,6 +1871,7 @@ dependencies = [
 name = "yesko-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde_json",
  "yesko-mcp",
 ]

@@ -28,7 +28,31 @@ impl ServerConfig {
     }
 }
 
+pub(crate) fn is_secret_path(path: &Path) -> bool {
+    for comp in path.components() {
+        if let Some(name) = comp.as_os_str().to_str() {
+            let lower = name.to_ascii_lowercase();
+            if lower == ".env"
+                || lower.starts_with(".env.")
+                || lower == "auth.json"
+                || lower == "id_rsa"
+                || lower == "id_ed25519"
+                || lower.ends_with(".pem")
+                || lower.ends_with(".key")
+                || lower.contains("secret")
+                || lower.contains("credentials")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
+    if is_secret_path(target) {
+        return Err(ToolFailure::PermissionRequired);
+    }
     let canon_root = root
         .canonicalize()
         .map_err(|_| ToolFailure::PermissionRequired)?;
@@ -43,7 +67,7 @@ fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
     } else {
         return Err(ToolFailure::InvalidArguments);
     };
-    if !canon_target.starts_with(&canon_root) {
+    if !canon_target.starts_with(&canon_root) || is_secret_path(&canon_target) {
         return Err(ToolFailure::PermissionRequired);
     }
     Ok(canon_target)
@@ -182,6 +206,9 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
                     return Err(ToolFailure::Backend);
                 }
                 let entry = entry.map_err(|_| ToolFailure::Backend)?;
+                if is_secret_path(&entry.path()) {
+                    continue;
+                }
                 let ft = entry.file_type().map_err(|_| ToolFailure::Backend)?;
                 entries.push(json!({
                     "name": entry.file_name().to_string_lossy(),

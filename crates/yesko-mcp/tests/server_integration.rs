@@ -151,3 +151,66 @@ fn read_file_rejects_missing_and_non_utf8_content() {
     assert_eq!(result(&rows, 2)["result"]["isError"], true);
     assert_eq!(result(&rows, 3)["result"]["isError"], true);
 }
+
+#[test]
+fn read_only_preview_blocks_secret_files_and_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(root.join("visible.txt"), b"synthetic-public-ok\n").unwrap();
+    fs::write(root.join(".env"), b"SYNTHETIC_SECRET=12345\n").unwrap();
+    fs::write(root.join(".env.local"), b"SYNTHETIC_LOCAL=67890\n").unwrap();
+    fs::write(root.join("auth.json"), b"{\"token\":\"synthetic\"}\n").unwrap();
+    fs::write(root.join("tls.key"), b"SYNTHETIC-KEY\n").unwrap();
+    fs::write(root.join("nested/.env"), b"SYNTHETIC_NESTED=abc\n").unwrap();
+    fs::write(outside.join(".env"), b"SYNTHETIC_OUTSIDE=xyz\n").unwrap();
+
+    symlink(root.join(".env"), root.join("alias.txt")).unwrap();
+    symlink(outside.join(".env"), root.join("nested/escape.txt")).unwrap();
+
+    let rows = exchange(
+        &root,
+        &[
+            ("list_files", json!({"path": "."})),
+            ("read_file", json!({"path": ".env"})),
+            ("read_file", json!({"path": ".env.local"})),
+            ("read_file", json!({"path": "auth.json"})),
+            ("read_file", json!({"path": "tls.key"})),
+            ("read_file", json!({"path": "nested/.env"})),
+            ("read_file", json!({"path": "alias.txt"})),
+            ("read_file", json!({"path": "nested/escape.txt"})),
+            ("read_file", json!({"path": "../outside/.env"})),
+            ("read_file", json!({"path": "visible.txt"})),
+        ],
+    );
+
+    let listed = text_payload(result(&rows, 2));
+    let names: Vec<_> = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(names.contains(&"visible.txt"));
+    for hidden in [".env", ".env.local", "auth.json", "tls.key"] {
+        assert!(!names.contains(&hidden), "leaked {hidden} in list_files");
+    }
+
+    for id in 3..=10 {
+        let reply = result(&rows, id);
+        assert_eq!(reply["result"]["isError"], true, "call {id} should fail");
+        assert!(
+            !reply.to_string().contains("SYNTHETIC_"),
+            "call {id} leaked secret content"
+        );
+    }
+    assert_eq!(
+        text_payload(result(&rows, 11))["content"],
+        "synthetic-public-ok\n"
+    );
+}

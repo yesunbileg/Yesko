@@ -74,9 +74,11 @@ export function resolveYeskoBinary(explicitPath?: string): string {
     return envBin;
   }
   const home = process.env.HOME ?? "";
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
   const candidates = [
     path.join(home, ".local/bin/yesko-mcp"),
     "/usr/local/bin/yesko-mcp",
+    ...pathDirs.map((dir) => path.join(dir, "yesko-mcp")),
     path.resolve(process.cwd(), "target/release/yesko-mcp"),
     path.resolve(process.cwd(), "target/debug/yesko-mcp"),
   ];
@@ -301,4 +303,36 @@ export async function createYeskoPlugin(options: YeskoPluginOptions = {}) {
   };
 }
 
-export default createYeskoPlugin;
+export interface OpenCodeMcpRegistry {
+  get(name: string): unknown;
+  set(name: string, config: { type: "local"; command: string[] }): void;
+}
+
+export interface OpenCodePluginSetupContext {
+  location?: { directory?: string };
+  mcp?: {
+    transform(fn: (registry: OpenCodeMcpRegistry) => void): Promise<void> | void;
+  };
+}
+
+export const yeskoOpenCodePlugin = {
+  id: "yesko",
+  async setup(ctx: OpenCodePluginSetupContext = {}) {
+    if (ctx.mcp?.transform) {
+      const binary = resolveYeskoBinary();
+      const rootDir =
+        ctx.location?.directory ?? process.env.YESKO_MCP_ROOT ?? process.cwd();
+      await ctx.mcp.transform((registry) => {
+        if (!registry.get("yesko")) {
+          registry.set("yesko", {
+            type: "local",
+            command: [binary, "--root", rootDir],
+          });
+        }
+      });
+    }
+    return {};
+  },
+};
+
+export default yeskoOpenCodePlugin;

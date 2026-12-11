@@ -1,0 +1,75 @@
+"""Isolated Codex CLI marketplace, plugin and MCP stdio smoke test.
+
+Requires codex CLI, a built Yesko Rust MCP. Does not touch a real CODEX_HOME.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+REPO = Path(__file__).resolve().parents[3]
+PLUGIN = REPO / "packaging/codex"
+BIN = Path(os.environ.get("YESKO_MCP_BIN", REPO / "target/debug/yesko-mcp"))
+
+
+def cmd(args: list[str], env: dict[str, str]) -> str:
+    return subprocess.run(
+        args, cwd=REPO, env=env, capture_output=True, text=True,
+        timeout=15, check=True,
+    ).stdout
+
+
+def main() -> None:
+    if not shutil.which("codex") or not BIN.exists() or not os.access(BIN, os.X_OK):
+        raise SystemExit("codex CLI and executable yesko-mcp are required")
+    with tempfile.TemporaryDirectory(prefix="yesko-codex-smoke-") as tmp:
+        env = os.environ.copy()
+        env["CODEX_HOME"] = tmp
+        env["YESKO_MCP_BIN"] = str(BIN.resolve())
+        cmd(["sh", str(PLUGIN / "install.sh")], env)
+        cmd(["sh", str(PLUGIN / "install.sh")], env)  # idempotence
+        plugins = json.loads(cmd(["codex", "plugin", "list", "--json"], env))
+        assert any(
+            p.get("pluginId") == "yesko@yesko-local" and p.get("enabled")
+            for p in plugins["installed"]
+        ), "Codex plugin not installed/enabled"
+        servers = json.loads(cmd(["codex", "mcp", "list", "--json"], env))
+        yesko = [s for s in servers if s.get("name") == "yesko" and s.get("enabled")]
+        assert len(yesko) == 1, "MCP missing or duplicated"
+
+        # Invoke the exact launcher returned by Codex; no sign-in/model required.
+        transport = yesko[0]["transport"]
+        packet = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-03-26",
+                        "clientInfo": {"name": "codex-smoke", "version": "1"},
+                        "capabilities": {}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ]
+        with tempfile.TemporaryDirectory(prefix="yesko-codex-root-") as root:
+            env["YESKO_MCP_ROOT"] = root
+            reply = subprocess.run(
+                [transport["command"], *transport.get("args", [])],
+                input="\n".join(json.dumps(p) for p in packet) + "\n",
+                text=True, capture_output=True, env=env,
+                cwd=root, timeout=12, check=True,
+            ).stdout
+        responses = [json.loads(line) for line in reply.splitlines() if line.strip()]
+        tool_list = next(row["result"]["tools"] for row in responses if row.get("id") == 2)
+        names = {item["name"] for item in tool_list}
+        assert names == {"machine_status", "list_files", "read_file", "codex_usage"}, names
+        print("CODEX_PLUGIN_MCP_HANDSHAKE_4_TOOLS_PASS")
+
+        cmd(["sh", str(PLUGIN / "uninstall.sh")], env)
+        removed = json.loads(cmd(["codex", "plugin", "list", "--json"], env))
+        assert not any(p.get("name") == "yesko" for p in removed["installed"])
+        remaining = json.loads(cmd(["codex", "mcp", "list", "--json"], env))
+        assert not any(s.get("name") == "yesko" for s in remaining)
+        print("CODEX_UNINSTALL_PASS")
+
+
+if __name__ == "__main__":
+    main()

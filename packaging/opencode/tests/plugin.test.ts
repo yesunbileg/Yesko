@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   createYeskoPlugin,
+  yeskoOpenCodePlugin,
   YeskoStdioClient,
   type OpenCodeRunRequest,
 } from "../src/index.ts";
@@ -151,6 +152,59 @@ describe("Yesko OpenCode native plugin", () => {
         "cancel",
       ]);
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("default OpenCode plugin export exposes id/setup and registers MCP without duplicating existing entry", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yesko-opencode-setup-"));
+    const prevBin = process.env.YESKO_MCP_BIN;
+    process.env.YESKO_MCP_BIN = YESKO_BIN;
+    try {
+      expect(yeskoOpenCodePlugin.id).toBe("yesko");
+      expect(typeof yeskoOpenCodePlugin.setup).toBe("function");
+
+      const store = new Map<string, { type: "local"; command: string[] }>();
+      await yeskoOpenCodePlugin.setup({
+        location: { directory: tmp },
+        mcp: {
+          transform(fn) {
+            fn({
+              get: (name) => store.get(name),
+              set: (name, config) => {
+                store.set(name, config);
+              },
+            });
+          },
+        },
+      });
+      expect(store.get("yesko")).toEqual({
+        type: "local",
+        command: [YESKO_BIN, "--root", tmp],
+      });
+
+      const custom = { type: "local" as const, command: ["/custom/yesko-mcp"] };
+      store.set("yesko", custom);
+      await yeskoOpenCodePlugin.setup({
+        location: { directory: tmp },
+        mcp: {
+          transform(fn) {
+            fn({
+              get: (name) => store.get(name),
+              set: (name, config) => {
+                store.set(name, config);
+              },
+            });
+          },
+        },
+      });
+      expect(store.get("yesko")).toEqual(custom);
+    } finally {
+      if (prevBin === undefined) {
+        delete process.env.YESKO_MCP_BIN;
+      } else {
+        process.env.YESKO_MCP_BIN = prevBin;
+      }
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

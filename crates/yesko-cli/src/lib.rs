@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 pub mod frontdoor;
 pub mod journal;
+pub mod native_dashboard;
 pub mod terminal;
 pub mod tui;
 
