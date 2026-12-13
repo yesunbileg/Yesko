@@ -6,7 +6,8 @@ Codex plugin for the native Yesko Rust MCP **read-only preview**. Existing OmniM
 
 1. Build: `cargo build --locked -p yesko-mcp --bin yesko-mcp`.
 2. Ensure `yesko-mcp` is on PATH or set `YESKO_MCP_BIN` in the Codex environment.
-3. Run `sh packaging/codex/install.sh` from the repository root.
+3. Set `YESKO_MCP_ROOT=/absolute/path/to/your/project` in the **Codex process environment** before starting Codex, or pass an explicit `--root` to the MCP launcher. The plugin will **fail closed** without an explicit root; Codex starts plugins from its cache, which is not your workspace.
+4. Run `sh packaging/codex/install.sh` from the repository root.
 
 The installer calls Codex's official `plugin marketplace add` and `plugin add` commands, then verifies that `yesko@yesko-local` and its MCP server are enabled. It does not manually write to `config.toml` or replace other plugins.
 

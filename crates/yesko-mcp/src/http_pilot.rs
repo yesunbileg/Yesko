@@ -2,12 +2,18 @@
 //! MCP framing, clocks, cancellation propagation and credential storage.
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use url::{Host, Url};
+use yesko_auth::{
+    admission::{McpAdmission, McpPermit},
+    session::{
+        Action, Approval, Capability, Effect, Principal, Scope, SessionGrant, SessionIdentity,
+    },
+};
 
 pub const MAX_BODY: usize = 65_536;
 pub const MAX_HEADER: usize = 8192;
@@ -19,7 +25,6 @@ pub const LISTEN_ADDR: &str = "127.0.0.1:18790";
 pub const BACKEND_PORT: u16 = 18791;
 pub const CLAUDE_REDIRECT: &str = "https://claude.ai/api/mcp/auth_callback";
 pub const GEMINI_CLIENT_ID: &str = "ud-gemini-personal";
-const MAX_ACTIVE: usize = 8;
 
 pub struct Claims {
     pub client_id: String,
@@ -63,7 +68,7 @@ pub struct HttpPolicy {
     resource: Url,
     authority: String,
     scope: String,
-    active: AtomicUsize,
+    admission: McpAdmission,
     full: bool,
 }
 
@@ -73,17 +78,10 @@ pub enum Admission<'a> {
     Mcp(Session<'a>),
 }
 
-struct Permit<'a>(&'a AtomicUsize);
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Do not log or serialize: this retains the bearer for per-call verification.
 pub struct Session<'a> {
     policy: &'a HttpPolicy,
-    _permit: Permit<'a>,
+    _permit: McpPermit,
     token: String,
     client_id: String,
     pub body: Value,
@@ -115,14 +113,21 @@ fn valid_json_content_type(header: Option<&str>) -> bool {
 }
 
 fn valid_host(host: &str, expected: &str) -> bool {
-    host == expected
-        || host
-            .strip_prefix("127.0.0.1:")
-            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    host == expected || host == LISTEN_ADDR
 }
 
 impl HttpPolicy {
     pub fn new(resource: &str, scope: &str, full: bool) -> Result<Self, &'static str> {
+        Self::with_admission(resource, scope, full, McpAdmission::default())
+    }
+
+    /// Share the existing process-local admission counter when adapters share a gateway.
+    pub fn with_admission(
+        resource: &str,
+        scope: &str,
+        full: bool,
+        admission: McpAdmission,
+    ) -> Result<Self, &'static str> {
         let url = Url::parse(resource).map_err(|_| "invalid resource")?;
         if url.scheme() != "https"
             || url.path() != "/mcp"
@@ -149,7 +154,7 @@ impl HttpPolicy {
             resource: url,
             authority,
             scope: scope.into(),
-            active: AtomicUsize::new(0),
+            admission,
             full,
         })
     }
@@ -198,12 +203,10 @@ impl HttpPolicy {
         if r.origin_present {
             return Err(Rejection::new(403, "origin_not_allowed"));
         }
-        self.active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_ACTIVE).then_some(n + 1)
-            })
-            .map_err(|_| Rejection::new(429, "busy"))?;
-        let permit = Permit(&self.active);
+        let permit = self
+            .admission
+            .try_acquire()
+            .map_err(|busy| Rejection::new(busy.http_status(), busy.error_code()))?;
         let token = bearer(r.authorization).ok_or_else(|| self.invalid_token())?;
         let auth = verify(token)
             .filter(|a| self.valid_claims(a, now, allowed))
@@ -240,6 +243,22 @@ impl HttpPolicy {
 }
 
 impl Session<'_> {
+    /// The host supplies its authenticated session-table ID, not tool arguments.
+    /// Bind to the admitted bearer and client; a different bearer cannot reuse a grant.
+    pub fn identity(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionIdentity, yesko_auth::session::Denial> {
+        SessionIdentity::new(
+            Principal::verified_remote(
+                &self.client_id,
+                self.policy.resource.as_str(),
+                &self.token,
+            )?,
+            session_id,
+        )
+    }
+
     pub fn full_tools(&self) -> bool {
         self.policy.full
     }
@@ -260,13 +279,45 @@ impl Session<'_> {
 pub struct ToolRegistry {
     tools: Vec<Value>,
     names: HashSet<String>,
+    capabilities: Option<HashMap<String, Capability>>,
 }
 fn denied(text: &str) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":text}]})
 }
 impl ToolRegistry {
-    /// Pass all paginated backend tool definitions, without rewriting schemas.
+    /// Compatibility path: only the known read-only status capability is exposed.
+    /// New hosts must use the typed scoped registry for every other capability.
     pub fn new(tools: Vec<Value>) -> Result<Self, &'static str> {
+        let mut registry = Self::validated(tools)?;
+        registry.tools.retain(|t| t["name"] == "machine_status");
+        registry.names.retain(|name| name == "machine_status");
+        Ok(registry)
+    }
+
+    /// Map descriptors to trusted stable capabilities; never derive effects from
+    /// client annotations. Backend schemas are passed through unchanged.
+    pub fn new_scoped(tools: Vec<(Value, Capability)>) -> Result<Self, &'static str> {
+        let mut capabilities = HashMap::new();
+        let mut ids = HashSet::new();
+        let mut descriptors = Vec::new();
+        for (descriptor, capability) in tools {
+            let name = descriptor
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("invalid tool definition")?;
+            if !ids.insert(capability.id().to_owned())
+                || capabilities.insert(name.to_owned(), capability).is_some()
+            {
+                return Err("duplicate capability or tool name");
+            }
+            descriptors.push(descriptor);
+        }
+        let mut registry = Self::validated(descriptors)?;
+        registry.capabilities = Some(capabilities);
+        Ok(registry)
+    }
+
+    fn validated(tools: Vec<Value>) -> Result<Self, &'static str> {
         let mut names = HashSet::new();
         for tool in &tools {
             let name = tool
@@ -281,10 +332,104 @@ impl ToolRegistry {
         if !names.contains("machine_status") {
             return Err("backend tool registry unavailable");
         }
-        Ok(Self { tools, names })
+        Ok(Self {
+            tools,
+            names,
+            capabilities: None,
+        })
     }
+    /// Unscoped discovery cannot expose a scoped registry.
     pub fn tools(&self) -> &[Value] {
-        &self.tools
+        if self.capabilities.is_some() {
+            &[]
+        } else {
+            &self.tools
+        }
+    }
+
+    fn scoped_capability(&self, session: &Session<'_>, name: &str) -> Option<&Capability> {
+        let capability = self.capabilities.as_ref()?.get(name)?;
+        // A status-only OAuth scope cannot authorize workspace reads or mutations.
+        if !session.full_tools()
+            && (name != "machine_status" || capability.effect() != Effect::Read)
+        {
+            return None;
+        }
+        Some(capability)
+    }
+
+    /// Discovery uses the same grant/effect checks as invocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tools_scoped(
+        &self,
+        session: &Session<'_>,
+        session_id: &str,
+        grant: &SessionGrant,
+        scope: &Scope,
+        now: f64,
+        verify: impl FnOnce(&str) -> Option<Claims>,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> Vec<Value> {
+        let Ok(identity) = session.identity(session_id) else {
+            return Vec::new();
+        };
+        if !session.reauthorize(now, verify, allowed) {
+            return Vec::new();
+        }
+        self.tools
+            .iter()
+            .filter(|tool| {
+                tool["name"]
+                    .as_str()
+                    .and_then(|name| self.scoped_capability(session, name))
+                    .is_some_and(|cap| grant.permits(&identity, scope, cap, now).is_ok())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Host must supply a fresh trusted clock, authenticated session ID, resolved
+    /// backend scope, and live OAuth verifier. Backend must use the authorized
+    /// Action scope/args, validate schema, confine paths and enforce cancellation.
+    /// No retry on uncertainty; revoke prevents future dispatch, not completed effects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_scoped<E>(
+        &self,
+        session: &Session<'_>,
+        session_id: &str,
+        grant: &SessionGrant,
+        scope: &Scope,
+        now: f64,
+        name: &str,
+        args: Option<Value>,
+        approval: Option<&Approval>,
+        cancelled: &AtomicBool,
+        verify: impl FnOnce(&str) -> Option<Claims>,
+        allowed: impl FnOnce(&str) -> bool,
+        backend: impl FnOnce(&str, &Action, Duration, &AtomicBool) -> Result<Value, E>,
+    ) -> Result<Value, E> {
+        let Some(capability) = self.scoped_capability(session, name) else {
+            return Ok(denied("Permission required."));
+        };
+        let Ok(identity) = session.identity(session_id) else {
+            return Ok(denied("Permission required."));
+        };
+        let Ok(action) = Action::new(
+            scope.clone(),
+            capability.clone(),
+            args.unwrap_or_else(|| json!({})),
+        ) else {
+            return Ok(denied("Invalid arguments."));
+        };
+        if cancelled.load(Ordering::Acquire)
+            || !session.reauthorize(now, verify, allowed)
+            || cancelled.load(Ordering::Acquire)
+            || grant.authorize(&identity, &action, now, approval).is_err()
+            || cancelled.load(Ordering::Acquire)
+        {
+            return Ok(denied("Request cancelled or permission required."));
+        }
+        backend(name, &action, TOOL_TIMEOUT, cancelled)
     }
     /// Host must pass a live cancellation flag and enforce the timeout.
     /// No automatic retries, including denied calls.
@@ -296,7 +441,7 @@ impl ToolRegistry {
         reauthorize: impl FnOnce() -> bool,
         backend: impl FnOnce(&str, Value, Duration, &AtomicBool) -> Result<Value, E>,
     ) -> Result<Value, E> {
-        if !self.names.contains(name) {
+        if self.capabilities.is_some() || !self.names.contains(name) || name != "machine_status" {
             return Ok(denied("Unknown tool"));
         }
         if cancelled.load(Ordering::Acquire) || !reauthorize() || cancelled.load(Ordering::Acquire)
@@ -375,3 +520,6 @@ pub fn valid_gemini_client(client: &Value, configured_callback: &str) -> bool {
             .and_then(Value::as_str)
             == Some("client_secret_post")
 }
+
+#[path = "remote_host.rs"]
+pub mod remote_host;

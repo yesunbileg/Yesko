@@ -93,6 +93,12 @@ fn rejects_missing_duplicate_mismatch_and_invalid_numeric_evidence() {
     r.pop();
     assert!(run(&r).is_err());
     let mut r = original.clone();
+    r.retain(|t| !t.no_tool);
+    assert!(run(&r).is_err());
+    let mut r = original.clone();
+    r.last_mut().unwrap().success = false;
+    assert!(run(&r).is_err());
+    let mut r = original.clone();
     r.push(r[0].clone());
     assert!(run(&r).is_err());
     let mut r = original.clone();
@@ -135,8 +141,12 @@ fn startup_reported_separately_and_success_regression_blocks() {
         .unwrap()
         .remove(0)
     };
-    assert!(run(&r).qualified);
+    assert!(!run(&r).qualified);
+    assert!(!run(&r).trace_gate_passed);
+    assert_eq!(run(&r).startup_target_met, Some(false));
     assert!(run(&r).startup_reduction.unwrap() < 0.90);
+    r.last_mut().unwrap().tokens = Tokens::Components([10, 0, 0, 0, 0, 0]);
+    assert!(run(&r).qualified);
     r[1].success = false;
     assert!(!run(&r).trace_gate_passed);
 }

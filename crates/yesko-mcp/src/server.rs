@@ -1,15 +1,12 @@
 //! Read-only Rust MCP preview; mutations require a separate authorized host.
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::Value;
+#[cfg(test)]
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use yesko_contract::mcp::{text_result, tools, validate_tool};
-use yesko_integrations::codex_usage;
-use yesko_platform::file_identity::{FileError, VerifiedFiles};
-use yesko_platform::system_metrics::machine_status;
+use std::path::PathBuf;
 
-use crate::dispatch::{serve, CallContext, Registry, Tool, ToolFailure};
+use crate::dispatch::{serve, Registry};
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -28,267 +25,18 @@ impl ServerConfig {
     }
 }
 
-pub(crate) fn is_secret_path(path: &Path) -> bool {
-    for comp in path.components() {
-        if let Some(name) = comp.as_os_str().to_str() {
-            let lower = name.to_ascii_lowercase();
-            if lower == ".env"
-                || lower.starts_with(".env.")
-                || lower == "auth.json"
-                || lower == "id_rsa"
-                || lower == "id_ed25519"
-                || lower.ends_with(".pem")
-                || lower.ends_with(".key")
-                || lower.contains("secret")
-                || lower.contains("credentials")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
-    if is_secret_path(target) {
-        return Err(ToolFailure::PermissionRequired);
-    }
-    let canon_root = root
-        .canonicalize()
-        .map_err(|_| ToolFailure::PermissionRequired)?;
-    let canon_target = if target.exists() {
-        target.canonicalize().map_err(|_| ToolFailure::Backend)?
-    } else if let Some(parent) = target.parent() {
-        let cp = parent
-            .canonicalize()
-            .map_err(|_| ToolFailure::PermissionRequired)?;
-        let name = target.file_name().ok_or(ToolFailure::InvalidArguments)?;
-        cp.join(name)
-    } else {
-        return Err(ToolFailure::InvalidArguments);
-    };
-    if !canon_target.starts_with(&canon_root) || is_secret_path(&canon_target) {
-        return Err(ToolFailure::PermissionRequired);
-    }
-    Ok(canon_target)
-}
-
-fn json_text(v: Value) -> Value {
-    text_result(&serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()))
-}
-
-fn descriptor_for(name: &str, read_only: bool, destructive: bool) -> Value {
-    // The UD schema is intentionally an exact tool set. These local read-only
-    // additions need explicit contracts rather than an empty fallback schema.
-    let schema = match name {
-        "machine_status" => json!({
-            "type": "object", "properties": {}, "additionalProperties": false
-        }),
-        "read_file" => json!({
-            "type": "object",
-            "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 2048}},
-            "required": ["path"], "additionalProperties": false
-        }),
-        "codex_usage" => json!({
-            "type": "object",
-            "properties": {"timezone": {"type": "string", "minLength": 1, "maxLength": 128}},
-            "additionalProperties": false
-        }),
-        _ => tools()
-            .get(name)
-            .and_then(|t| t.get("inputSchema"))
-            .cloned()
-            .expect("all registered tools must have a schema"),
-    };
-    json!({
-        "name": name,
-        "description": format!("Yesko unified tool: {name}"),
-        "inputSchema": schema,
-        "annotations": {
-            "readOnlyHint": read_only,
-            "destructiveHint": destructive,
-            "idempotentHint": read_only,
-            "openWorldHint": false
-        }
-    })
-}
-
-fn validate_server_tool(name: &str, args: &Value) -> Result<(), ToolFailure> {
-    match name {
-        "machine_status" if args.as_object().is_some_and(|v| v.is_empty()) => Ok(()),
-        "read_file"
-            if args.as_object().is_some_and(|v| {
-                v.len() == 1
-                    && v.get("path")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
-            }) =>
-        {
-            Ok(())
-        }
-        "codex_usage"
-            if args.as_object().is_some_and(|v| {
-                v.is_empty()
-                    || v.len() == 1
-                        && v.get("timezone")
-                            .and_then(Value::as_str)
-                            .is_some_and(|tz| !tz.is_empty() && tz.len() <= 128)
-            }) =>
-        {
-            Ok(())
-        }
-        "machine_status" | "read_file" | "codex_usage" => Err(ToolFailure::InvalidArguments),
-        _ => validate_tool(name, args)
-            .map(|_| ())
-            .map_err(|_| ToolFailure::InvalidArguments),
-    }
-}
-
-fn register_validated(
-    reg: &mut Registry,
-    name: &'static str,
-    read_only: bool,
-    destructive: bool,
-    handler: impl Fn(Value, &CallContext) -> Result<Value, ToolFailure> + Send + Sync + 'static,
-) -> Result<(), &'static str> {
-    let desc = descriptor_for(name, read_only, destructive);
-    let tool = Tool::new(desc, move |args| validate_server_tool(name, args), handler)?;
-    reg.register(tool)
-}
-
 pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
+    let root = cfg
+        .root
+        .canonicalize()
+        .map_err(|_| "cannot resolve local root")?;
+    if !root.is_dir() {
+        return Err("local root is not a directory");
+    }
+    let session = crate::session_core::SessionBinding::local(&root)?;
     let mut reg = Registry::new();
-    let cfg = Arc::new(cfg);
-
-    // 1. machine_status
-    {
-        let c = Arc::clone(&cfg);
-        register_validated(
-            &mut reg,
-            "machine_status",
-            true,
-            false,
-            move |_args, ctx| {
-                if ctx.is_cancelled() {
-                    return Err(ToolFailure::Backend);
-                }
-                let status = machine_status(c.root.to_string_lossy().into_owned())
-                    .map_err(|_| ToolFailure::Backend)?;
-                let val = serde_json::to_value(status).map_err(|_| ToolFailure::Backend)?;
-                Ok(json_text(val))
-            },
-        )?;
-    }
-
-    // 2. list_files
-    {
-        let c = Arc::clone(&cfg);
-        register_validated(&mut reg, "list_files", true, false, move |args, ctx| {
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let target = if Path::new(raw).is_absolute() {
-                PathBuf::from(raw)
-            } else {
-                c.root.join(raw)
-            };
-            let confined = check_confined(&c.root, &target)?;
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(100)
-                .min(200) as usize;
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let mut entries = Vec::new();
-            for entry in fs::read_dir(&confined).map_err(|_| ToolFailure::Backend)? {
-                if ctx.is_cancelled() || entries.len() >= 20_000 {
-                    return Err(ToolFailure::Backend);
-                }
-                let entry = entry.map_err(|_| ToolFailure::Backend)?;
-                if is_secret_path(&entry.path()) {
-                    continue;
-                }
-                let ft = entry.file_type().map_err(|_| ToolFailure::Backend)?;
-                entries.push(json!({
-                    "name": entry.file_name().to_string_lossy(),
-                    "kind": if ft.is_dir() { "dir" } else if ft.is_file() { "file" } else { "other" }
-                }));
-            }
-            entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-            let total = entries.len();
-            let page: Vec<_> = entries.into_iter().skip(offset).take(limit).collect();
-            let next = offset.checked_add(page.len()).filter(|n| *n < total);
-            Ok(json_text(json!({
-                "path": confined, "entries": page, "total": total, "nextOffset": next
-            })))
-        })?;
-    }
-
-    // 3. read_file
-    {
-        let c = Arc::clone(&cfg);
-        register_validated(&mut reg, "read_file", true, false, move |args, ctx| {
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let raw = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or(ToolFailure::InvalidArguments)?;
-            let target = if Path::new(raw).is_absolute() {
-                PathBuf::from(raw)
-            } else {
-                c.root.join(raw)
-            };
-            // Canonicalize against the authorized root before any file handle is
-            // opened. A lexical prefix alone is insufficient for ../ and symlinks.
-            let confined = check_confined(&c.root, &target)?;
-            let root = c.root.clone();
-            let vf = VerifiedFiles::new(move |p: &Path| {
-                let cr = root.canonicalize().map_err(|_| FileError::NotFound)?;
-                if !p.starts_with(&cr) {
-                    return Err(FileError::NotFound);
-                }
-                Ok(p.to_path_buf())
-            });
-            let cur = vf
-                .current(&confined, 256 * 1024)
-                .map_err(|_| ToolFailure::PermissionRequired)?;
-            if cur.metadata.is_none() {
-                return Err(ToolFailure::Backend);
-            }
-            let content =
-                std::str::from_utf8(&cur.bytes).map_err(|_| ToolFailure::InvalidArguments)?;
-            if content.contains('\0') {
-                return Err(ToolFailure::InvalidArguments);
-            }
-            Ok(json_text(json!({
-                "path": confined,
-                "revision": cur.revision,
-                "content": content
-            })))
-        })?;
-    }
-
-    // This preview advertises only read-only handlers, irrespective of config.
-    // An authorized mutation host needs a separate registry with enforced backups.
-
-    // 4. codex_usage (no preview-owned state directory creation)
-    {
-        register_validated(&mut reg, "codex_usage", true, false, move |args, ctx| {
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let tz = args
-                .get("timezone")
-                .and_then(Value::as_str)
-                .unwrap_or("UTC");
-            let val = codex_usage::read_usage(codex_usage::DEFAULT_TIMEOUT_S, tz);
-            Ok(json_text(val))
-        })?;
-    }
-
+    crate::read_capabilities::register_shared(&mut reg, root, false, || Ok(()))?;
+    reg.bind_session(session)?;
     Ok(reg)
 }
 
@@ -425,5 +173,94 @@ mod tests {
         assert_eq!(denied["error"]["code"], -32602);
         assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"original");
         let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod session_regression {
+    use super::*;
+    use std::sync::{atomic::AtomicBool, Arc};
+    #[test]
+    fn invalid_root_cannot_create_local_session() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(build_registry(ServerConfig::new(dir.path().join("absent"), dir.path())).is_err());
+    }
+    #[test]
+    fn local_core_returns_same_content_and_denies_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::write(dir.path().join("doc.txt"), b"hello").unwrap();
+        let registry = build_registry(ServerConfig::new(dir.path(), &state)).unwrap();
+        let result = registry
+            .invoke_read_only(
+                "read_file",
+                serde_json::json!({"path":"doc.txt"}),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["content"], "hello");
+        assert!(registry
+            .invoke_read_only(
+                "write_file",
+                serde_json::json!({}),
+                Arc::new(AtomicBool::new(false))
+            )
+            .is_err());
+        assert!(!state.exists());
+    }
+}
+
+#[cfg(test)]
+mod root_session_regression {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        os::unix::fs::symlink,
+        sync::{atomic::AtomicBool, Arc},
+    };
+
+    #[test]
+    fn replaced_directory_cannot_extend_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("doc.txt"), b"inside").unwrap();
+        let registry = build_registry(ServerConfig::new(&root, dir.path().join("state"))).unwrap();
+        std::fs::rename(&root, dir.path().join("old-root")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("doc.txt"), b"replacement").unwrap();
+        assert!(registry.descriptors().is_empty());
+        assert_eq!(
+            registry.invoke_read_only(
+                "read_file",
+                json!({"path":"doc.txt"}),
+                Arc::new(AtomicBool::new(false))
+            ),
+            Err(crate::dispatch::ToolFailure::PermissionRequired)
+        );
+    }
+
+    #[test]
+    fn replaced_root_symlink_cannot_extend_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(root.join("doc.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("doc.txt"), b"outside").unwrap();
+        let registry = build_registry(ServerConfig::new(&root, dir.path().join("state"))).unwrap();
+        std::fs::rename(&root, dir.path().join("old-root")).unwrap();
+        symlink(&outside, &root).unwrap();
+        assert_eq!(
+            registry.invoke_read_only(
+                "read_file",
+                json!({"path":"doc.txt"}),
+                Arc::new(AtomicBool::new(false))
+            ),
+            Err(crate::dispatch::ToolFailure::PermissionRequired)
+        );
     }
 }

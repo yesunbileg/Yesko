@@ -51,6 +51,10 @@ def main() -> None:
         ]
         with tempfile.TemporaryDirectory(prefix="yesko-codex-root-") as root:
             env["YESKO_MCP_ROOT"] = root
+            marker = Path(root) / "candidate-proof.txt"
+            marker.write_text("YESKO_CANDIDATE_READ_PROOF", encoding="utf-8")
+            packet.append({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                           "params": {"name": "read_file", "arguments": {"path": marker.name}}})
             reply = subprocess.run(
                 [transport["command"], *transport.get("args", [])],
                 input="\n".join(json.dumps(p) for p in packet) + "\n",
@@ -61,7 +65,14 @@ def main() -> None:
         tool_list = next(row["result"]["tools"] for row in responses if row.get("id") == 2)
         names = {item["name"] for item in tool_list}
         assert names == {"machine_status", "list_files", "read_file", "codex_usage"}, names
+        assert len(tool_list) == 4, "Duplicate tool descriptors"
+        read = next(row["result"] for row in responses if row.get("id") == 3)
+        assert not read.get("isError"), read
+        payload = json.loads(read["content"][0]["text"])
+        assert Path(payload["path"]) == Path(root) / marker.name
+        assert payload["content"] == "YESKO_CANDIDATE_READ_PROOF"
         print("CODEX_PLUGIN_MCP_HANDSHAKE_4_TOOLS_PASS")
+        print("CODEX_CANDIDATE_EXACT_ROOT_READ_PASS")
 
         cmd(["sh", str(PLUGIN / "uninstall.sh")], env)
         removed = json.loads(cmd(["codex", "plugin", "list", "--json"], env))

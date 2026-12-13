@@ -282,6 +282,10 @@ pub fn compare(
         if cand_ok < base_ok {
             blockers.push("success regression".into());
         }
+        // Startup is separate, but mandatory for gateway qualification.
+        if kind == PairKind::Gateway && !startup.is_some_and(|x| x >= STARTUP_TARGET) {
+            blockers.push("startup token reduction below 90% or missing".into());
+        }
         let trace_gate_passed = blockers.is_empty();
         if revision.trim().is_empty() {
             blockers.push("missing frozen candidate revision".into());

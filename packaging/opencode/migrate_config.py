@@ -11,11 +11,9 @@ import stat
 import sys
 import tempfile
 
-def main() -> None:
-    config = Path(sys.argv[1])
-    uri = sys.argv[2]
+def validate_config(config: Path) -> dict | None:
     if not config.exists():
-        return
+        return None
     if config.is_symlink() or not config.is_file():
         raise SystemExit("Refusing to update unexpected OpenCode config file")
     try:
@@ -24,6 +22,19 @@ def main() -> None:
         raise SystemExit(f"OpenCode config cannot be migrated safely: {exc}")
     if not isinstance(data, dict):
         raise SystemExit("OpenCode config must be a JSON object")
+    return data
+
+def main() -> None:
+    args = sys.argv[1:]
+    check_only = False
+    if args and args[0] == "--check":
+        check_only = True
+        args = args[1:]
+    config = Path(args[0])
+    data = validate_config(config)
+    if check_only or data is None:
+        return
+    uri = args[1]
     plugins = data.get("plugins")
     if not isinstance(plugins, list) or uri not in plugins:
         return

@@ -47,7 +47,17 @@ done
 
 export WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 if [ "$has_root" -eq 0 ] && [ "$has_help" -eq 0 ]; then
-    root_dir="${YESKO_MCP_ROOT:-${HOME:-/tmp}}"
+    # Codex runs this launcher from its plugin cache, not the user's workspace.
+    # Never silently grant reads to the plugin directory.
+    root_dir="${YESKO_MCP_ROOT:-}"
+    case "$root_dir" in
+        /*) ;;
+        *) echo 'Yesko plugin: set YESKO_MCP_ROOT to an absolute intended workspace, or pass --root' >&2; exit 2 ;;
+    esac
+    if [ ! -d "$root_dir" ]; then
+        echo 'Yesko plugin: YESKO_MCP_ROOT is not an accessible directory' >&2
+        exit 2
+    fi
     exec "$runtime" --root "$root_dir" "$@"
 fi
 exec "$runtime" "$@"

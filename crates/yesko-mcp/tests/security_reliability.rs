@@ -23,7 +23,7 @@ impl ApprovalGate for AllowAllApprovals {
     }
 }
 
-fn exchange(cfg: AuthorizedConfig, calls: &[(&str, Value)]) -> Vec<Value> {
+fn request_input(calls: &[(&str, Value)]) -> String {
     let init = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
@@ -45,13 +45,37 @@ fn exchange(cfg: AuthorizedConfig, calls: &[(&str, Value)]) -> Vec<Value> {
         };
         input.push_str(&format!("{msg}\n"));
     }
-    let mut output = Vec::new();
-    serve_authorized_rw(Cursor::new(input.into_bytes()), &mut output, cfg).unwrap();
+    input
+}
+
+fn parse_rows(output: Vec<u8>) -> Vec<Value> {
     String::from_utf8(output)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
+}
+
+fn exchange(cfg: AuthorizedConfig, calls: &[(&str, Value)]) -> Vec<Value> {
+    let mut output = Vec::new();
+    serve_authorized_rw(
+        Cursor::new(request_input(calls).into_bytes()),
+        &mut output,
+        cfg,
+    )
+    .unwrap();
+    parse_rows(output)
+}
+
+fn preview(root: &Path, state: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
+    let mut output = Vec::new();
+    yesko_mcp::server::serve_rw(
+        Cursor::new(request_input(calls).into_bytes()),
+        &mut output,
+        yesko_mcp::server::ServerConfig::new(root, state),
+    )
+    .unwrap();
+    parse_rows(output)
 }
 
 fn by_id(rows: &[Value], id: usize) -> &Value {
@@ -233,4 +257,208 @@ fn authorized_write_edit_revision_check_backup_and_command_timeout() {
     // Timed-out command fails closed without auto-retry
     assert_eq!(by_id(&replies, 5)["result"]["isError"], true);
     assert_eq!(approvals.calls.load(Ordering::Acquire), 4);
+    // Reopen the durable store, not an in-memory result, and correlate the wire job ID.
+    let store = yesko_state::store::Store::open(&state).unwrap();
+    let listing: Value = serde_json::from_str(&store.list_json(0, 10).unwrap()).unwrap();
+    let tasks = listing["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 3);
+    let bodies: Vec<Value> = tasks
+        .iter()
+        .map(|task| {
+            let id = task["id"].as_str().unwrap();
+            assert!(id.starts_with("ud-task-"));
+            serde_json::from_str(&store.spec(id).unwrap().unwrap()).unwrap()
+        })
+        .collect();
+    assert!(bodies
+        .iter()
+        .any(|v| v["job_id"] == cmd_ok["job_id"] && v["outcome"] == "ok"));
+    assert!(bodies
+        .iter()
+        .any(|v| v["action"] == "edit_block" && v["outcome"] == "ok"));
+    assert!(bodies
+        .iter()
+        .any(|v| v["action"] == "run_command" && v["outcome"] == "timeout"));
+}
+
+#[test]
+fn shared_read_profiles_reject_final_symlink_and_avoid_state_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let state = dir.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), b"alpha\nbeta\n").unwrap();
+    fs::write(root.join("z.txt"), b"z").unwrap();
+    symlink(root.join("a.txt"), root.join("link.txt")).unwrap();
+    let calls = [
+        ("read_file", json!({"path":"a.txt"})),
+        ("list_files", json!({"path":".","limit":1,"offset":0})),
+        ("read_file", json!({"path":"link.txt"})),
+        ("read_file", json!({"path":"a.txt","unknown":true})),
+    ];
+    let rows = exchange(
+        AuthorizedConfig::read_only(&root, &state, "tok", "tok"),
+        &calls,
+    );
+    assert_eq!(payload(by_id(&rows, 2))["content"], "alpha\nbeta\n");
+    assert_eq!(payload(by_id(&rows, 3))["entries"][0]["name"], "a.txt");
+    assert_eq!(payload(by_id(&rows, 3))["nextOffset"], 1);
+    assert_eq!(by_id(&rows, 4)["result"]["isError"], true);
+    assert_eq!(by_id(&rows, 5)["result"]["isError"], true);
+    assert!(!state.exists(), "read-only registry created mutation state");
+}
+
+#[test]
+fn shared_read_wire_versions_preserve_results_and_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let state = dir.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), "alpha\nbeta\n").unwrap();
+    fs::write(root.join("big.txt"), vec![b'x'; 40 * 1024]).unwrap();
+    fs::write(root.join("huge.txt"), vec![b'x'; 256 * 1024 + 1]).unwrap();
+    let common = [
+        ("read_file", json!({"path":"a.txt"})),
+        ("list_files", json!({"path":".","limit":1,"offset":1})),
+        ("read_file", json!({"path":"big.txt"})),
+        ("read_file", json!({"path":"huge.txt"})),
+        ("read_file", json!({"path":"../outside"})),
+        ("machine_status", json!({"unknown":true})),
+        ("codex_usage", json!({"timezone":42})),
+    ];
+    let local = preview(&root, &state, &common);
+    let auth = exchange(
+        AuthorizedConfig::read_only(&root, &state, "tok", "tok"),
+        &common,
+    );
+    let l = payload(by_id(&local, 2));
+    let a = payload(by_id(&auth, 2));
+    for key in ["path", "revision", "content"] {
+        assert_eq!(l[key], a[key], "{key}");
+    }
+    assert_eq!(a.as_object().unwrap().len(), 3);
+    assert_eq!(l["truncated"], false);
+    let l = payload(by_id(&local, 3));
+    let a = payload(by_id(&auth, 3));
+    for key in ["path", "entries", "total", "nextOffset"] {
+        assert_eq!(l[key], a[key], "{key}");
+    }
+    assert_eq!(a.as_object().unwrap().len(), 4);
+    assert_eq!(l["nextCursor"], "big.txt");
+    assert_eq!(
+        payload(by_id(&local, 4))["content"].as_str().unwrap().len(),
+        32 * 1024
+    );
+    assert_eq!(
+        payload(by_id(&auth, 4))["content"].as_str().unwrap().len(),
+        40 * 1024
+    );
+    for id in 5..=8 {
+        assert_eq!(by_id(&local, id)["result"]["isError"], true);
+        assert_eq!(by_id(&auth, id)["result"]["isError"], true);
+    }
+    let extended = [
+        (
+            "read_file",
+            json!({"path":"a.txt","start_line":2,"line_count":1}),
+        ),
+        ("list_files", json!({"path":".","pattern":"a.txt"})),
+    ];
+    let local = preview(&root, &state, &extended);
+    let auth = exchange(
+        AuthorizedConfig::read_only(&root, &state, "tok", "tok"),
+        &extended,
+    );
+    assert_eq!(payload(by_id(&local, 2))["content"], "beta\n");
+    assert_eq!(payload(by_id(&local, 3))["total"], 1);
+    for id in 2..=3 {
+        assert_eq!(by_id(&auth, id)["result"]["isError"], true);
+    }
+    let denied = [
+        ("machine_status", json!({})),
+        ("list_files", json!({})),
+        ("read_file", json!({"path":"a.txt"})),
+        ("codex_usage", json!({})),
+    ];
+    let auth = exchange(
+        AuthorizedConfig::read_only(&root, &state, "tok", "bad"),
+        &denied,
+    );
+    for id in 2..=5 {
+        assert_eq!(by_id(&auth, id)["result"]["isError"], true);
+    }
+    assert!(!state.exists());
+}
+
+#[test]
+fn authorized_midflight_cancel_stops_synthetic_child() {
+    use std::io::{BufReader, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let mut cfg = AuthorizedConfig::read_only(&root, dir.path().join("state"), "tok", "tok");
+    cfg.profile = AuthorizedProfile::Authorized;
+    cfg.approval = Arc::new(AllowAllApprovals {
+        calls: AtomicUsize::new(0),
+    });
+    cfg.command_timeout = Duration::from_secs(8);
+    let (server, mut client) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        serve_authorized_rw(BufReader::new(server), &mut output, cfg).unwrap();
+        parse_rows(output)
+    });
+    let calls = [(
+        "run_command",
+        json!({"program":"/bin/sh","args":["-c","printf started > started; /bin/sleep 3; printf finished > finished"]}),
+    )];
+    client.write_all(request_input(&calls).as_bytes()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !root.join("started").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        root.join("started").exists(),
+        "child never reached execution marker"
+    );
+    writeln!(
+        client,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}})
+    )
+    .unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let rows = worker.join().unwrap();
+    let reply = by_id(&rows, 2);
+    assert_eq!(reply["error"]["code"], -32800);
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("inspect state before retrying"));
+    assert!(
+        !root.join("finished").exists(),
+        "cancelled child reached final side effect"
+    );
+    let store = yesko_state::store::Store::open(&dir.path().join("state")).unwrap();
+    let rows: Value = serde_json::from_str(&store.list_json(0, 10).unwrap()).unwrap();
+    let tasks = rows["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let spec: Value = serde_json::from_str(
+        &store
+            .spec(tasks[0]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spec["action"], "run_command");
+    assert!(matches!(
+        spec["outcome"].as_str(),
+        Some("cancelled" | "uncertain")
+    ));
 }

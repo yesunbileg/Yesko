@@ -3,19 +3,16 @@
 //! verified backups, revision checks, rollback, and bounded execution.
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use yesko_auth::admission::McpAdmission;
 use yesko_auth::private_paths::atomic_write_private;
-use yesko_auth::safety::sanitize_action;
 use yesko_contract::mcp::{text_result, tools, validate_tool};
 use yesko_exec::command::{run as run_cmd, CommandSpec, Outcome, Profile};
-use yesko_integrations::codex_usage;
 use yesko_platform::file_identity::{FileError, VerifiedFiles};
-use yesko_platform::system_metrics::machine_status;
 use yesko_state::store::Store;
 
 use crate::dispatch::{serve, CallContext, Registry, Tool, ToolFailure};
@@ -82,7 +79,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-use crate::server::is_secret_path;
+use crate::read_capabilities::{is_secret_path, resolve_read_target, verified_read_files};
 
 fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
     if is_secret_path(target) {
@@ -127,19 +124,6 @@ fn json_text(v: Value) -> Value {
 
 fn descriptor_for(name: &str, read_only: bool, destructive: bool) -> Value {
     let schema = match name {
-        "machine_status" => json!({
-            "type": "object", "properties": {}, "additionalProperties": false
-        }),
-        "read_file" => json!({
-            "type": "object",
-            "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 2048}},
-            "required": ["path"], "additionalProperties": false
-        }),
-        "codex_usage" => json!({
-            "type": "object",
-            "properties": {"timezone": {"type": "string", "minLength": 1, "maxLength": 128}},
-            "additionalProperties": false
-        }),
         "write_file" => json!({
             "type": "object",
             "properties": {
@@ -195,26 +179,6 @@ fn validate_args(name: &str, args: &Value) -> Result<(), ToolFailure> {
         return Err(ToolFailure::InvalidArguments);
     };
     match name {
-        "machine_status" if obj.is_empty() => Ok(()),
-        "read_file"
-            if obj.len() == 1
-                && obj
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|p| !p.is_empty() && p.len() <= 2048) =>
-        {
-            Ok(())
-        }
-        "codex_usage"
-            if obj.is_empty()
-                || (obj.len() == 1
-                    && obj
-                        .get("timezone")
-                        .and_then(Value::as_str)
-                        .is_some_and(|tz| !tz.is_empty() && tz.len() <= 128)) =>
-        {
-            Ok(())
-        }
         "write_file" => {
             let valid_keys = obj
                 .keys()
@@ -285,7 +249,6 @@ fn validate_args(name: &str, args: &Value) -> Result<(), ToolFailure> {
                 Err(ToolFailure::InvalidArguments)
             }
         }
-        "machine_status" | "read_file" | "codex_usage" => Err(ToolFailure::InvalidArguments),
         _ => validate_tool(name, args)
             .map(|_| ())
             .map_err(|_| ToolFailure::InvalidArguments),
@@ -316,6 +279,9 @@ fn verify_access(cfg: &AuthorizedConfig) -> Result<yesko_auth::admission::McpPer
         .map_err(|_| ToolFailure::Backend)
 }
 
+/// Persist an observed post-action outcome using the Store's actual task-ID
+/// contract. Preserve the public wire job ID separately for correlation.
+/// Failure is uncertain from the caller's perspective: the effect already ran.
 fn record_job_event(
     lock: &Mutex<()>,
     state_dir: &Path,
@@ -323,22 +289,47 @@ fn record_job_event(
     root: &Path,
     action: &str,
     outcome: &str,
-) {
-    if let Ok(_guard) = lock.lock() {
-        if let Ok(mut store) = Store::open(state_dir) {
-            let safe_id = sanitize_action(id);
-            let plan = json!([{"step": action, "status": outcome}]).to_string();
-            let root_str = root.to_string_lossy();
-            let _ = store.start(
-                &safe_id,
-                action,
-                &root_str,
-                &json!({"action": action, "outcome": outcome}).to_string(),
-                &plan,
-                "2026-12-12T00:00:00Z",
-            );
-        }
+) -> Result<(), ToolFailure> {
+    let _guard = lock.lock().map_err(|_| ToolFailure::PossiblyCompleted)?;
+    let mut store = Store::open(state_dir).map_err(|_| ToolFailure::PossiblyCompleted)?;
+    let mut random = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .map_err(|_| ToolFailure::PossiblyCompleted)?;
+    let task_id = format!("ud-task-{:032x}", u128::from_be_bytes(random));
+    let plan = json!([{"step": action, "status": outcome}]).to_string();
+    let root_str = root.to_string_lossy();
+    let body = json!({"job_id": id, "action": action, "outcome": outcome}).to_string();
+    let now = audit_timestamp()?;
+    store
+        .start(&task_id, action, &root_str, &body, &plan, &now)
+        .map_err(|_| ToolFailure::PossiblyCompleted)
+}
+
+fn audit_timestamp() -> Result<String, ToolFailure> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ToolFailure::PossiblyCompleted)?;
+    let seconds: libc::time_t = elapsed
+        .as_secs()
+        .try_into()
+        .map_err(|_| ToolFailure::PossiblyCompleted)?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // gmtime_r writes the caller-owned tm on success; no shared static buffer.
+    if unsafe { libc::gmtime_r(&seconds, tm.as_mut_ptr()) }.is_null() {
+        return Err(ToolFailure::PossiblyCompleted);
     }
+    let tm = unsafe { tm.assume_init() };
+    Ok(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        elapsed.subsec_nanos()
+    ))
 }
 
 fn verified_files_for(
@@ -428,110 +419,31 @@ fn backup_and_write(
     Ok(backup_path)
 }
 
-pub fn build_authorized_registry(cfg: AuthorizedConfig) -> Result<Registry, &'static str> {
+pub fn build_authorized_registry(mut cfg: AuthorizedConfig) -> Result<Registry, &'static str> {
+    cfg.root = cfg
+        .root
+        .canonicalize()
+        .map_err(|_| "cannot resolve authorized root")?;
+    if !cfg.root.is_dir() {
+        return Err("authorized root is not a directory");
+    }
     let mut reg = Registry::new();
     let cfg = Arc::new(cfg);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&cfg.state_dir)
-        .map_err(|_| "cannot initialize state directory")?;
-    let _ = fs::set_permissions(&cfg.state_dir, fs::Permissions::from_mode(0o700));
-    let _ = Store::open(&cfg.state_dir).map_err(|_| "cannot open state store")?;
+    if cfg.profile == AuthorizedProfile::Authorized {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cfg.state_dir)
+            .map_err(|_| "cannot initialize state directory")?;
+        let _ = fs::set_permissions(&cfg.state_dir, fs::Permissions::from_mode(0o700));
+        let _ = Store::open(&cfg.state_dir).map_err(|_| "cannot open state store")?;
+    }
     let store = Arc::new(Mutex::new(()));
 
-    // Read-only tools (available in both ReadOnly and Authorized profiles)
-    {
-        let c = Arc::clone(&cfg);
-        register_validated(
-            &mut reg,
-            "machine_status",
-            true,
-            false,
-            move |_args, ctx| {
-                let _permit = verify_access(&c)?;
-                if ctx.is_cancelled() {
-                    return Err(ToolFailure::Backend);
-                }
-                let status = machine_status(c.root.to_string_lossy().into_owned())
-                    .map_err(|_| ToolFailure::Backend)?;
-                let val = serde_json::to_value(status).map_err(|_| ToolFailure::Backend)?;
-                Ok(json_text(val))
-            },
-        )?;
-    }
-
-    {
-        let c = Arc::clone(&cfg);
-        register_validated(&mut reg, "list_files", true, false, move |args, ctx| {
-            let _permit = verify_access(&c)?;
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let confined = resolve_target(&c.root, raw)?;
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(100)
-                .min(200) as usize;
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let mut entries = Vec::new();
-            for entry in fs::read_dir(&confined).map_err(|_| ToolFailure::Backend)? {
-                if ctx.is_cancelled() || entries.len() >= 20_000 {
-                    return Err(ToolFailure::Backend);
-                }
-                let entry = entry.map_err(|_| ToolFailure::Backend)?;
-                if is_secret_path(&entry.path()) {
-                    continue;
-                }
-                let ft = entry.file_type().map_err(|_| ToolFailure::Backend)?;
-                entries.push(json!({
-                    "name": entry.file_name().to_string_lossy(),
-                    "kind": if ft.is_dir() { "dir" } else if ft.is_file() { "file" } else { "other" }
-                }));
-            }
-            entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-            let total = entries.len();
-            let page: Vec<_> = entries.into_iter().skip(offset).take(limit).collect();
-            let next = offset.checked_add(page.len()).filter(|n| *n < total);
-            Ok(json_text(json!({
-                "path": confined, "entries": page, "total": total, "nextOffset": next
-            })))
-        })?;
-    }
-
-    {
-        let c = Arc::clone(&cfg);
-        register_validated(&mut reg, "read_file", true, false, move |args, ctx| {
-            let _permit = verify_access(&c)?;
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let raw = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or(ToolFailure::InvalidArguments)?;
-            let confined = resolve_target(&c.root, raw)?;
-            let vf = verified_files_for(c.root.clone());
-            let cur = vf
-                .current(&confined, 256 * 1024)
-                .map_err(|_| ToolFailure::PermissionRequired)?;
-            if cur.metadata.is_none() {
-                return Err(ToolFailure::Backend);
-            }
-            let content =
-                std::str::from_utf8(&cur.bytes).map_err(|_| ToolFailure::InvalidArguments)?;
-            if content.contains('\0') {
-                return Err(ToolFailure::InvalidArguments);
-            }
-            Ok(json_text(json!({
-                "path": confined,
-                "revision": cur.revision,
-                "content": content
-            })))
-        })?;
-    }
+    let read_cfg = Arc::clone(&cfg);
+    crate::read_capabilities::register_shared(&mut reg, cfg.root.clone(), true, move || {
+        verify_access(&read_cfg)
+    })?;
 
     {
         let c = Arc::clone(&cfg);
@@ -544,8 +456,8 @@ pub fn build_authorized_registry(cfg: AuthorizedConfig) -> Result<Registry, &'st
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or(ToolFailure::InvalidArguments)?;
-            let confined = resolve_target(&c.root, raw)?;
-            let vf = verified_files_for(c.root.clone());
+            let confined = resolve_read_target(&c.root, raw, false)?;
+            let vf = verified_read_files(c.root.clone());
             let info = vf
                 .get_info(&confined)
                 .map_err(|_| ToolFailure::PermissionRequired)?;
@@ -560,22 +472,6 @@ pub fn build_authorized_registry(cfg: AuthorizedConfig) -> Result<Registry, &'st
                 "sizeBytes": info.size_bytes,
                 "modifiedEpochSecs": modified
             });
-            Ok(json_text(val))
-        })?;
-    }
-
-    {
-        let c = Arc::clone(&cfg);
-        register_validated(&mut reg, "codex_usage", true, false, move |args, ctx| {
-            let _permit = verify_access(&c)?;
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let tz = args
-                .get("timezone")
-                .and_then(Value::as_str)
-                .unwrap_or("UTC");
-            let val = codex_usage::read_usage(codex_usage::DEFAULT_TIMEOUT_S, tz);
             Ok(json_text(val))
         })?;
     }
@@ -620,7 +516,7 @@ pub fn build_authorized_registry(cfg: AuthorizedConfig) -> Result<Registry, &'st
                         .unwrap_or_default()
                         .as_nanos()
                 );
-                record_job_event(&st, &c.state_dir, &job_id, &c.root, "write_file", "ok");
+                record_job_event(&st, &c.state_dir, &job_id, &c.root, "write_file", "ok")?;
                 Ok(json_text(json!({
                     "path": confined,
                     "revision": cur.revision,
@@ -679,7 +575,7 @@ pub fn build_authorized_registry(cfg: AuthorizedConfig) -> Result<Registry, &'st
                         .unwrap_or_default()
                         .as_nanos()
                 );
-                record_job_event(&st, &c.state_dir, &job_id, &c.root, "edit_block", "ok");
+                record_job_event(&st, &c.state_dir, &job_id, &c.root, "edit_block", "ok")?;
                 Ok(json_text(json!({
                     "path": confined,
                     "revision": next.revision,
@@ -717,8 +613,8 @@ pub fn build_authorized_registry(cfg: AuthorizedConfig) -> Result<Registry, &'st
                 spec.root = Some(c.root.clone());
                 spec.timeout = c.command_timeout;
 
-                let cancel = std::sync::atomic::AtomicBool::new(ctx.is_cancelled());
-                let res = run_cmd(&spec, &cancel).map_err(|_| ToolFailure::Backend)?;
+                let res =
+                    run_cmd(&spec, ctx.cancellation_flag()).map_err(|_| ToolFailure::Backend)?;
                 let job_id = format!(
                     "cmd-{}",
                     std::time::SystemTime::now()
@@ -741,7 +637,7 @@ pub fn build_authorized_registry(cfg: AuthorizedConfig) -> Result<Registry, &'st
                     &c.root,
                     "run_command",
                     outcome_label,
-                );
+                )?;
 
                 if res.may_have_partially_completed
                     || matches!(
@@ -798,5 +694,30 @@ mod tests {
         let err = backup_and_write(&root, &state, &target, b"corrupted", true);
         assert_eq!(err, Err(ToolFailure::Backend));
         assert_eq!(fs::read(&target).unwrap(), b"original-data");
+    }
+}
+
+#[cfg(test)]
+mod audit_regression {
+    use super::*;
+    #[test]
+    fn invalid_audit_root_does_not_silently_report_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Mutex::new(());
+        // Store opens normally, but its start validation rejects this root.
+        assert_eq!(
+            record_job_event(
+                &lock,
+                dir.path(),
+                "fixture",
+                Path::new(""),
+                "run_command",
+                "ok"
+            ),
+            Err(ToolFailure::PossiblyCompleted)
+        );
+        let store = Store::open(dir.path()).unwrap();
+        let rows: Value = serde_json::from_str(&store.list_json(0, 10).unwrap()).unwrap();
+        assert!(rows["tasks"].as_array().unwrap().is_empty());
     }
 }

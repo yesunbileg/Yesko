@@ -1,0 +1,520 @@
+//! Bounded HTTP/1.1 loopback MCP gateway. Issuer is supplied by the trusted
+//! owner. Optional static-client OAuth lifecycle is provided by remote_oauth;
+//! tunnel deployment and TLS termination remain outside the process.
+use crate::http_pilot::{
+    remote_host::{Reply, SharedRemoteHost},
+    Admission, Claims, HttpPolicy, Rejection, Request as PilotRequest, HEADER_TIMEOUT, MAX_BODY,
+    MAX_HEADER, REQUEST_TIMEOUT, TOOL_TIMEOUT,
+};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    body::{Bytes, Incoming},
+    header::{HeaderName, HeaderValue},
+    server::conn::http1,
+    service::service_fn,
+    Request, Response, StatusCode,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
+use yesko_auth::{
+    admission::McpAdmission,
+    grants::OAuth,
+    session::{Capability, Effect, Scope, SessionGrant},
+};
+
+#[path = "remote_oauth.rs"]
+mod remote_oauth;
+pub use remote_oauth::{owner_decide, owner_pending, OwnerRequest, WebConfig};
+
+const MAX_CONNECTIONS: usize = 8;
+const MAX_SESSIONS: usize = 32;
+const MAX_SESSION_SECONDS: f64 = 300.0;
+const SESSION_HEADER: &str = "mcp-session-id";
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+type HttpResponse = Response<Full<Bytes>>;
+
+fn clock() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(f64::NAN)
+}
+
+struct Entry {
+    host: Arc<SharedRemoteHost>,
+    expires: f64,
+    protocol: String,
+}
+
+pub struct Gateway {
+    resource: String,
+    oauth_scope: String,
+    scope: Scope,
+    root_identity: crate::session_core::RootIdentity,
+    allowed: HashSet<String>,
+    capabilities: Vec<Capability>,
+    issuer: Arc<Mutex<OAuth>>,
+    oauth_routes: Option<remote_oauth::OAuthRoutes>,
+    admission: McpAdmission,
+    workers: Arc<Semaphore>,
+    sessions: Mutex<HashMap<String, Entry>>,
+}
+
+impl Gateway {
+    /// A trusted owner selects an existing canonical root, issuer, client allowlist
+    /// and capabilities. Do not construct from HTTP inputs.
+    pub fn new(
+        resource: &str,
+        oauth_scope: &str,
+        root: PathBuf,
+        allowed: Vec<String>,
+        capabilities: Vec<Capability>,
+        issuer: Arc<Mutex<OAuth>>,
+    ) -> Result<Self, &'static str> {
+        if !matches!(oauth_scope, "ud:tools" | "ud:status")
+            || !root.is_dir()
+            || root.canonicalize().ok().as_ref() != Some(&root)
+            || allowed.is_empty()
+            || allowed.len() > 128
+            || allowed.iter().any(|s| s.is_empty() || s.len() > 256)
+            || capabilities.is_empty()
+            || capabilities.len() > 4
+            || capabilities.iter().any(|c| c.effect() != Effect::Read)
+            || capabilities
+                .iter()
+                .map(Capability::id)
+                .collect::<HashSet<_>>()
+                .len()
+                != capabilities.len()
+        {
+            return Err("invalid owner gateway configuration");
+        }
+        HttpPolicy::new(resource, oauth_scope, oauth_scope == "ud:tools")?;
+        let root_identity = crate::session_core::RootIdentity::pin(&root)?;
+        let scope = Scope::new(root, resource).map_err(|_| "invalid workspace scope")?;
+        Ok(Self {
+            resource: resource.into(),
+            oauth_scope: oauth_scope.into(),
+            scope,
+            root_identity,
+            allowed: allowed.into_iter().collect(),
+            capabilities,
+            issuer,
+            oauth_routes: None,
+            admission: McpAdmission::default(),
+            workers: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+    fn policy(&self) -> Result<HttpPolicy, &'static str> {
+        HttpPolicy::with_admission(
+            &self.resource,
+            &self.oauth_scope,
+            self.oauth_scope == "ud:tools",
+            self.admission.clone(),
+        )
+    }
+    fn verify(&self, token: &str) -> Option<Claims> {
+        let t = clock();
+        if !t.is_finite() || t < 0.0 {
+            return None;
+        }
+        let access = self
+            .issuer
+            .lock()
+            .ok()?
+            .verify_access(token, t as u64)
+            .ok()?;
+        Some(Claims {
+            client_id: access.client_id,
+            resource: access.resource,
+            expires_at: access.expires_at,
+            scopes: access.scopes,
+        })
+    }
+    fn allowed(&self, id: &str) -> bool {
+        self.allowed.contains(id)
+    }
+    fn handle(
+        &self,
+        req: &PilotRequest<'_>,
+        sid: Option<&str>,
+        protocol: Option<&str>,
+        cancel: &Arc<AtomicBool>,
+    ) -> HttpResponse {
+        let now = clock();
+        let Ok(policy) = self.policy() else {
+            return failure(500, "policy_unavailable");
+        };
+        let verify = |t: &str| self.verify(t);
+        let allowed = |id: &str| self.allowed(id);
+        let admitted = match policy.admit(req, now, verify, allowed) {
+            Ok(Admission::Mcp(s)) => s,
+            Ok(Admission::OAuth) => return failure(404, "not_mcp"),
+            Err(r) => return reject(r),
+        };
+        if cancel.load(Ordering::Acquire) {
+            return failure(408, "cancelled");
+        }
+        if !self.root_identity.matches(self.scope.workspace()) {
+            return failure(403, "workspace_identity_changed");
+        }
+        if let Some(sid) = sid {
+            if sid.len() != 64
+                || !sid
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return failure(404, "session_not_found");
+            }
+            drop(admitted);
+            let host = {
+                let Ok(mut table) = self.sessions.lock() else {
+                    return failure(503, "session_table_unavailable");
+                };
+                table.retain(|_, e| {
+                    if e.expires <= now {
+                        e.host.revoke();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let Some(entry) = table.get(sid) else {
+                    return failure(404, "session_not_found");
+                };
+                if protocol.unwrap_or("2025-03-26") != entry.protocol {
+                    return failure(400, "protocol_version_mismatch");
+                }
+                Arc::clone(&entry.host)
+            };
+            return match host.handle(req, clock, verify, allowed, cancel) {
+                Ok(reply) => reply_response(reply),
+                Err(r) => reject(r),
+            };
+        }
+        // A session cannot be minted by tools/call, a notification or arbitrary input.
+        if admitted.body.get("method").and_then(Value::as_str) != Some("initialize")
+            || admitted.body.get("id").is_none()
+        {
+            return failure(400, "session_required");
+        }
+        let token = match req.authorization.and_then(|h| h.split_once(' ')) {
+            Some((_, t)) => t,
+            None => return failure(401, "invalid_token"),
+        };
+        let Some(claims) = self.verify(token) else {
+            return failure(401, "invalid_token");
+        };
+        let expires = claims.expires_at.min(now + MAX_SESSION_SECONDS);
+        let mut bytes = [0u8; 32];
+        if getrandom::getrandom(&mut bytes).is_err() {
+            return failure(503, "entropy_unavailable");
+        }
+        let sid = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let Ok(identity) = admitted.identity(&sid) else {
+            return failure(403, "permission_required");
+        };
+        let Ok(grant) = SessionGrant::new(
+            identity,
+            self.scope.clone(),
+            self.capabilities.clone(),
+            expires,
+        ) else {
+            return failure(403, "permission_required");
+        };
+        drop(admitted);
+        // Reserve capacity while creating host and negotiating initialize; no lock
+        // held across a tool call. Initialize has no backend invocation.
+        let Ok(mut table) = self.sessions.lock() else {
+            return failure(503, "session_table_unavailable");
+        };
+        table.retain(|_, e| {
+            if e.expires <= now {
+                e.host.revoke();
+                false
+            } else {
+                true
+            }
+        });
+        if table.len() >= MAX_SESSIONS || table.contains_key(&sid) {
+            return failure(429, "session_capacity");
+        }
+        let Ok(p) = self.policy() else {
+            return failure(500, "policy_unavailable");
+        };
+        let Ok(host) = SharedRemoteHost::new(p, &sid, self.scope.clone(), grant) else {
+            return failure(503, "read_core_unavailable");
+        };
+        let response = match host.handle(req, clock, verify, allowed, cancel) {
+            Ok(r) => r,
+            Err(r) => return reject(r),
+        };
+        let Reply::Json(v) = &response else {
+            return failure(400, "invalid_initialize");
+        };
+        let Some(version) = v.pointer("/result/protocolVersion").and_then(Value::as_str) else {
+            return reply_response(response);
+        };
+        if cancel.load(Ordering::Acquire) {
+            return failure(408, "cancelled");
+        }
+        if protocol.is_some_and(|p| p != version) {
+            return failure(400, "protocol_version_mismatch");
+        }
+        table.insert(
+            sid.clone(),
+            Entry {
+                host: Arc::new(host),
+                expires,
+                protocol: version.to_owned(),
+            },
+        );
+        let mut response = reply_response(response);
+        response.headers_mut().insert(
+            SESSION_HEADER,
+            HeaderValue::from_str(&sid).expect("hex session id"),
+        );
+        response
+    }
+}
+
+fn response(status: u16, body: Bytes) -> HttpResponse {
+    let mut r = Response::new(Full::new(body));
+    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    r.headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    r.headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    r.headers_mut()
+        .insert("connection", HeaderValue::from_static("close"));
+    r
+}
+fn failure(status: u16, error: &str) -> HttpResponse {
+    response(status, Bytes::from(json!({"error":error}).to_string()))
+}
+fn reject(r: Rejection) -> HttpResponse {
+    let mut out = failure(r.status, r.error);
+    if let Some(w) = r
+        .www_authenticate
+        .and_then(|v| HeaderValue::from_str(&v).ok())
+    {
+        out.headers_mut().insert("www-authenticate", w);
+    }
+    if let Some(a) = r.allow {
+        if let Ok(v) = HeaderValue::from_str(a) {
+            out.headers_mut().insert("allow", v);
+        }
+    }
+    out
+}
+fn reply_response(reply: Reply) -> HttpResponse {
+    match reply {
+        Reply::Json(v) => response(200, Bytes::from(v.to_string())),
+        Reply::NoContent => response(202, Bytes::new()),
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> HttpResponse {
+    let (parts, mut body) = req.into_parts();
+    if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
+        return failure(404, "not_found");
+    }
+    let mcp = parts.uri.path() == "/mcp" && parts.uri.query().is_none();
+    if !mcp && g.oauth_routes.is_none() {
+        return failure(404, "not_mcp");
+    }
+    // Reject ambiguous fields rather than choose one; hyper handles wire framing.
+    let mut seen = HashSet::<HeaderName>::new();
+    let mut size = 0usize;
+    for (name, value) in &parts.headers {
+        size = size.saturating_add(name.as_str().len() + value.as_bytes().len() + 4);
+        if size > MAX_HEADER || !seen.insert(name.clone()) || value.to_str().is_err() {
+            return failure(400, "invalid_headers");
+        }
+    }
+    if parts.headers.contains_key("transfer-encoding")
+        && parts.headers.contains_key("content-length")
+    {
+        return failure(400, "ambiguous_length");
+    }
+    let get = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    // Apply the same exact authority and no-Origin boundary to OAuth routes.
+    // The resource is trusted owner config, never forwarded header input.
+    if !mcp {
+        let Ok(url) = url::Url::parse(&g.resource) else {
+            return failure(503, "policy_unavailable");
+        };
+        let host = url.host_str().unwrap_or("");
+        let authority = url
+            .port()
+            .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"));
+        if !get("host").is_some_and(|h| h == authority || h == crate::http_pilot::LISTEN_ADDR)
+            || !peer.ip().is_loopback()
+            || parts.headers.contains_key("origin")
+        {
+            return failure(403, "forbidden");
+        }
+        if parts.uri.path() == "/mcp" {
+            return failure(404, "not_mcp");
+        }
+    }
+    // Only POST MCP is supported, no SSE stream or DELETE route.
+    if mcp && parts.method.as_str() != "POST" {
+        let mut r = failure(405, "method_not_allowed");
+        r.headers_mut()
+            .insert("allow", HeaderValue::from_static("POST"));
+        return r;
+    }
+    if mcp
+        && !get("accept").is_some_and(|v| {
+            let types = v.split(',').map(str::trim).collect::<HashSet<_>>();
+            types.contains("application/json") && types.contains("text/event-stream")
+        })
+    {
+        return failure(406, "accept_required");
+    }
+    if get("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| n > MAX_BODY as u64)
+    {
+        return failure(413, "payload_too_large");
+    }
+    let read = async {
+        let mut data = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| 400u16)?;
+            let data_frame = frame.into_data().map_err(|_| 400u16)?;
+            if data.len().saturating_add(data_frame.len()) > MAX_BODY {
+                return Err(413);
+            }
+            data.extend_from_slice(&data_frame);
+        }
+        Ok::<_, u16>(data)
+    };
+    let data = match timeout(REQUEST_TIMEOUT, read).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(n)) => return failure(n, "invalid_body"),
+        Err(_) => return failure(408, "body_timeout"),
+    };
+    let Ok(permit) = Arc::clone(&g.workers).try_acquire_owned() else {
+        return failure(429, "busy");
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel = CancelOnDrop(Arc::clone(&cancel));
+    // Blocking OAuth/registry work never occupies the async reactor; permit lives
+    // in the worker even if the connection times out or disconnects.
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let get = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+        if !mcp {
+            if cancel.load(Ordering::Acquire) {
+                return failure(408, "cancelled");
+            }
+            let Some(routes) = &g.oauth_routes else {
+                return failure(404, "not_found");
+            };
+            return routes.handle(
+                &g,
+                parts.method.as_str(),
+                parts.uri.path(),
+                parts.uri.query(),
+                get("content-type"),
+                parts.headers.contains_key("authorization"),
+                &data,
+            );
+        }
+        let request = PilotRequest {
+            peer: peer.ip(),
+            host: get("host"),
+            target: "/mcp",
+            origin_present: parts.headers.contains_key("origin"),
+            method: "POST",
+            authorization: get("authorization"),
+            content_type: get("content-type"),
+            body: &data,
+        };
+        g.handle(&request, get(SESSION_HEADER), get(PROTOCOL_HEADER), &cancel)
+    });
+    match timeout(TOOL_TIMEOUT, work).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => failure(500, "worker_failed"),
+        Err(_) => failure(504, "backend_timeout"),
+    }
+}
+
+/// Serves one HTTP request per connection. No public binding, no TLS termination,
+/// no credential bootstrap. The trusted tunnel/reverse proxy owns TLS and must
+/// not rewrite authenticated session headers. Stop closes listeners/connections;
+/// blocking workers receive cooperative cancellation, not hard process termination.
+pub async fn serve(
+    listener: TcpListener,
+    gateway: Arc<Gateway>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    if !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "loopback only",
+        ));
+    }
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut tasks = JoinSet::new();
+    while !stop.load(Ordering::Acquire) {
+        while tasks.try_join_next().is_some() {}
+        let (stream, peer) = match timeout(Duration::from_millis(100), listener.accept()).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => continue,
+        };
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+            continue;
+        };
+        let g = Arc::clone(&gateway);
+        tasks.spawn(async move {
+            let _permit = permit;
+            let service = service_fn(move |r| {
+                let g = Arc::clone(&g);
+                async move { Ok::<_, Infallible>(request(g, peer, r).await) }
+            });
+            let mut builder = http1::Builder::new();
+            builder
+                .keep_alive(false)
+                .max_buf_size(MAX_HEADER)
+                .max_headers(32)
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT);
+            let _ = timeout(
+                HEADER_TIMEOUT + REQUEST_TIMEOUT + TOOL_TIMEOUT + Duration::from_secs(5),
+                builder.serve_connection(TokioIo::new(stream), service),
+            )
+            .await;
+        });
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}

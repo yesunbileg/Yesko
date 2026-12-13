@@ -7,3 +7,4 @@ pub mod private_paths;
 pub mod privileged;
 pub mod remote;
 pub mod safety;
+pub mod session;

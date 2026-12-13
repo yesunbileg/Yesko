@@ -52,7 +52,11 @@ def main() -> None:
         subprocess.run(["sh", str(PLUGIN / "install.sh")], cwd=work, env=env,
                        check=True, capture_output=True, timeout=10)
         assert (config / "plugins/yesko/package.json").exists()
+        assert json.loads((config / "plugins/yesko/runtime.json").read_text()) == str(BINARY.resolve())
         assert not (config / "opencode.json").exists(), "installer must not rewrite user config"
+        # The installed package must find the verified binary from a different directory
+        # without relying on the launching client inheriting YESKO_MCP_BIN.
+        env.pop("YESKO_MCP_BIN")
 
         with socket.socket() as candidate:
             candidate.bind(("127.0.0.1", 0))
@@ -74,16 +78,12 @@ def main() -> None:
                         api(port, password, "/api/model")
                         plugins = api(port, password, "/api/plugin")["data"]
                         mcps = api(port, password, "/api/mcp")["data"]
-                        active = any(
-                            p.get("id") == "yesko"
-                            and p.get("state", {}).get("status") == "active"
-                            for p in plugins
-                        )
-                        connected = any(
-                            m.get("name") == "yesko"
-                            and m.get("status", {}).get("status") == "connected"
-                            for m in mcps
-                        )
+                        matching_plugins = [p for p in plugins if p.get("id") == "yesko"]
+                        matching_mcps = [m for m in mcps if m.get("name") == "yesko"]
+                        assert len(matching_plugins) <= 1, "Duplicate Yesko plugin"
+                        assert len(matching_mcps) <= 1, "Duplicate Yesko MCP registration"
+                        active = len(matching_plugins) == 1 and matching_plugins[0].get("state", {}).get("status") == "active"
+                        connected = len(matching_mcps) == 1 and matching_mcps[0].get("status", {}).get("status") == "connected"
                         if active and connected:
                             break
                     except (OSError, KeyError, ValueError):

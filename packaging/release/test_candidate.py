@@ -1,0 +1,192 @@
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import candidate as c
+
+
+class CandidateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        (self.repo / "Cargo.toml").write_text("fixture")
+        self.target = self.base / "target"
+        (self.target / "debug").mkdir(parents=True)
+        for name in c.BINS:
+            p = self.target / "debug" / name
+            p.write_text("fixture " + name)
+            p.chmod(0o755)
+        p = self.repo / "Cargo.toml"
+        self.sources = {"source/Cargo.toml": {"sha256": c.file_hash(p),
+                                            "size": p.stat().st_size, "mode": 0o644}}
+
+    def make(self, name="candidate.tar", profile="debug", include_web=False):
+        archive = self.base / name
+        names = c.BINS + ((c.WEB_BIN,) if include_web else ())
+        folder = self.target / profile
+        folder.mkdir(exist_ok=True)
+        for n in names:
+            path = folder / n
+            path.write_text("fixture " + n)
+            path.chmod(0o755)
+        with patch.object(c, "source_snapshot", return_value=("fixture-revision", self.sources)), \
+             patch.object(c, "build_executables", return_value={n: folder / n for n in names}) as build:
+            m = c.package(self.repo, self.target, archive, profile, include_web)
+            build.assert_called_once_with(self.repo, self.target, profile, include_web)
+        return archive, m
+
+    @staticmethod
+    def fixture_details(gate):
+        if gate == "warm_read":
+            return {"samples": 20, "p50_ms": 1, "p95_ms": 2,
+                    "scope": "direct stdio synthetic read, not gateway/model"}
+        return {"command": c.LOCAL_COMMANDS[gate], "exit": 0,
+                "client_version": "synthetic fixture", "output": " ".join(c.LOCAL_MARKERS[gate])}
+
+    def test_deterministic_bytes_and_pinned_hash(self):
+        a, m = self.make()
+        b, _ = self.make("second.tar")
+        self.assertEqual(c.file_hash(a), c.file_hash(b))
+        self.assertEqual(c.verify_archive(a, c.file_hash(a), self.base / "extract"), m)
+        with self.assertRaises(ValueError):
+            c.verify_archive(a, "0"*64, self.base / "wrong")
+
+    def test_rejects_tampered_member_and_duplicate(self):
+        a, _ = self.make()
+        with tarfile.open(a) as tar:
+            position = tar.getmember("bin/Yesko").offset_data
+        with a.open("r+b") as f:
+            f.seek(position)
+            f.write(b"X")
+        with self.assertRaisesRegex(ValueError, "member digest"):
+            c.unpack(a, self.base / "tampered")
+        b, _ = self.make("duplicate.tar")
+        with tarfile.open(b, "a") as tar:
+            tar.addfile(c.info("bin/Yesko", 1, 0o755), io.BytesIO(b"x"))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            c.unpack(b, self.base / "duplicate")
+
+    def test_no_overwrite_and_source_change(self):
+        a, _ = self.make()
+        with self.assertRaises(FileExistsError):
+            c.package(self.repo, self.target, a)
+        with patch.object(c, "source_snapshot", side_effect=[("old", self.sources), ("new", self.sources)]), \
+             patch.object(c, "build_executables", return_value={n: self.target / "debug" / n for n in c.BINS}):
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                c.package(self.repo, self.target, self.base / "changed.tar")
+
+    def test_external_gates_fail_closed_and_bind_candidate(self):
+        a, m = self.make()
+        sha = c.file_hash(a)
+        receipts = self.base / "receipts"
+        receipts.mkdir()
+        m["build_profile"] = "release"
+        m["files"]["bin/yesko-web"] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
+        binding = c.binding(m, sha)
+        def write(gate, **extra):
+            (receipts / (gate + ".json")).write_bytes(c.canonical({
+                "gate": gate, "status": "pass", "binding": binding, **extra}))
+        for gate in c.LOCAL:
+            write(gate, details=self.fixture_details(gate))
+        result = c.readiness(m, sha, receipts)
+        self.assertEqual(result["missing_or_invalid_gates"], ["web_e2e", "security"])
+        self.assertFalse(result["ready_for_review"])
+        for gate in ("web_e2e", "security"):
+            e = receipts / (gate + ".evidence")
+            e.write_bytes(b"synthetic test only")
+            write(gate, evidence_sha256=c.file_hash(e))
+        self.assertTrue(c.readiness(m, sha, receipts)["ready_for_review"])
+        self.assertFalse(c.readiness(m, sha, receipts)["production_approved"])
+        (receipts / "security.evidence").write_bytes(b"tampered")
+        self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
+        self.assertFalse(c.readiness(m, "f"*64, receipts)["ready_for_review"])
+
+    def test_production_profile_and_gateway_required(self):
+        a, m = self.make()
+        sha = c.file_hash(a)
+        receipts = self.base / "receipts"
+        receipts.mkdir()
+        def fill():
+            for gate in c.REQUIRED:
+                row = {"gate": gate, "status": "pass", "binding": c.binding(m, sha),
+                       "details": self.fixture_details(gate) if gate in c.LOCAL else {}}
+                if gate not in c.LOCAL:
+                    e = receipts / (gate + ".evidence")
+                    e.write_bytes(b"fixture evidence")
+                    row["evidence_sha256"] = c.file_hash(e)
+                (receipts / (gate + ".json")).write_bytes(c.canonical(row))
+        fill()
+        self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
+        m["build_profile"] = "release"
+        fill()
+        self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
+        m["files"]["bin/yesko-web"] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
+        fill()
+        self.assertTrue(c.readiness(m, sha, receipts)["ready_for_review"])
+        self.assertFalse(c.readiness(m, sha, receipts)["production_approved"])
+        stale = receipts / "security.json"
+        row = json.loads(stale.read_text())
+        row["binding"]["executables"]["yesko-web"] = "b"*64
+        stale.write_bytes(c.canonical(row))
+        self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
+
+    def test_release_archive_preserves_gateway_and_hash(self):
+        a, m = self.make("release.tar", "release", True)
+        self.assertEqual(m["build_profile"], "release")
+        self.assertEqual(set(c.binding(m, c.file_hash(a))["executables"]), set(c.BINS) | {c.WEB_BIN})
+        self.assertEqual(c.verify_archive(a, c.file_hash(a), self.base / "unpacked"), m)
+        self.assertEqual(c.file_hash(self.base / "unpacked/bin/yesko-web"),
+                         m["files"]["bin/yesko-web"]["sha256"])
+
+    def test_missing_gateway_target_and_stale_cargo_file(self):
+        (self.target / "release").mkdir()
+        stale = self.target / "release/yesko-web"
+        stale.write_text("stale")
+        stale.chmod(0o755)
+        with patch.object(c, "command", return_value=json.dumps({"workspace_members": [], "packages": []})):
+            with self.assertRaisesRegex(ValueError, "workspace Cargo target"):
+                c.build_executables(self.repo, self.target, "release", True)
+        with patch.object(c, "command", return_value="") as run:
+            with self.assertRaisesRegex(ValueError, "missing requested Cargo artifacts"):
+                c.build_executables(self.repo, self.target, "release", False)
+            self.assertIn("--release", run.call_args.args[0])
+
+    def test_wrong_profile_cargo_artifact_rejected(self):
+        row = {"reason": "compiler-artifact", "target": {"name": "Yesko", "kind": ["bin"]},
+               "executable": str(self.target / "debug/Yesko")}
+        with patch.object(c, "command", return_value=json.dumps(row)):
+            with self.assertRaisesRegex(ValueError, "unexpected candidate artifact"):
+                c.build_executables(self.repo, self.target, "release", False)
+
+    def test_bad_receipt_details_and_nonempty_destination(self):
+        for gate in c.LOCAL:
+            self.assertTrue(c.valid_local_details(gate, self.fixture_details(gate)))
+            self.assertFalse(c.valid_local_details(gate, {"fixture": True}))
+        bad = self.fixture_details("warm_read")
+        bad["p95_ms"] = float("nan")
+        self.assertFalse(c.valid_local_details("warm_read", bad))
+        bad = self.fixture_details("codex")
+        bad["exit"] = 1
+        self.assertFalse(c.valid_local_details("codex", bad))
+        a, _ = self.make()
+        dest = self.base / "occupied"
+        dest.mkdir()
+        (dest / "existing").write_text("preserve")
+        with self.assertRaisesRegex(ValueError, "empty private"):
+            c.unpack(a, dest)
+
+    def test_unsafe_member_paths(self):
+        for name in ("../escape", "/absolute", "source/../../escape", "source//file"):
+            with self.assertRaises(ValueError):
+                c.safe_name(name)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

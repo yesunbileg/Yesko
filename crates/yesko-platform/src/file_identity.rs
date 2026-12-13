@@ -1,13 +1,16 @@
 //! Linux-only verified local file reads. The caller supplies a fail-closed
 //! policy and canonical absolute paths with the final leaf preserved.
+use memchr::{memchr, memchr_iter};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TEXT_BYTES: usize = 256 * 1024;
 const JS_MAX_SAFE: u64 = 9_007_199_254_740_991;
@@ -83,6 +86,79 @@ fn same_snapshot(a: &Metadata, b: &Metadata) -> bool {
         && a.ctime_nsec() == b.ctime_nsec()
         && a.mode() == b.mode()
 }
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SnapshotId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+}
+#[derive(Clone, Copy)]
+struct LineCheckpoint {
+    offset: u64,
+    line: usize,
+    at_line_start: bool,
+}
+
+struct CachedScan {
+    revision: String,
+    total_lines: usize,
+    checkpoints: Vec<LineCheckpoint>,
+}
+impl CachedScan {
+    fn checkpoint(&self, line: usize, byte_offset: u64) -> LineCheckpoint {
+        let by_line = self.checkpoints.partition_point(|point| {
+            point.line < line || (point.line == line && point.at_line_start)
+        });
+        let by_byte = self
+            .checkpoints
+            .partition_point(|point| point.offset <= byte_offset);
+        self.checkpoints[by_line.max(by_byte) - 1]
+    }
+}
+const SCAN_CACHE_MAX: usize = 64;
+const SCAN_CHECKPOINTS: u64 = 1024;
+/// Files changed more recently than this are never cached: timestamps are too coarse to
+/// prove that a write after the scan would have changed the snapshot.
+const SCAN_SETTLE_SECS: i64 = 2;
+fn snap_key(m: &Metadata) -> SnapshotId {
+    SnapshotId {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+        ctime: m.ctime(),
+        ctime_nsec: m.ctime_nsec(),
+        mode: m.mode(),
+    }
+}
+fn is_settled(m: &Metadata) -> bool {
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    let now = now.as_secs() as i64;
+    now - m.ctime() >= SCAN_SETTLE_SECS && now - m.mtime() >= SCAN_SETTLE_SECS
+}
+fn scan_cache() -> &'static Mutex<HashMap<SnapshotId, Arc<CachedScan>>> {
+    static CACHE: OnceLock<Mutex<HashMap<SnapshotId, Arc<CachedScan>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+fn scan_cache_get(key: &SnapshotId) -> Option<Arc<CachedScan>> {
+    scan_cache().lock().ok()?.get(key).cloned()
+}
+fn scan_cache_put(key: SnapshotId, value: CachedScan) {
+    if let Ok(mut cache) = scan_cache().lock() {
+        if cache.len() >= SCAN_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, Arc::new(value));
+    }
+}
 fn check_type(st: &Metadata, metadata: bool) -> Result<()> {
     if st.file_type().is_symlink() {
         Err(FileError::Symlink)
@@ -94,6 +170,15 @@ fn check_type(st: &Metadata, metadata: bool) -> Result<()> {
 }
 fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn line_boundary(chunk: &[u8], first_line: usize, requested_line: usize) -> Option<usize> {
+    match requested_line.saturating_sub(first_line) {
+        0 => Some(0),
+        newlines => memchr_iter(b'\n', chunk)
+            .nth(newlines - 1)
+            .map(|end| end + 1),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -130,6 +215,21 @@ pub struct LinePage {
     pub total_lines: usize,
     pub text: String,
     pub next_offset: Option<usize>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StreamedLinePage {
+    pub path: PathBuf,
+    pub revision: String,
+    pub size_bytes: u64,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub text: String,
+    pub next_line: Option<usize>,
+    /// Absolute byte offset to resume from when a single line exceeded the byte budget.
+    pub next_byte_offset: Option<u64>,
     pub truncated: bool,
 }
 #[derive(Debug)]
@@ -246,6 +346,24 @@ where
             size_bytes: st.is_file().then_some(st.len()),
             modified_at: st.modified().map_err(|e| io_error(e, false))?,
         })
+    }
+
+    /// Read through a pinned directory and recheck its identity before returning.
+    pub fn with_directory<T, E>(
+        &self,
+        path: &Path,
+        read: impl FnOnce(&Path, SnapshotId) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<FileError>,
+    {
+        let (pin, metadata) = self.pin(path, true)?;
+        if !metadata.is_dir() {
+            return Err(FileError::Unsupported.into());
+        }
+        let result = read(&fd_path(&pin), snap_key(&metadata))?;
+        self.finish_read(&pin, path, &metadata)?;
+        Ok(result)
     }
 
     pub fn read_bounded_file(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
@@ -401,6 +519,189 @@ where
             text: text[boundary(start)..boundary(start + count)].to_owned(),
             next_offset,
             truncated: next_offset.is_some(),
+        })
+    }
+
+    /// Stream a 1-indexed line range with a strict per-response byte budget.
+    /// Works on files larger than TEXT_BYTES while preserving TOCTOU checks.
+    pub fn read_line_range(
+        &self,
+        path: &Path,
+        start_line: usize,
+        line_count: Option<usize>,
+        max_bytes: usize,
+        byte_offset: Option<u64>,
+    ) -> Result<StreamedLinePage> {
+        if start_line == 0 || !(1..=TEXT_BYTES).contains(&max_bytes) {
+            return Err(FileError::InvalidParams);
+        }
+        if let Some(count) = line_count {
+            if !(1..=1000).contains(&count) {
+                return Err(FileError::InvalidParams);
+            }
+        }
+        let (mut file, st) = self.open_read(path)?;
+        if byte_offset.is_some_and(|o| o > st.len()) {
+            return Err(FileError::InvalidParams);
+        }
+        let resume_at = byte_offset.unwrap_or(0);
+        let mut first_collected = None;
+        let target_end_line = line_count
+            .map(|c| start_line.saturating_add(c).saturating_sub(1))
+            .unwrap_or(usize::MAX);
+
+        let key = snap_key(&st);
+        let cached = scan_cache_get(&key);
+        let origin = LineCheckpoint {
+            offset: 0,
+            line: 1,
+            at_line_start: true,
+        };
+        let mut position = cached
+            .as_ref()
+            .map_or(origin, |scan| scan.checkpoint(start_line, resume_at));
+        if position.offset != 0 {
+            file.seek(SeekFrom::Start(position.offset))
+                .map_err(|e| io_error(e, false))?;
+        }
+        let cache_scan = cached.is_none() && is_settled(&st);
+        let stride = st.len().div_ceil(SCAN_CHECKPOINTS).max(64 * 1024);
+        let mut checkpoints = Vec::new();
+        let mut next_checkpoint = 0;
+        let mut hash = Sha256::new();
+        let mut buf = [0_u8; TEXT_BYTES];
+        let mut collected = Vec::new();
+        let mut last_collected_line = 0;
+        let mut budget_hit = false;
+
+        while position.offset < st.len() {
+            if cache_scan && position.offset >= next_checkpoint {
+                checkpoints.push(position);
+                next_checkpoint = position.offset.saturating_add(stride);
+            }
+            let n = match file.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other.map_err(|e| io_error(e, false))?,
+            };
+            if n == 0 {
+                return Err(FileError::StaleRevision);
+            }
+            let next = position
+                .offset
+                .checked_add(n as u64)
+                .ok_or(FileError::StaleRevision)?;
+            if next > st.len() {
+                return Err(FileError::StaleRevision);
+            }
+            let chunk = &buf[..n];
+            if memchr(0, chunk).is_some() {
+                return Err(FileError::InvalidText);
+            }
+            if cached.is_none() {
+                hash.update(chunk);
+            }
+
+            let next_line = position.line + memchr_iter(b'\n', chunk).count();
+            if !budget_hit
+                && position.line <= target_end_line
+                && next_line >= start_line
+                && next > resume_at
+            {
+                if let Some(start) = line_boundary(chunk, position.line, start_line) {
+                    let start = start.max(resume_at.saturating_sub(position.offset) as usize);
+                    let end =
+                        line_boundary(chunk, position.line, target_end_line.saturating_add(1))
+                            .unwrap_or(n);
+                    if start < end {
+                        let take = (max_bytes - collected.len()).min(end - start);
+                        if take > 0 {
+                            if first_collected.is_none() {
+                                let line =
+                                    position.line + memchr_iter(b'\n', &chunk[..start]).count();
+                                first_collected = Some((position.offset + start as u64, line));
+                            }
+                            let stop = start + take;
+                            collected.extend_from_slice(&chunk[start..stop]);
+                            last_collected_line =
+                                position.line + memchr_iter(b'\n', &chunk[..stop - 1]).count();
+                        }
+                        budget_hit = take < end - start;
+                    }
+                }
+            }
+            position = LineCheckpoint {
+                offset: next,
+                line: next_line,
+                at_line_start: chunk.ends_with(b"\n"),
+            };
+            if cached.is_some() && (budget_hit || position.line > target_end_line) {
+                break;
+            }
+        }
+        if cached.is_none() && position.offset != st.len() {
+            return Err(FileError::StaleRevision);
+        }
+        self.finish_read(&file, path, &st)?;
+        let total_lines = cached.as_ref().map_or_else(
+            || position.line - usize::from(position.at_line_start),
+            |scan| scan.total_lines,
+        );
+        let revision = match cached {
+            Some(scan) => scan.revision.clone(),
+            None => format!("{:x}", hash.finalize()),
+        };
+        if cache_scan {
+            if checkpoints.is_empty() {
+                checkpoints.push(origin);
+            }
+            scan_cache_put(
+                key,
+                CachedScan {
+                    revision: revision.clone(),
+                    total_lines,
+                    checkpoints,
+                },
+            );
+        }
+
+        // A byte budget can end in the middle of a UTF-8 character. Only a valid
+        // prefix followed by an incomplete character is eligible for continuation.
+        if let Err(error) = std::str::from_utf8(&collected) {
+            if !budget_hit || error.error_len().is_some() {
+                return Err(FileError::InvalidText);
+            }
+            if error.valid_up_to() == 0 {
+                return Err(FileError::InvalidParams);
+            }
+            collected.truncate(error.valid_up_to());
+            if collected.ends_with(b"\n") {
+                last_collected_line -= 1;
+            }
+        }
+        let text = String::from_utf8(collected).map_err(|_| FileError::InvalidText)?;
+        let partial_line = budget_hit && !text.ends_with('\n');
+        let next_line = first_collected.and_then(|_| {
+            if partial_line {
+                Some(last_collected_line)
+            } else {
+                (last_collected_line < total_lines).then(|| last_collected_line + 1)
+            }
+        });
+        let next_byte_offset = first_collected
+            .filter(|_| partial_line)
+            .map(|(offset, _)| offset + text.len() as u64);
+
+        Ok(StreamedLinePage {
+            path: path.to_path_buf(),
+            revision,
+            size_bytes: st.len(),
+            start_line: first_collected.map_or(0, |(_, line)| line),
+            end_line: last_collected_line,
+            total_lines,
+            text,
+            next_line,
+            next_byte_offset,
+            truncated: next_line.is_some(),
         })
     }
 

@@ -10,7 +10,7 @@ import {
 } from "../src/index.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
-const YESKO_BIN = path.join(REPO_ROOT, "target/debug/yesko-mcp");
+const YESKO_BIN = path.resolve(process.env.YESKO_MCP_BIN || path.join(REPO_ROOT, "target/debug/yesko-mcp"));
 
 describe("Yesko OpenCode native plugin", () => {
   test("availability fails closed without legacy OmniMCP fallback when binary is missing", () => {

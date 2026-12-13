@@ -305,3 +305,69 @@ fn current_recheck_not_found_is_stale() {
         Err(FileError::StaleRevision)
     ));
 }
+
+#[test]
+fn long_line_pages_resume_by_byte_offset_and_terminate() {
+    let f = Fixture::new();
+    let p = f.path("longline");
+    let content = "aaaaaaaaaa\nb\nccccccccccccccc\n";
+    fs::write(&p, content.as_bytes()).unwrap();
+    let reader = VerifiedFiles::new(|p| f.policy(p));
+
+    let first = reader.read_line_range(&p, 1, None, 4, None).unwrap();
+    assert_eq!(first.text, "aaaa");
+    assert_eq!(first.next_byte_offset, Some(4));
+
+    let mut out = String::new();
+    let (mut start, mut off) = (1_usize, None);
+    for _ in 0..100 {
+        let page = reader.read_line_range(&p, start, None, 4, off).unwrap();
+        out.push_str(&page.text);
+        if let Some(o) = page.next_byte_offset {
+            start = page.end_line;
+            off = Some(o);
+        } else if let Some(n) = page.next_line {
+            start = n;
+            off = None;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(out, content);
+
+    let unicode = f.path("unicode");
+    fs::write(&unicode, "a\né!\n").unwrap();
+    // The byte budget cuts the first character of line two in half.
+    let page = reader.read_line_range(&unicode, 1, None, 3, None).unwrap();
+    assert_eq!(page.text, "a\n");
+    assert_eq!(page.end_line, 1);
+    assert_eq!(page.next_line, Some(2));
+    assert_eq!(page.next_byte_offset, None);
+}
+
+#[test]
+fn settled_file_pages_reuse_cached_revision_and_stay_correct() {
+    let f = Fixture::new();
+    let p = f.path("settled");
+    let content: String = (1..=80_000).map(|i| format!("line {i}\n")).collect();
+    fs::write(&p, content.as_bytes()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+    let reader = VerifiedFiles::new(|p| f.policy(p));
+    let digest = reader.read_revision_page(&p, 0, 1).unwrap().revision;
+
+    let miss = reader.read_line_range(&p, 1, Some(3), 4096, None).unwrap();
+    assert_eq!(miss.revision, digest);
+    let hit = reader
+        .read_line_range(&p, 70_000, Some(2), 4096, None)
+        .unwrap();
+    assert_eq!(hit.revision, digest);
+    assert_eq!(hit.total_lines, 80_000);
+    assert_eq!(hit.text, "line 70000\nline 70001\n");
+    assert_eq!(hit.next_line, Some(70_002));
+
+    fs::write(&p, b"changed\n").unwrap();
+    let after = reader.read_line_range(&p, 1, None, 4096, None).unwrap();
+    assert_ne!(after.revision, digest);
+    assert_eq!(after.total_lines, 1);
+    assert_eq!(after.text, "changed\n");
+}

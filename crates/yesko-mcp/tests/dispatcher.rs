@@ -289,3 +289,109 @@ fn mixed_request_response_envelopes_never_execute() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+fn timed_tool(
+    name: &'static str,
+    read_only: bool,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+) -> Tool {
+    let mut descriptor = json!({"name": name, "inputSchema": {"type": "object"}});
+    if read_only {
+        descriptor["annotations"] = json!({"readOnlyHint": true});
+    }
+    Tool::new(
+        descriptor,
+        |_| Ok(()),
+        move |args, _| {
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .to_owned();
+            log.lock().unwrap().push(format!("start:{label}"));
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            active.fetch_sub(1, Ordering::SeqCst);
+            log.lock().unwrap().push(format!("end:{label}"));
+            Ok(json!({"content":[{"type":"text","text":label}]}))
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn read_only_calls_overlap_in_the_pool() {
+    let (log, active, max) = (
+        Default::default(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let mut registry = Registry::new();
+    registry
+        .register(timed_tool("read", true, log, active, max.clone()))
+        .unwrap();
+    let mut messages = init();
+    for id in 1..=3 {
+        messages.push(request(json!(id), "tools/call", json!({"name":"read"})));
+    }
+    let rows = exchange(messages, &registry);
+    assert_eq!(rows.len(), 4);
+    assert!(
+        max.load(Ordering::SeqCst) >= 2,
+        "read-only calls never overlapped"
+    );
+}
+
+#[test]
+fn change_runs_exclusively_and_in_arrival_order() {
+    let log: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (active, max) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut registry = Registry::new();
+    registry
+        .register(timed_tool(
+            "read",
+            true,
+            log.clone(),
+            active.clone(),
+            max.clone(),
+        ))
+        .unwrap();
+    registry
+        .register(timed_tool("write", false, log.clone(), active, max))
+        .unwrap();
+    let mut messages = init();
+    messages.push(request(
+        json!(1),
+        "tools/call",
+        json!({"name":"read","arguments":{"label":"a"}}),
+    ));
+    messages.push(request(
+        json!(2),
+        "tools/call",
+        json!({"name":"write","arguments":{"label":"w"}}),
+    ));
+    messages.push(request(
+        json!(3),
+        "tools/call",
+        json!({"name":"read","arguments":{"label":"b"}}),
+    ));
+    let rows = exchange(messages, &registry);
+    assert_eq!(rows.len(), 4);
+    let log = log.lock().unwrap().clone();
+    let pos = |e: &str| {
+        log.iter()
+            .position(|x| x == e)
+            .unwrap_or_else(|| panic!("{e} missing in {log:?}"))
+    };
+    assert!(
+        pos("end:a") < pos("start:w"),
+        "write started before earlier read finished: {log:?}"
+    );
+    assert!(
+        pos("end:w") < pos("start:b"),
+        "later read started during write: {log:?}"
+    );
+}

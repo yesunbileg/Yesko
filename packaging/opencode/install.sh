@@ -9,6 +9,9 @@ plugin_dir="$plugin_root/yesko"
 stage="$plugin_root/.yesko-staging-$$"
 old="$plugin_root/.yesko-previous-$$"
 
+# 1. Pre-flight config check BEFORE touching any installed plugin files.
+python3 "$script_dir/migrate_config.py" --check "$config_dir/opencode.json"
+
 mkdir -p "$plugin_root"
 if [ -e "$plugin_dir" ] || [ -L "$plugin_dir" ]; then
   if [ -L "$plugin_dir" ] || [ ! -d "$plugin_dir" ]; then
@@ -31,17 +34,117 @@ if [ -e "$stage" ] || [ -e "$old" ]; then
   exit 2
 fi
 
+installed_new=0
+rollback() {
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ -d "$old" ]; then
+      rm -rf "$plugin_dir"
+      mv "$old" "$plugin_dir"
+      echo "active_version=previous (rolled back after failure)" >&2
+    elif [ "$installed_new" = 1 ]; then
+      rm -rf "$plugin_dir"
+      echo "active_version=none (removed failed first install)" >&2
+    elif [ ! -e "$plugin_dir" ]; then
+      echo "active_version=none" >&2
+    fi
+  fi
+  rm -rf "$stage"
+}
+trap rollback EXIT
+
 mkdir -p "$stage/src"
-trap 'if [ -d "$old" ] && [ ! -e "$plugin_dir" ]; then mv "$old" "$plugin_dir"; fi; rm -rf "$stage"' EXIT
 cp -a "$script_dir/package.json" "$stage/package.json"
 cp -a "$script_dir/tsconfig.json" "$stage/tsconfig.json"
 cp -a "$script_dir/src/index.ts" "$stage/src/index.ts"
+
+# Verify and record the binary before publishing the staged package.
+python3 - "$script_dir" "$stage" <<'PY'
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+script_dir = Path(sys.argv[1])
+stage = Path(sys.argv[2])
+
+def find_binary():
+    env_bin = os.environ.get("YESKO_MCP_BIN", "").strip()
+    if env_bin:
+        return env_bin if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK) else None
+    candidates = [
+        str(Path.home() / ".local/bin/yesko-mcp"),
+        "/usr/local/bin/yesko-mcp",
+        shutil.which("yesko-mcp"),
+        str(script_dir.parent.parent / "target/release/yesko-mcp"),
+        str(script_dir.parent.parent / "target/debug/yesko-mcp"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+binary = find_binary()
+binary_found = binary is not None
+print(f"binary_found={str(binary_found).lower()}")
+if not binary_found:
+    print("mcp_connected=false")
+    print("test_read_ok=false")
+    print("ready=false")
+    print("Yesko OpenCode plugin requires yesko-mcp binary (set YESKO_MCP_BIN or install yesko-mcp).", file=sys.stderr)
+    sys.exit(127)
+binary = str(Path(binary).resolve())
+
+mcp_connected = False
+test_read_ok = False
+with tempfile.TemporaryDirectory(prefix="yesko-opencode-verify-") as root:
+    probe = Path(root) / "yesko_probe.txt"
+    probe.write_text("yesko-ready-check\n", encoding="utf-8")
+    packet = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-03-26",
+                    "clientInfo": {"name": "yesko-opencode-installer", "version": "0.3.0"},
+                    "capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "read_file", "arguments": {"path": "yesko_probe.txt"}}},
+    ]
+    proc = subprocess.run(
+        [binary, "--root", root],
+        input="\n".join(json.dumps(p) for p in packet) + "\n",
+        text=True, capture_output=True, timeout=12,
+    )
+    if proc.returncode == 0:
+        rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        r2 = next((r for r in rows if r.get("id") == 2), {})
+        tools = r2.get("result", {}).get("tools", [])
+        mcp_connected = any(t.get("name") == "read_file" for t in tools)
+        r3 = next((r for r in rows if r.get("id") == 3), {})
+        res3 = r3.get("result", {})
+        if not res3.get("isError") and res3.get("content"):
+            payload = json.loads(res3["content"][0]["text"])
+            test_read_ok = payload.get("content") == "yesko-ready-check\n"
+
+ready = binary_found and mcp_connected and test_read_ok
+print(f"mcp_connected={str(mcp_connected).lower()}")
+print(f"test_read_ok={str(test_read_ok).lower()}")
+print(f"ready={str(ready).lower()}")
+if not ready:
+    print("Yesko OpenCode plugin verification failed during MCP handshake/read.", file=sys.stderr)
+    sys.exit(1)
+(stage / "runtime.json").write_text(json.dumps(binary) + "\n", encoding="utf-8")
+PY
+
 if [ -d "$plugin_dir" ]; then mv "$plugin_dir" "$old"; fi
 mv "$stage" "$plugin_dir"
-if [ -d "$old" ]; then rm -rf "$old"; fi
-trap - EXIT
+installed_new=1
 
+# Config is changed only after the new plugin is verified; migrate_config.py replaces the
+# file atomically, so a failure here leaves the config untouched and rollback restores the plugin.
 # Earlier installer added an unnecessary file:// config entry in addition to
 # automatic discovery. Remove only that exact duplicate, after a safe backup.
 python3 "$script_dir/migrate_config.py" "$config_dir/opencode.json" "file://$plugin_dir"
-echo "Installed Yesko OpenCode v2 plugin: $plugin_dir (global auto-discovery)"
+echo "installed=true ($plugin_dir)"
+
+if [ -d "$old" ]; then rm -rf "$old"; fi
+trap - EXIT
+echo "Installed and verified Yesko OpenCode v2 plugin: $plugin_dir (global auto-discovery)"

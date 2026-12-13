@@ -347,3 +347,351 @@ fn credential_shape_and_diagnostic_limit() {
         );
     }
 }
+
+#[test]
+fn exact_loopback_host_and_unscoped_mutation_denied() {
+    rejected(
+        Request {
+            host: Some("127.0.0.1:18791"),
+            ..req()
+        },
+        403,
+    );
+    let p = policy("ud:tools", true);
+    assert!(p
+        .admit(
+            &Request {
+                host: Some(LISTEN_ADDR),
+                ..req()
+            },
+            100.0,
+            verify,
+            allow
+        )
+        .is_ok());
+    let registry = ToolRegistry::new(vec![
+        json!({"name":"machine_status"}),
+        json!({"name":"write_file"}),
+    ])
+    .unwrap();
+    let result = registry
+        .call(
+            "write_file",
+            Some(json!({})),
+            &AtomicBool::new(false),
+            || true,
+            |_, _, _, _| -> Result<_, ()> { panic!("unscoped backend called") },
+        )
+        .unwrap();
+    assert_eq!(result["isError"], true);
+}
+
+#[test]
+fn scoped_calls_discovery_and_live_auth_match() {
+    use yesko_auth::session::{Action, Capability, Effect, Scope, SessionGrant};
+    let p = policy("ud:tools", true);
+    let r = req();
+    let Admission::Mcp(session) = p.admit(&r, 100.0, verify, allow).unwrap() else {
+        panic!()
+    };
+    let scope = Scope::new("/synthetic/workspace", RESOURCE).unwrap();
+    let read = Capability::new("file.read", Effect::Read).unwrap();
+    let write = Capability::new("file.write", Effect::Write).unwrap();
+    let status = Capability::new("machine.status", Effect::Read).unwrap();
+    let registry = ToolRegistry::new_scoped(vec![
+        (json!({"name":"machine_status"}), status),
+        (json!({"name":"read_file"}), read.clone()),
+        (
+            json!({"name":"write_file","annotations":{"readOnlyHint":true}}),
+            write.clone(),
+        ),
+    ])
+    .unwrap();
+    let identity = session.identity("session-a").unwrap();
+    let grant = SessionGrant::new(
+        identity.clone(),
+        scope.clone(),
+        [read.clone(), write.clone()],
+        150.0,
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let never = |_: &str,
+                 _: &Action,
+                 _: std::time::Duration,
+                 _: &AtomicBool|
+     -> Result<serde_json::Value, ()> { panic!("denied backend called") };
+    assert!(registry.tools().is_empty());
+    assert_eq!(
+        registry
+            .tools_scoped(&session, "session-a", &grant, &scope, 101.0, verify, allow)
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["read_file", "write_file"]
+    );
+    let result = registry
+        .call_scoped(
+            &session,
+            "session-a",
+            &grant,
+            &scope,
+            101.0,
+            "read_file",
+            Some(json!({"path":"a"})),
+            None,
+            &cancel,
+            verify,
+            allow,
+            |name, action, _, _| {
+                assert_eq!(name, "read_file");
+                assert_eq!(
+                    action.scope().workspace(),
+                    std::path::Path::new("/synthetic/workspace")
+                );
+                assert_eq!(action.args(), &json!({"path":"a"}));
+                Ok::<_, ()>(json!({"content":[]}))
+            },
+        )
+        .unwrap();
+    assert_eq!(result, json!({"content":[]}));
+    for (name, sid, now) in [
+        ("machine_status", "session-a", 101.0),
+        ("read_file", "session-b", 101.0),
+        ("read_file", "session-a", 150.0),
+        ("write_file", "session-a", 101.0),
+    ] {
+        assert_eq!(
+            registry
+                .call_scoped(
+                    &session, sid, &grant, &scope, now, name, None, None, &cancel, verify, allow,
+                    never
+                )
+                .unwrap()["isError"],
+            true
+        );
+    }
+    assert_eq!(
+        registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                "read_file",
+                None,
+                None,
+                &cancel,
+                |_| None,
+                allow,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+    let other_req = Request {
+        authorization: Some("Bearer different-token"),
+        ..req()
+    };
+    let Admission::Mcp(other) = p.admit(&other_req, 100.0, verify, allow).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        registry
+            .call_scoped(
+                &other,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                "read_file",
+                None,
+                None,
+                &cancel,
+                verify,
+                allow,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+    let Admission::Mcp(other_client) = p
+        .admit(
+            &req(),
+            100.0,
+            |_| {
+                Some(Claims {
+                    client_id: "other".into(),
+                    ..claims()
+                })
+            },
+            |_| true,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        registry
+            .call_scoped(
+                &other_client,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                "read_file",
+                None,
+                None,
+                &cancel,
+                |_| Some(Claims {
+                    client_id: "other".into(),
+                    ..claims()
+                }),
+                |_| true,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+    let args = json!({"path":"a","content":"synthetic"});
+    let action = Action::new(scope.clone(), write, args.clone()).unwrap();
+    let approval = grant
+        .approve_action(&identity, &action, 101.0, 110.0, |_| true)
+        .unwrap();
+    assert_eq!(
+        registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                102.0,
+                "write_file",
+                Some(args.clone()),
+                Some(&approval),
+                &cancel,
+                verify,
+                allow,
+                |_, _, _, _| Ok::<_, ()>(json!({"content":[]}))
+            )
+            .unwrap(),
+        json!({"content":[]})
+    );
+    assert_eq!(
+        registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                102.0,
+                "write_file",
+                Some(args),
+                Some(&approval),
+                &cancel,
+                verify,
+                allow,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+    grant.revoke();
+    assert!(registry
+        .tools_scoped(&session, "session-a", &grant, &scope, 103.0, verify, allow)
+        .is_empty());
+    assert_eq!(
+        registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                103.0,
+                "read_file",
+                None,
+                None,
+                &cancel,
+                verify,
+                allow,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+}
+
+#[test]
+fn status_scope_and_shared_admission_are_enforced() {
+    use yesko_auth::{
+        admission::McpAdmission,
+        session::{Capability, Effect, Scope, SessionGrant},
+    };
+    let admission = McpAdmission::default();
+    let p = HttpPolicy::with_admission(RESOURCE, "ud:status", false, admission.clone()).unwrap();
+    let held: Vec<_> = (0..8).map(|_| admission.try_acquire().unwrap()).collect();
+    let status_claims = |_: &str| {
+        Some(Claims {
+            scopes: vec!["ud:status".into()],
+            ..claims()
+        })
+    };
+    assert_eq!(
+        p.admit(&req(), 100.0, status_claims, allow)
+            .err()
+            .unwrap()
+            .status,
+        429
+    );
+    drop(held);
+    let Admission::Mcp(session) = p.admit(&req(), 100.0, status_claims, allow).unwrap() else {
+        panic!()
+    };
+    let status = Capability::new("machine.status", Effect::Read).unwrap();
+    let read = Capability::new("file.read", Effect::Read).unwrap();
+    let scope = Scope::new("/synthetic/workspace", RESOURCE).unwrap();
+    let grant = SessionGrant::new(
+        session.identity("session-a").unwrap(),
+        scope.clone(),
+        [status.clone(), read.clone()],
+        150.0,
+    )
+    .unwrap();
+    let registry = ToolRegistry::new_scoped(vec![
+        (json!({"name":"machine_status"}), status),
+        (json!({"name":"read_file"}), read),
+    ])
+    .unwrap();
+    assert_eq!(
+        registry.tools_scoped(
+            &session,
+            "session-a",
+            &grant,
+            &scope,
+            101.0,
+            status_claims,
+            allow
+        ),
+        vec![json!({"name":"machine_status"})]
+    );
+    assert_eq!(
+        registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                "read_file",
+                None,
+                None,
+                &AtomicBool::new(false),
+                status_claims,
+                allow,
+                |_, _, _, _| -> Result<_, ()> { panic!("status scope read workspace") }
+            )
+            .unwrap()["isError"],
+        true
+    );
+}

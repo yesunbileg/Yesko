@@ -1,0 +1,385 @@
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+const RESOURCE: &str = "https://fixture.example/mcp";
+const REDIRECT: &str = "https://client.fixture/callback";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+struct Running(Child);
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+struct Response {
+    status: u16,
+    headers: String,
+    body: String,
+}
+impl Response {
+    fn header(&self, key: &str) -> Option<&str> {
+        self.headers.lines().find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.trim())
+        })
+    }
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+fn request(addr: SocketAddr, method: &str, target: &str, headers: &str, body: &str) -> Response {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    write!(s,"{method} {target} HTTP/1.1\r\nHost: fixture.example\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (headers, body) = out.split_once("\r\n\r\n").unwrap();
+    Response {
+        status: headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        headers: headers.into(),
+        body: body.into(),
+    }
+}
+fn form(fields: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields.iter().copied())
+        .finish()
+}
+fn authorize(state: &str, client: &str) -> String {
+    format!(
+        "/authorize?{}",
+        form(&[
+            ("response_type", "code"),
+            ("client_id", client),
+            ("redirect_uri", REDIRECT),
+            ("resource", RESOURCE),
+            ("scope", "ud:tools"),
+            ("state", state),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256")
+        ])
+    )
+}
+fn token(addr: SocketAddr, code: &str, client: &str, verifier: &str) -> Response {
+    request(
+        addr,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("redirect_uri", REDIRECT),
+            ("resource", RESOURCE),
+        ]),
+    )
+}
+fn mcp(addr: SocketAddr, token: &str, sid: Option<&str>, body: Value) -> Response {
+    let headers=format!("Authorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{}",sid.map(|v|format!("Mcp-Session-Id: {v}\r\nMCP-Protocol-Version: 2025-03-26\r\n")).unwrap_or_default());
+    request(addr, "POST", "/mcp", &headers, &body.to_string())
+}
+fn rpc(id: u32, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+fn init() -> Value {
+    rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}),
+    )
+}
+fn owner(state: &std::path::Path, args: &[&str]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_yesko-web"))
+        .args(args)
+        .arg("--state-dir")
+        .arg(state)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+fn approve(addr: SocketAddr, state: &std::path::Path, query: &str, decision: &str) -> Response {
+    let pending = request(addr, "GET", query, "", "");
+    assert_eq!(pending.status, 200);
+    assert!(!pending.body.contains("access_token"));
+    let records = owner(state, &["pending"]);
+    let id = records.as_array().unwrap().last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner(state, &["decide", "--request", &id, decision]);
+    request(addr, "GET", query, "", "")
+}
+fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yesko-web"));
+    cmd.args(["serve", "--root"])
+        .arg(root)
+        .arg("--state-dir")
+        .arg(state)
+        .args([
+            "--listen",
+            listen,
+            "--resource",
+            RESOURCE,
+            "--scope",
+            "ud:tools",
+            "--client",
+            "a=https://client.fixture/callback",
+            "--client",
+            "b=https://client.fixture/callback",
+            "--capability",
+            "machine_status",
+            "--capability",
+            "read_file",
+            "--loopback-only",
+        ]);
+    cmd
+}
+fn start(root: &std::path::Path, state: &std::path::Path) -> (Running, SocketAddr) {
+    let mut child = Running(
+        command(root, state, "127.0.0.1:0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = send.send(line);
+    });
+    let line = recv
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bounded startup receipt");
+    let addr = line
+        .trim()
+        .strip_prefix("LISTEN ")
+        .expect("startup failed")
+        .parse()
+        .unwrap();
+    (child, addr)
+}
+fn rejected_launch(mut cmd: Command) {
+    let mut child = Running(
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(!status.success());
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unsafe launch did not fail closed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+fn code(r: &Response) -> String {
+    assert_eq!(r.status, 302);
+    url::Url::parse(r.header("location").unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned()
+}
+#[test]
+fn executable_full_oauth_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("fixture.txt"), "web lifecycle proof").unwrap();
+    let state = tmp.path().join("state");
+    std::fs::DirBuilder::new().create(&state).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (child, addr) = start(&root, &state);
+    rejected_launch(command(&root, &state, "127.0.0.1:0"));
+    let meta = request(
+        addr,
+        "GET",
+        "/.well-known/oauth-protected-resource/mcp",
+        "",
+        "",
+    );
+    assert_eq!(meta.json()["resource"], RESOURCE);
+    assert_eq!(
+        meta.json()["authorization_servers"][0],
+        "https://fixture.example"
+    );
+    let asmeta = request(
+        addr,
+        "GET",
+        "/.well-known/oauth-authorization-server",
+        "",
+        "",
+    );
+    assert_eq!(asmeta.json()["code_challenge_methods_supported"][0], "S256");
+    assert!(asmeta.json().get("registration_endpoint").is_none());
+    assert_eq!(
+        request(
+            addr,
+            "POST",
+            "/register",
+            "Content-Type: application/json\r\n",
+            "{}"
+        )
+        .status,
+        404
+    );
+    let bad = authorize("bad", "a").replace("client.fixture", "evil.fixture");
+    assert_eq!(request(addr, "GET", &bad, "", "").status, 400);
+    let denied = approve(addr, &state, &authorize("deny", "a"), "--deny");
+    assert_eq!(denied.status, 302);
+    assert!(denied
+        .header("location")
+        .unwrap()
+        .contains("error=access_denied"));
+    let query = authorize("allow-a", "a");
+    let waiting = request(addr, "GET", &query, "", "");
+    assert_eq!(waiting.status, 200);
+    assert!(waiting.header("location").is_none());
+    let records = owner(&state, &["pending"]);
+    let id = records.as_array().unwrap().last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner(&state, &["decide", "--request", &id, "--allow"]);
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_yesko-web"))
+        .args(["decide", "--request", &id, "--deny", "--state-dir"])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    let changed = request(addr, "GET", &authorize("other-state", "a"), "", "");
+    assert_eq!(changed.status, 200);
+    assert!(changed.header("location").is_none());
+    let first = request(addr, "GET", &query, "", "");
+    let acode = code(&first);
+    assert!(first.header("location").unwrap().contains("state=allow-a"));
+    assert_eq!(request(addr, "GET", &query, "", "").status, 200);
+    assert_eq!(token(addr, &acode, "a", &"x".repeat(43)).status, 400);
+    let issued = token(addr, &acode, "a", VERIFIER);
+    assert_eq!(issued.status, 200);
+    assert!(issued.json().get("refresh_token").is_none());
+    let at = issued.json()["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(token(addr, &acode, "a", VERIFIER).status, 400);
+    let bcode = code(&approve(
+        addr,
+        &state,
+        &authorize("allow-b", "b"),
+        "--allow",
+    ));
+    let bt = token(addr, &bcode, "b", VERIFIER).json()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let initialized = mcp(addr, &at, None, init());
+    assert_eq!(initialized.status, 200);
+    let sid = initialized.header("mcp-session-id").unwrap();
+    assert_eq!(
+        mcp(
+            addr,
+            &bt,
+            Some(sid),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        mcp(
+            addr,
+            &at,
+            Some(sid),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .status,
+        202
+    );
+    let read = mcp(
+        addr,
+        &at,
+        Some(sid),
+        rpc(
+            2,
+            "tools/call",
+            json!({"name":"read_file","arguments":{"path":"fixture.txt"}}),
+        ),
+    );
+    assert_eq!(read.status, 200);
+    assert!(read.body.contains("web lifecycle proof"));
+    assert_eq!(
+        request(
+            addr,
+            "POST",
+            "/revoke",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            &form(&[("client_id", "b"), ("token", &at)])
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        mcp(addr, &at, Some(sid), rpc(9, "tools/list", json!({}))).status,
+        200
+    );
+    let revoke = request(
+        addr,
+        "POST",
+        "/revoke",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form(&[("client_id", "a"), ("token", &at)]),
+    );
+    assert_eq!(revoke.status, 200);
+    assert_eq!(
+        mcp(addr, &at, Some(sid), rpc(3, "tools/list", json!({}))).status,
+        401
+    );
+
+    drop(child);
+    let issuer = std::fs::read_to_string(state.join("web-issuer.json")).unwrap();
+    assert!(!issuer.contains(&at));
+    assert!(!issuer.contains(&bt));
+    let persisted: Value = serde_json::from_str(&issuer).unwrap();
+    assert!(persisted["refresh"].as_array().unwrap().is_empty());
+    assert_eq!(
+        std::fs::metadata(state.join("web-issuer.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let (again, addr2) = start(&root, &state);
+    assert_eq!(mcp(addr2, &at, None, init()).status, 401);
+    assert_eq!(mcp(addr2, &bt, None, init()).status, 200);
+    drop(again);
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    rejected_launch(command(&other, &state, "127.0.0.1:0"));
+    rejected_launch(command(&root, &state, "0.0.0.0:0"));
+    std::fs::rename(&root, tmp.path().join("old-root")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    rejected_launch(command(&root, &state, "127.0.0.1:0"));
+}

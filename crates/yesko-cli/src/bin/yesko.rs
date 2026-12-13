@@ -8,7 +8,7 @@ const HELP: &str = "Yesko Rust | OmniMCP | Universal Developer
 Usage:
   Yesko                     Native Rust service dashboard (interactive TTY)
   Yesko tui                 Same dashboard
-  Yesko status [--json]     Observe Rust/OmniMCP/UD state, no mutations
+  Yesko status [--json] [--probe]  Observe state (--probe adds a live MCP handshake)
   Yesko omni                Observe existing OmniMCP service
   Yesko ud                  Observe existing UD services
   Yesko mcp [--root DIR]    Native Rust read-only MCP stdio server
@@ -21,7 +21,7 @@ Service status does not prove a live client connection.";
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Dashboard,
-    Status { json: bool },
+    Status { json: bool, probe: bool },
     Omni,
     Ud,
     Help,
@@ -33,13 +33,35 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
     match args {
         [] => return Ok(Action::Dashboard),
         [only] if only == "tui" => return Ok(Action::Dashboard),
-        [only] if only == "status" => return Ok(Action::Status { json: false }),
-        [only, format] if only == "status" && format == "--json" => {
-            return Ok(Action::Status { json: true });
+        [only] if only == "status" => {
+            return Ok(Action::Status {
+                json: false,
+                probe: false,
+            })
+        }
+        [only, rest @ ..]
+            if only == "status"
+                && !rest.is_empty()
+                && rest.len() <= 2
+                && rest.iter().all(|a| a == "--json" || a == "--probe")
+                && (rest.len() == 1 || rest[0] != rest[1]) =>
+        {
+            return Ok(Action::Status {
+                json: rest.iter().any(|a| a == "--json"),
+                probe: rest.iter().any(|a| a == "--probe"),
+            });
         }
         [only] if only == "omni" => return Ok(Action::Omni),
         [only] if only == "ud" => return Ok(Action::Ud),
         [only] if only == "--help" || only == "-h" => return Ok(Action::Help),
+        [sub, flag]
+            if matches!(
+                sub.as_str(),
+                "mcp" | "serve" | "status" | "omni" | "ud" | "tui"
+            ) && (flag == "--help" || flag == "-h") =>
+        {
+            return Ok(Action::Help);
+        }
         [only] if only == "--version" => return Ok(Action::Version),
         _ => {}
     }
@@ -57,7 +79,10 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
     };
     let root = match raw {
         Some(root) => root,
-        None => env::current_dir().map_err(|_| "cannot determine working directory")?,
+        None => match env::var("YESKO_MCP_ROOT") {
+            Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+            _ => env::current_dir().map_err(|_| "cannot determine working directory")?,
+        },
     };
     if !root.is_absolute() {
         return Err("root must be absolute");
@@ -92,8 +117,12 @@ fn main() -> ExitCode {
             println!("Yesko Rust {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Action::Status { json }) => {
-            let status = native_dashboard::Status::probe();
+        Ok(Action::Status { json, probe }) => {
+            let status = if probe {
+                native_dashboard::Status::probe()
+            } else {
+                native_dashboard::Status::probe_light()
+            };
             if json {
                 println!("{}", status.json());
             } else {
@@ -102,7 +131,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Action::Omni) => {
-            let status = native_dashboard::Status::probe();
+            let status = native_dashboard::Status::probe_light();
             println!(
                 "OmniMCP [omnimcp.service]: {} (service only)",
                 status.omnimcp
@@ -110,7 +139,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Action::Ud) => {
-            let status = native_dashboard::Status::probe();
+            let status = native_dashboard::Status::probe_light();
             println!(
                 "UD remote: {}, UD tunnel: {} (service only, connection unverified)",
                 status.ud_remote, status.ud_tunnel
@@ -153,15 +182,32 @@ mod tests {
         assert_eq!(parse(&["tui".into()]), Ok(Action::Dashboard));
         assert_eq!(
             parse(&["status".into()]),
-            Ok(Action::Status { json: false })
+            Ok(Action::Status {
+                json: false,
+                probe: false
+            })
         );
         assert_eq!(
             parse(&["status".into(), "--json".into()]),
-            Ok(Action::Status { json: true })
+            Ok(Action::Status {
+                json: true,
+                probe: false
+            })
         );
+        assert_eq!(
+            parse(&["status".into(), "--json".into(), "--probe".into()]),
+            Ok(Action::Status {
+                json: true,
+                probe: true
+            })
+        );
+        assert!(parse(&["status".into(), "--probe".into(), "--probe".into()]).is_err());
         assert_eq!(parse(&["ud".into()]), Ok(Action::Ud));
         assert_eq!(parse(&["omni".into()]), Ok(Action::Omni));
         assert_eq!(parse(&["--help".into()]), Ok(Action::Help));
+        assert_eq!(parse(&["mcp".into(), "--help".into()]), Ok(Action::Help));
+        assert_eq!(parse(&["serve".into(), "-h".into()]), Ok(Action::Help));
+        assert_eq!(parse(&["status".into(), "--help".into()]), Ok(Action::Help));
         assert_eq!(parse(&["--version".into()]), Ok(Action::Version));
     }
 

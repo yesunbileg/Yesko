@@ -214,3 +214,195 @@ fn read_only_preview_blocks_secret_files_and_symlinks() {
         "synthetic-public-ok\n"
     );
 }
+
+#[test]
+fn error_messages_and_next_steps_are_distinct_and_accurate() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("binary.bin"), [0xff, 0xfe, 0x00]).unwrap();
+    let big = "line of log data for testing partial read\n".repeat(7000); // > 256 KiB
+    fs::write(dir.path().join("big.log"), &big).unwrap();
+
+    let rows = exchange(
+        dir.path(),
+        &[
+            ("read_file", json!({"path": "missing.txt"})),
+            ("read_file", json!({"path": "binary.bin"})),
+            ("read_file", json!({"path": "big.log"})),
+            (
+                "read_file",
+                json!({"path": "big.log", "start_line": 6990, "line_count": 5}),
+            ),
+            ("codex_usage", json!({"timezone": "Invalid/NotAZone"})),
+        ],
+    );
+
+    let missing_txt = result(&rows, 2)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(result(&rows, 2)["result"]["isError"], true);
+    assert!(missing_txt.contains("not_found"), "got: {missing_txt}");
+    assert!(!missing_txt.contains("Tool operation failed"));
+
+    let bin_txt = result(&rows, 3)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(result(&rows, 3)["result"]["isError"], true);
+    assert!(bin_txt.contains("non_utf8"), "got: {bin_txt}");
+    assert!(!bin_txt.contains("Invalid tool arguments"));
+
+    let big_txt = result(&rows, 4)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(result(&rows, 4)["result"]["isError"], true);
+    assert!(big_txt.contains("file_too_large"), "got: {big_txt}");
+    assert!(big_txt.contains("read in parts"), "got: {big_txt}");
+    assert!(!big_txt.contains("Permission required"));
+
+    assert_ne!(result(&rows, 5)["result"]["isError"], true);
+    let partial = text_payload(result(&rows, 5));
+    assert_eq!(partial["start_line"], 6990);
+    assert_eq!(partial["end_line"], 6994);
+    assert_eq!(partial["total_lines"], 7000);
+    assert_eq!(partial["truncated"], true);
+    assert_eq!(partial["next_line"], 6995);
+
+    assert_eq!(result(&rows, 6)["result"]["isError"], true);
+}
+
+#[test]
+fn list_files_supports_pattern_filter_and_cursor_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["alpha.log", "beta.txt", "gamma.log", "delta.log"] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    let rows = exchange(
+        dir.path(),
+        &[
+            (
+                "list_files",
+                json!({"path": ".", "pattern": "*.log", "limit": 2}),
+            ),
+            (
+                "list_files",
+                json!({"path": ".", "pattern": "*.log", "limit": 2, "cursor": "delta.log"}),
+            ),
+        ],
+    );
+    let p1 = text_payload(result(&rows, 2));
+    assert_eq!(p1["total"], 3);
+    assert_eq!(p1["entries"][0]["name"], "alpha.log");
+    assert_eq!(p1["entries"][1]["name"], "delta.log");
+    assert_eq!(p1["nextCursor"], "delta.log");
+    assert_eq!(p1["truncated"], true);
+
+    let p2 = text_payload(result(&rows, 3));
+    assert_eq!(p2["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["entries"][0]["name"], "gamma.log");
+    assert!(p2["nextCursor"].is_null());
+    assert_eq!(p2["truncated"], false);
+}
+
+#[test]
+fn revision_cursor_descriptor_is_additive() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = exchange(dir.path(), &[("tools/list", json!({}))]);
+    let tools = result(&rows, 2)["result"]["tools"].as_array().unwrap();
+    let list = tools.iter().find(|v| v["name"] == "list_files").unwrap();
+    assert_eq!(
+        list["inputSchema"]["properties"]["revision_cursor"]["type"],
+        "string"
+    );
+    assert_eq!(
+        list["inputSchema"]["properties"]["cursor"]["type"],
+        "string"
+    );
+    assert_eq!(
+        list["inputSchema"]["properties"]["offset"]["type"],
+        "integer"
+    );
+}
+
+#[test]
+fn revision_cursor_first_page_preserves_legacy_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    let rows = exchange(dir.path(), &[("list_files", json!({"limit":1}))]);
+    let page = text_payload(result(&rows, 2));
+    assert_eq!(page["nextCursor"], "a.txt");
+    assert_eq!(page["nextOffset"], 1);
+    assert!(page["nextRevisionCursor"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("r1:")));
+}
+
+#[test]
+fn revision_cursor_stale_result_over_live_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    let config = ServerConfig::new(dir.path(), dir.path().join("unused-state"));
+    let (server, mut client) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut writer = server.try_clone().unwrap();
+        serve_rw(BufReader::new(server), &mut writer, config).unwrap();
+    });
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut receive = || {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    writeln!(client,"{}",json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"paging-test","version":"1"},"capabilities":{}}})).unwrap();
+    assert_eq!(receive()["id"], 1);
+    writeln!(
+        client,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    let request = |id, args: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"list_files","arguments":args}});
+    writeln!(client, "{}", request(2, json!({"limit":1}))).unwrap();
+    let first = text_payload(&receive());
+    let token = first["nextRevisionCursor"].as_str().unwrap();
+    writeln!(
+        client,
+        "{}",
+        request(3, json!({"limit":1,"revision_cursor":token}))
+    )
+    .unwrap();
+    let second = text_payload(&receive());
+    assert_eq!(second["entries"][0]["name"], "b.txt");
+    fs::write(dir.path().join("new.txt"), b"x").unwrap();
+    writeln!(
+        client,
+        "{}",
+        request(4, json!({"revision_cursor":second["nextRevisionCursor"]}))
+    )
+    .unwrap();
+    let stale = receive();
+    assert_eq!(stale["id"], 4);
+    assert_eq!(stale["result"]["isError"], true);
+    assert!(stale["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[stale_cursor]"));
+    client.shutdown(Shutdown::Write).unwrap();
+    worker.join().unwrap();
+    assert!(!dir.path().join("unused-state").exists());
+}

@@ -5,11 +5,11 @@ For OpenCode v2.4.6. The server plugin registers the Yesko Rust MCP read-only pr
 ## Install
 
 1. Build `yesko-mcp`: `cargo build --locked -p yesko-mcp --bin yesko-mcp`.
-2. Ensure the OpenCode **server process** can find `yesko-mcp` on PATH or receives `YESKO_MCP_BIN=/absolute/path/to/yesko-mcp`.
+2. Set `YESKO_MCP_BIN=/absolute/path/to/yesko-mcp` if the installer cannot find your build or an installed binary.
 3. Run `sh packaging/opencode/install.sh`.
 4. Restart/reload OpenCode if it is already running.
 
-The installer copies the plugin to the global `plugins/yesko` auto-discovery directory. It **does not** append another plugin to the config. It safely removes only a duplicate `file://` entry written by the older Yesko installer, preserving a backup of the JSON file when modified.
+The installer copies the plugin to the global `plugins/yesko` auto-discovery directory and records the absolute path of the binary it verified. That path is used when the running OpenCode server has no `YESKO_MCP_BIN` override. Run the installer again if you move the binary. It safely removes only a duplicate `file://` entry written by the older Yesko installer, preserving a backup of the JSON file when modified.
 
 ## Verify
 

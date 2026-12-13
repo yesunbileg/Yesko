@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants, existsSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import path from "node:path";
 
@@ -53,7 +53,7 @@ const MUTATION_OR_EXEC_TOOLS = new Set([
 function isExecutable(candidate: string): boolean {
   try {
     accessSync(candidate, constants.X_OK);
-    return true;
+    return statSync(candidate).isFile();
   } catch {
     return false;
   }
@@ -64,14 +64,30 @@ export function resolveYeskoBinary(explicitPath?: string): string {
     if (!isExecutable(explicitPath)) {
       throw new Error(`Yesko binary is not executable: ${explicitPath}`);
     }
-    return explicitPath;
+    return path.resolve(explicitPath);
   }
-  const envBin = process.env.YESKO_MCP_BIN;
+  const envBin = process.env.YESKO_MCP_BIN?.trim();
   if (envBin) {
     if (!isExecutable(envBin)) {
       throw new Error(`YESKO_MCP_BIN is not executable: ${envBin}`);
     }
-    return envBin;
+    return path.resolve(envBin);
+  }
+
+  // The installer verifies this exact binary before publishing the package.
+  // OpenCode can activate the global plugin from any working directory.
+  let installedPath: string | undefined;
+  try {
+    installedPath = readFileSync(new URL("../runtime.json", import.meta.url), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (installedPath !== undefined) {
+    const binary: unknown = JSON.parse(installedPath);
+    if (typeof binary !== "string" || !path.isAbsolute(binary) || !isExecutable(binary)) {
+      throw new Error("The installed Yesko binary is unavailable. Reinstall the plugin or set YESKO_MCP_BIN.");
+    }
+    return binary;
   }
   const home = process.env.HOME ?? "";
   const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
@@ -83,8 +99,8 @@ export function resolveYeskoBinary(explicitPath?: string): string {
     path.resolve(process.cwd(), "target/debug/yesko-mcp"),
   ];
   for (const cand of candidates) {
-    if (existsSync(cand) && isExecutable(cand)) {
-      return cand;
+    if (isExecutable(cand)) {
+      return path.resolve(cand);
     }
   }
   throw new Error(
@@ -131,7 +147,7 @@ export class YeskoStdioClient {
       };
     }
     const binary = resolveYeskoBinary(this.options.binaryPath);
-    const rootDir = this.options.rootDir ?? process.env.YESKO_MCP_ROOT ?? process.cwd();
+    const rootDir = this.options.rootDir || process.env.YESKO_MCP_ROOT?.trim() || process.cwd();
     const child = spawn(binary, ["--root", rootDir], {
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -321,7 +337,7 @@ export const yeskoOpenCodePlugin = {
     if (ctx.mcp?.transform) {
       const binary = resolveYeskoBinary();
       const rootDir =
-        ctx.location?.directory ?? process.env.YESKO_MCP_ROOT ?? process.cwd();
+        process.env.YESKO_MCP_ROOT?.trim() || ctx.location?.directory || process.cwd();
       await ctx.mcp.transform((registry) => {
         if (!registry.get("yesko")) {
           registry.set("yesko", {

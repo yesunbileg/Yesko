@@ -462,6 +462,35 @@ impl OAuth {
         resource: Option<&str>,
         now: u64,
     ) -> Result<Tokens> {
+        self.exchange_code_inner(id, secret, code, verifier, redirect, resource, now, true)
+    }
+    /// Access-only authorization code exchange. Public clients must not receive
+    /// an unrotated refresh token. No refresh entry or raw refresh token is created.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_code_access_only(
+        &mut self,
+        id: &str,
+        secret: Option<&str>,
+        code: &str,
+        verifier: &str,
+        redirect: &str,
+        resource: Option<&str>,
+        now: u64,
+    ) -> Result<Tokens> {
+        self.exchange_code_inner(id, secret, code, verifier, redirect, resource, now, false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_code_inner(
+        &mut self,
+        id: &str,
+        secret: Option<&str>,
+        code: &str,
+        verifier: &str,
+        redirect: &str,
+        resource: Option<&str>,
+        now: u64,
+        issue_refresh: bool,
+    ) -> Result<Tokens> {
         self.prune(now)?;
         self.authenticate(id, secret)?;
         let key = digest(code);
@@ -474,17 +503,22 @@ impl OAuth {
         {
             return Err(Error::InvalidGrant);
         }
-        if self.refresh.len() >= REFRESH_LIMIT || self.access.len() >= ACCESS_LIMIT {
+        if (issue_refresh && self.refresh.len() >= REFRESH_LIMIT)
+            || self.access.len() >= ACCESS_LIMIT
+        {
             return Err(Error::InvalidGrant);
         }
-        let rt = random()?;
+        let rt = if issue_refresh {
+            random()?
+        } else {
+            String::new()
+        };
         let at = random()?;
         let family = random()?;
         let rk = digest(&rt);
         let ak = digest(&at);
-        if rk == ak
-            || self.refresh.contains_key(&rk)
-            || self.access.contains_key(&rk)
+        if (issue_refresh
+            && (rk == ak || self.refresh.contains_key(&rk) || self.access.contains_key(&rk)))
             || self.access.contains_key(&ak)
             || self.refresh.contains_key(&ak)
             || self
@@ -505,7 +539,9 @@ impl OAuth {
             ..grant.clone()
         };
         self.codes.remove(&key);
-        self.refresh.insert(rk, grant);
+        if issue_refresh {
+            self.refresh.insert(rk, grant);
+        }
         self.access.insert(ak, access);
         self.persist()?;
         Ok(self.tokens(at, rt))
