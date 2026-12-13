@@ -1,7 +1,8 @@
 # Yesko MCP for Android / Termux (experimental)
 
-This is a **separate native Rust executable**. It runs on the Android phone
-inside Termux, **without needing a laptop or a running desktop server**.
+This **standalone Rust executable** targets Android phones running Termux.
+It needs a local MCP client, not a laptop or a desktop server. Test it on
+your phone before relying on it.
 
 Unlike the Linux/Hyprland Yesko service, this build only exposes three
 read-only local tools:
@@ -23,26 +24,33 @@ Avoid mixing APK sources.
 
 ## 2. Build directly on the phone
 
-Open Termux:
+In Termux, install the build tools:
 
 ```sh
 pkg update
 pkg upgrade
-pkg install rust git gh
-gh auth login
-gh auth setup-git
-git clone --branch android-termux-mcp https://github.com/yesunbileg/Yesko.git
-cd Yesko/android/yesko-mcp
-cargo build --release
+pkg install rust git
 ```
 
-`gh auth login` is necessary because the GitHub repository is private.
-Authenticate in GitHub's own browser/device flow; **never paste a token into chat**.
-If packages are missing, use `pkg search rust` and `pkg search gh`.
-
-The binary is:
+If Git doesn't already have access to the private repository, use the
+[GitHub CLI browser login](https://cli.github.com/manual/gh_auth_login)
+with an authorized account. **Never paste a token into chat.**
 
 ```sh
+pkg install gh
+gh auth login --hostname github.com --git-protocol https --web
+gh auth setup-git --hostname github.com
+```
+
+For a fresh checkout, clone `main` under your Termux home. Build inside
+`android/yesko-mcp`: this crate has its own `Cargo.lock`, separate from
+the desktop workspace. Both CI jobs use this same lockfile.
+
+```sh
+cd "$HOME" &&
+git clone --branch main --depth 1 https://github.com/yesunbileg/Yesko.git &&
+cd Yesko/android/yesko-mcp &&
+cargo build --locked --release &&
 ./target/release/yesko-android-mcp --help
 ```
 
@@ -56,8 +64,9 @@ mkdir -p ~/yesko-shared
 ./target/release/yesko-android-mcp --root "$HOME/yesko-shared"
 ```
 
-The server now waits on stdin for JSON-RPC messages. **This is normal.**
-It does not show an interactive chat or start a network port.
+The server waits on stdin for JSON-RPC messages. It does not show an
+interactive chat or open a network port. Press **Ctrl+D** on an empty
+line to stop this manual run before continuing.
 
 An MCP client that supports stdio should configure the executable with
 the **absolute Termux path**, e.g.:
@@ -81,7 +90,7 @@ The exact settings vary by your MCP client.
 Native test suite:
 
 ```sh
-cargo test
+cargo test --locked --all-targets
 ```
 
 A successful test run on Linux or a successful Android cross-compile on GitHub

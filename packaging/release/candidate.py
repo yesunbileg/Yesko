@@ -17,6 +17,14 @@ REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_read", "web_e2e", "sec
 BINS = ("Yesko", "yesko-mcp")
 WEB_BIN = "yesko-web"
 PROFILES = ("debug", "release")
+SOURCE_FILES = frozenset({
+    "Cargo.toml", "Cargo.lock", "README.md", ".gitignore",
+    # The standalone crate is source only. Do not admit arbitrary Android files.
+    "android/yesko-mcp/Cargo.toml",
+    "android/yesko-mcp/Cargo.lock",
+    "android/yesko-mcp/README.md",
+    "android/yesko-mcp/src/main.rs",
+})
 
 def canonical(value):
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -57,7 +65,7 @@ def source_snapshot(repo):
             continue
         if not p.is_file() or not p.resolve().is_relative_to(repo):
             raise ValueError("unsupported source path: " + name)
-        if name not in ("Cargo.toml", "Cargo.lock", "README.md", ".gitignore") and not name.startswith(("crates/", "packaging/", ".github/")):
+        if name not in SOURCE_FILES and not name.startswith(("crates/", "packaging/", ".github/")):
             raise ValueError("unexpected source path: " + name)
         files["source/" + name] = {"sha256": file_hash(p), "size": p.stat().st_size,
                                    "mode": 0o755 if p.stat().st_mode & 0o111 else 0o644}

@@ -23,7 +23,7 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 
 ## Repository and deployment status
 
-Source is in `yesunbileg/Yesko`, with production changes developed in draft PRs rather than merged into `main`. Build outputs and secrets are not committed. The Rust MCP has not replaced the live OmniMCP worker or Universal Developer tunnel.
+`yesunbileg/Yesko` is **experimental / not production ready**. Building the workspace or installing a preview plugin does not replace the OmniMCP worker or Universal Developer tunnel.
 
 ## Native Rust CLI and read-only MCP
 
@@ -33,20 +33,32 @@ Source is in `yesunbileg/Yesko`, with production changes developed in draft PRs 
 - `Yesko mcp --root /absolute/allowed/folder`: start the native **read-only** MCP stdio transport.
 - `yesko-mcp --root /absolute/allowed/folder`: standalone read-only MCP stdio binary for Codex/OpenCode plugins.
 - Only `machine_status`, `list_files`, `read_file`, and `codex_usage` are exposed by the standalone preview. Legacy `memory_status` and `memory_ask` are not present.
-- Mutations remain unavailable from this standalone preview, even with write options; the authorized host is separately gated. The running legacy OmniMCP and UD services remain unchanged.
+- The standalone preview rejects write flags. Mutations require a separate authorized host.
 - Capitalization matters on Linux. `Yesko` is the new native Rust CLI; any existing lowercase `yesko` launcher may belong to an older unrelated dashboard.
 
 ## Codex and OpenCode plugin QA
 
-- Build: `cargo build --locked -p yesko-mcp --bin yesko-mcp` (or `--release`).
-- To test without installing a global binary, export `YESKO_MCP_BIN=/absolute/path/to/Yesko/target/debug/yesko-mcp` in the launching client environment.
-- Codex: `sh packaging/codex/install.sh`, then `codex plugin list --json` and `codex mcp list --json`. Installer uses the official Codex marketplace, and does not replace OmniMCP.
-- OpenCode v2: `sh packaging/opencode/install.sh` copies the package to `~/.config/opencode/plugins/yesko` for native automatic discovery. It does not add duplicate MCP entries to `opencode.json`. It removes only a legacy Yesko-generated `file://` config entry, keeping a backup of that file.
-- Independent, isolated E2E: `python3 packaging/codex/tests/live_smoke.py` and `python3 packaging/opencode/tests/live_smoke.py`. Both require their respective client CLI. The OpenCode test checks `/api/plugin` for `active` and `/api/mcp` for `connected` after cold-start activation.
+From the repository root, build the debug binary and set the environment **before starting Codex**. Replace the example root with an existing absolute directory you intend the file tools to read.
+
+```sh
+cargo build --locked -p yesko-mcp --bin yesko-mcp
+export YESKO_MCP_BIN="$PWD/target/debug/yesko-mcp"
+export YESKO_MCP_ROOT="/absolute/path/to/your/project"
+```
+
+Start or restart Codex from that shell. The [Codex launcher](packaging/codex/yesko/bin/yesko-mcp) requires `YESKO_MCP_ROOT` in the Codex process environment unless you pass `--root` directly. It refuses to use the plugin cache as a default workspace. The installer tests a temporary directory, so a successful install does not configure your project root.
+
+- [Codex](packaging/codex/yesko/README.md): `sh packaging/codex/install.sh` registers the local marketplace. Check `codex plugin list --json` for enabled `yesko@yesko-local` and `codex mcp list --json` for one enabled `yesko` server. These lists show registration, not a live connection.
+- [OpenCode v2](packaging/opencode/README.md): `sh packaging/opencode/install.sh` installs the auto-discovered plugin and records the binary path. Restart OpenCode after installation.
+- Isolated smoke tests require the built binary and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` invokes the registered launcher, checks the four tools and reads a temporary file. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.
 
-## Cloud CI
+## Cloud CI and release review
 
-`.github/workflows/rust.yml` checks Rust 1.100.0 formatting, locked metadata, all-targets Cargo check, workspace tests and Clippy on GitHub-hosted Ubuntu. It never deploys software. Plugin E2E requires locally installed Codex/OpenCode binaries and is verified separately; user acceptance and production cutover remain pending.
+[Rust CI](.github/workflows/rust.yml) runs formatting, locked metadata, all-targets Cargo check, workspace tests and Clippy with Rust 1.100.0 on GitHub-hosted Ubuntu. It does not run the client smoke tests or deploy software.
 
-Source status remains **experimental / not production ready** until user acceptance and verified ZIP archive + rollback. The live Universal Developer and OmniMCP services remain separate and untouched.
+[candidate.py](packaging/release/candidate.py) writes an **uncompressed USTAR archive** (`.tar`) with `manifest.json` first. Both `check` and `readiness` require `--archive` and a pinned `--sha256`. They verify the archive digest, inventory, member metadata and regular-file hashes before evaluating the candidate.
+
+- For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate must include `Yesko`, `yesko-mcp` and `yesko-web`. The default debug package does not qualify.
+- Run `check --gate` separately for `codex`, `rollback`, `opencode`, `bun` and `warm_read`, writing each `--receipt` as `<gate>.json`. The rollback tests cover the Codex plugin installer, not a production cutover.
+- `readiness --receipts` also requires `web_e2e` and `security` receipts with matching `<gate>.evidence` files. All seven receipts must match the same candidate. `ready_for_review: true` only confirms receipt completeness. `production_approved` stays false. Independent review, user acceptance and a verified rollout and rollback plan are separate requirements.

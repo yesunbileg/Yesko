@@ -46,6 +46,15 @@ const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 type HttpResponse = Response<Full<Bytes>>;
 
+struct OAuthRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: Option<&'a str>,
+    content_type: Option<&'a str>,
+    auth_present: bool,
+    data: &'a [u8],
+}
+
 fn clock() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -436,12 +445,14 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
             };
             return routes.handle(
                 &g,
-                parts.method.as_str(),
-                parts.uri.path(),
-                parts.uri.query(),
-                get("content-type"),
-                parts.headers.contains_key("authorization"),
-                &data,
+                OAuthRequest {
+                    method: parts.method.as_str(),
+                    path: parts.uri.path(),
+                    query: parts.uri.query(),
+                    content_type: get("content-type"),
+                    auth_present: parts.headers.contains_key("authorization"),
+                    data: &data,
+                },
             );
         }
         let request = PilotRequest {

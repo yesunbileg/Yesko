@@ -1,6 +1,8 @@
+import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -49,6 +51,46 @@ class CandidateTests(unittest.TestCase):
                     "scope": "direct stdio synthetic read, not gateway/model"}
         return {"command": c.LOCAL_COMMANDS[gate], "exit": 0,
                 "client_version": "synthetic fixture", "output": " ".join(c.LOCAL_MARKERS[gate])}
+
+    def commit_fixture(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(["git", "add", "-f", "."], cwd=self.repo, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--no-gpg-sign", "-qm", "fixture"], cwd=self.repo, check=True)
+
+    def test_snapshot_includes_standalone_android_sources(self):
+        expected = {}
+        for name in ("Cargo.toml", "Cargo.lock", "README.md", "src/main.rs"):
+            rel = "android/yesko-mcp/" + name
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = ("fixture " + name).encode()
+            path.write_bytes(data)
+            expected["source/" + rel] = hashlib.sha256(data).hexdigest()
+        self.commit_fixture()
+        _, files = c.source_snapshot(self.repo)
+        for path, sha in expected.items():
+            self.assertEqual(files[path]["sha256"], sha)
+
+    def test_snapshot_rejects_unexpected_android_paths(self):
+        self.commit_fixture()
+        for name in ("android/other/Cargo.toml", "android/yesko-mcp/notes.txt",
+                     "android/yesko-mcp/src/other.rs"):
+            with self.subTest(path=name):
+                path = self.repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("not a release input")
+                with self.assertRaisesRegex(ValueError, "unexpected source path"):
+                    c.source_snapshot(self.repo)
+                path.unlink()
+
+    def test_snapshot_rejects_android_source_symlink(self):
+        path = self.repo / "android/yesko-mcp/Cargo.toml"
+        path.parent.mkdir(parents=True)
+        path.symlink_to("../../Cargo.toml")
+        self.commit_fixture()
+        with self.assertRaisesRegex(ValueError, "unsupported source symlink"):
+            c.source_snapshot(self.repo)
 
     def test_deterministic_bytes_and_pinned_hash(self):
         a, m = self.make()

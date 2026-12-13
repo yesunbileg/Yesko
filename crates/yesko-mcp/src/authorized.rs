@@ -702,9 +702,13 @@ mod audit_regression {
     use super::*;
     #[test]
     fn invalid_audit_root_does_not_silently_report_success() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        // A store-open failure maps to the same error as an invalid audit root.
+        drop(Store::open(dir.path()).expect("fixture must have a usable private state store"));
         let lock = Mutex::new(());
-        // Store opens normally, but its start validation rejects this root.
         assert_eq!(
             record_job_event(
                 &lock,

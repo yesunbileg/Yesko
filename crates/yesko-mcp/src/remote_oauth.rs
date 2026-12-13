@@ -1,7 +1,7 @@
 //! Static public PKCE clients; local owner approval only. No network endpoint
 //! can make a consent decision. The owner reviews the exact request in a
 //! private state directory and explicitly permits or denies its random ID.
-use super::{clock, failure, response, Gateway, HttpResponse};
+use super::{clock, failure, response, Gateway, HttpResponse, OAuthRequest};
 use hyper::{body::Bytes, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -369,16 +369,15 @@ impl OAuthRoutes {
         r.headers_mut().insert("location", location);
         harden(r)
     }
-    pub(super) fn handle(
-        &self,
-        g: &Gateway,
-        method: &str,
-        path: &str,
-        query: Option<&str>,
-        content_type: Option<&str>,
-        auth_present: bool,
-        data: &[u8],
-    ) -> HttpResponse {
+    pub(super) fn handle(&self, g: &Gateway, request: OAuthRequest<'_>) -> HttpResponse {
+        let OAuthRequest {
+            method,
+            path,
+            query,
+            content_type,
+            auth_present,
+            data,
+        } = request;
         if auth_present {
             return failure(400, "invalid_request");
         }

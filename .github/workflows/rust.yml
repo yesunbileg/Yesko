@@ -12,6 +12,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  packaging:
+    name: Release packaging tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Run release candidate unit tests
+        run: python3 -B -m unittest discover -s packaging/release -p 'test_*.py' -v
+      - name: Check release snapshot against the checkout
+        run: |
+          PYTHONPATH=packaging/release python3 -B - <<'PY'
+          from pathlib import Path
+          from candidate import source_snapshot
+          source_snapshot(Path.cwd())
+          PY
+
   formatting:
     name: Format (Rust 1.100.0)
     runs-on: ubuntu-24.04
