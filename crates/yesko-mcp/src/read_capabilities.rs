@@ -6,15 +6,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use yesko_contract::mcp::{text_result, tools, validate_tool};
-use yesko_integrations::codex_usage;
 use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_BYTES};
-use yesko_platform::system_metrics::machine_status;
 
 use crate::dispatch::{CallContext, Registry, Tool, ToolFailure};
 
 /// Stable read capability IDs equal the existing public tool names.
-pub(crate) const SHARED_READ_IDS: [&str; 4] =
-    ["machine_status", "list_files", "read_file", "codex_usage"];
+pub(crate) const SHARED_READ_IDS: [&str; 2] = ["list_files", "read_file"];
 pub(crate) fn read_capability(name: &str) -> Option<yesko_auth::session::Capability> {
     use yesko_auth::session::{Capability, Effect};
     SHARED_READ_IDS
@@ -413,9 +410,6 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
     // The UD schema is intentionally an exact tool set. These local read-only
     // additions need explicit contracts rather than an empty fallback schema.
     let schema = match name {
-        "machine_status" => json!({
-            "type": "object", "properties": {}, "additionalProperties": false
-        }),
         "list_files" if legacy => tools()["list_files"]["inputSchema"].clone(),
         "list_files" => json!({
             "type": "object",
@@ -444,11 +438,6 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
             },
             "required": ["path"], "additionalProperties": false
         }),
-        "codex_usage" => json!({
-            "type": "object",
-            "properties": {"timezone": {"type": "string", "minLength": 1, "maxLength": 128}},
-            "additionalProperties": false
-        }),
         _ => unreachable!("only shared read capabilities belong in this catalog"),
     };
     json!({
@@ -474,7 +463,6 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         return Err(ToolFailure::InvalidArguments);
     }
     match name {
-        "machine_status" if args.as_object().is_some_and(|v| v.is_empty()) => Ok(()),
         "list_files"
             if args.as_object().is_some_and(|v| {
                 v.keys().all(|k| {
@@ -527,20 +515,7 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
-        "codex_usage"
-            if args.as_object().is_some_and(|v| {
-                v.is_empty()
-                    || v.len() == 1
-                        && v.get("timezone")
-                            .and_then(Value::as_str)
-                            .is_some_and(|tz| !tz.is_empty() && tz.len() <= 128)
-            }) =>
-        {
-            Ok(())
-        }
-        "machine_status" | "list_files" | "read_file" | "codex_usage" => {
-            Err(ToolFailure::InvalidArguments)
-        }
+        "list_files" | "read_file" => Err(ToolFailure::InvalidArguments),
         _ => Err(ToolFailure::InvalidArguments),
     }
 }
@@ -560,7 +535,7 @@ fn register_validated(
     reg.register(tool)
 }
 
-/// Both ingress profiles register the same four capabilities. The legacy flag
+/// Both ingress profiles register only the two file capabilities. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
 /// it does not grant permission. The host-supplied gate is held throughout execution.
 pub(crate) fn register_shared<P, G>(
@@ -574,22 +549,6 @@ where
 {
     let root = Arc::new(root);
     let gate = Arc::new(gate);
-
-    // 1. machine_status
-    {
-        let root = Arc::clone(&root);
-        let gate = Arc::clone(&gate);
-        register_validated(reg, "machine_status", legacy, move |_args, ctx| {
-            let _permit = gate()?;
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let status = machine_status(root.to_string_lossy().into_owned())
-                .map_err(|_| ToolFailure::Backend)?;
-            let val = serde_json::to_value(status).map_err(|_| ToolFailure::Backend)?;
-            Ok(json_text(val, legacy))
-        })?;
-    }
 
     // 2. list_files
     {
@@ -797,34 +756,6 @@ where
                 }),
                 legacy,
             ))
-        })?;
-    }
-
-    // 4. codex_usage (no mutation state directory creation)
-    {
-        let gate = Arc::clone(&gate);
-        register_validated(reg, "codex_usage", legacy, move |args, ctx| {
-            let _permit = gate()?;
-            if ctx.is_cancelled() {
-                return Err(ToolFailure::Backend);
-            }
-            let tz = args
-                .get("timezone")
-                .and_then(Value::as_str)
-                .unwrap_or("UTC");
-            let val = codex_usage::read_usage(codex_usage::DEFAULT_TIMEOUT_S, tz);
-            if !legacy
-                && matches!(
-                    val.get("status").and_then(Value::as_str),
-                    Some("invalid_params" | "backend_error" | "invalid_response")
-                )
-            {
-                return Ok(json!({
-                    "content": [{"type": "text", "text": serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())}],
-                    "isError": true
-                }));
-            }
-            Ok(json_text(val, legacy))
         })?;
     }
 
@@ -1067,32 +998,19 @@ mod paging_r3_tests {
     }
 
     #[test]
-    fn shared_scan_limit_applies_to_both_profiles_and_no_partial_result() {
-        use crate::authorized::{build_authorized_registry, AuthorizedConfig};
+    fn scan_limit_counts_hidden_entries_without_partial_result() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
-        // Hidden names must still count against the global scan work budget.
         for i in 0..=MAX_DIRECTORY_SCAN_ENTRIES {
             fs::File::create(root.join(format!(".env.{i:05}"))).unwrap();
         }
         let preview = registry(&root);
-        let authorized = build_authorized_registry(AuthorizedConfig::read_only(
-            &root,
-            dir.path().join("state"),
-            "fixture",
-            "fixture",
-        ))
-        .unwrap();
-        for reg in [&preview, &authorized] {
-            assert_eq!(call(reg, json!({"limit":1})), Err(SCAN_LIMIT));
-        }
+        assert_eq!(call(&preview, json!({"limit":1})), Err(SCAN_LIMIT));
         fs::remove_file(root.join(format!(".env.{:05}", MAX_DIRECTORY_SCAN_ENTRIES))).unwrap();
-        for reg in [&preview, &authorized] {
-            let page = call(reg, json!({"limit":1})).unwrap();
-            assert_eq!(page["total"], 0);
-            assert_eq!(page["entries"], json!([]));
-        }
-        assert!(!dir.path().join("state").exists());
+        let page = call(&preview, json!({"limit":1})).unwrap();
+        assert_eq!(page["total"], 0);
+        assert_eq!(page["entries"], json!([]));
+        assert!(!root.join("state.sqlite3").exists());
     }
 }

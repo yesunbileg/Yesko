@@ -117,8 +117,12 @@ mod tests {
             .iter()
             .filter_map(|v| v["name"].as_str())
             .collect();
-        for t in ["machine_status", "list_files", "read_file", "codex_usage"] {
-            assert!(names.contains(&t), "missing tool: {t}");
+        assert_eq!(names, ["list_files", "read_file"]);
+        for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {
+            assert!(
+                !names.contains(&removed),
+                "removed tool still exposed: {removed}"
+            );
         }
         for denied in [
             "write_file",

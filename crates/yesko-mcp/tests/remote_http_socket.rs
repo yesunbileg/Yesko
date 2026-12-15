@@ -121,7 +121,7 @@ fn real_loopback_oauth_session_read_and_revoke() {
     let a = issue(&mut o, "a");
     let b = issue(&mut o, "b");
     let oauth = Arc::new(Mutex::new(o));
-    let caps = ["machine_status", "read_file"]
+    let caps = ["list_files", "read_file"]
         .map(|id| Capability::new(id, Effect::Read).unwrap())
         .to_vec();
     let g = Arc::new(

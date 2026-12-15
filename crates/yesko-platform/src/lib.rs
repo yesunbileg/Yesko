@@ -8,5 +8,3 @@ pub mod file_ops;
 pub mod hyprland;
 pub mod image_preview;
 pub mod screenshot;
-pub mod system_health;
-pub mod system_metrics;

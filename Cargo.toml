@@ -6,7 +6,6 @@ members = [
     "crates/yesko-auth",
     "crates/yesko-platform",
     "crates/yesko-exec",
-    "crates/yesko-state",
     "crates/yesko-mcp",
     "crates/yesko-integrations",
     "crates/yesko-cli",
@@ -22,7 +21,6 @@ publish = false
 yesko-contract = { path = "crates/yesko-contract" }
 yesko-auth = { path = "crates/yesko-auth" }
 yesko-platform = { path = "crates/yesko-platform" }
-yesko-state = { path = "crates/yesko-state" }
 yesko-exec = { path = "crates/yesko-exec" }
 yesko-integrations = { path = "crates/yesko-integrations" }
 yesko-mcp = { path = "crates/yesko-mcp" }
@@ -40,7 +38,6 @@ memchr = "2"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.10"

@@ -64,9 +64,6 @@ impl CallContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-    pub(crate) fn cancellation_flag(&self) -> &AtomicBool {
-        &self.cancelled
-    }
 }
 
 type Validator = dyn Fn(&Value) -> Result<(), ToolFailure> + Send + Sync;

@@ -64,7 +64,7 @@ def main() -> None:
         responses = [json.loads(line) for line in reply.splitlines() if line.strip()]
         tool_list = next(row["result"]["tools"] for row in responses if row.get("id") == 2)
         names = {item["name"] for item in tool_list}
-        assert names == {"machine_status", "list_files", "read_file", "codex_usage"}, names
+        assert names == {"list_files", "read_file"}, names
         assert len(tool_list) == 4, "Duplicate tool descriptors"
         read = next(row["result"] for row in responses if row.get("id") == 3)
         assert not read.get("isError"), read

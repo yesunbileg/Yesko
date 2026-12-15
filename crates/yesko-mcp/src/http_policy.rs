@@ -278,24 +278,12 @@ impl Session<'_> {
 
 pub struct ToolRegistry {
     tools: Vec<Value>,
-    names: HashSet<String>,
-    capabilities: Option<HashMap<String, Capability>>,
+    capabilities: HashMap<String, Capability>,
 }
 fn denied(text: &str) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":text}]})
 }
 impl ToolRegistry {
-    /// Compatibility path: only the known read-only status capability is exposed.
-    /// New hosts must use the typed scoped registry for every other capability.
-    pub fn new(tools: Vec<Value>) -> Result<Self, &'static str> {
-        let mut registry = Self::validated(tools)?;
-        registry.tools.retain(|t| t["name"] == "machine_status");
-        registry.names.retain(|name| name == "machine_status");
-        Ok(registry)
-    }
-
-    /// Map descriptors to trusted stable capabilities; never derive effects from
-    /// client annotations. Backend schemas are passed through unchanged.
     pub fn new_scoped(tools: Vec<(Value, Capability)>) -> Result<Self, &'static str> {
         let mut capabilities = HashMap::new();
         let mut ids = HashSet::new();
@@ -304,6 +292,7 @@ impl ToolRegistry {
             let name = descriptor
                 .get("name")
                 .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
                 .ok_or("invalid tool definition")?;
             if !ids.insert(capability.id().to_owned())
                 || capabilities.insert(name.to_owned(), capability).is_some()
@@ -312,50 +301,17 @@ impl ToolRegistry {
             }
             descriptors.push(descriptor);
         }
-        let mut registry = Self::validated(descriptors)?;
-        registry.capabilities = Some(capabilities);
-        Ok(registry)
-    }
-
-    fn validated(tools: Vec<Value>) -> Result<Self, &'static str> {
-        let mut names = HashSet::new();
-        for tool in &tools {
-            let name = tool
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|n| !n.is_empty())
-                .ok_or("invalid tool definition")?;
-            if !names.insert(name.to_owned()) {
-                return Err("duplicate tool name");
-            }
-        }
-        if !names.contains("machine_status") {
-            return Err("backend tool registry unavailable");
-        }
         Ok(Self {
-            tools,
-            names,
-            capabilities: None,
+            tools: descriptors,
+            capabilities,
         })
-    }
-    /// Unscoped discovery cannot expose a scoped registry.
-    pub fn tools(&self) -> &[Value] {
-        if self.capabilities.is_some() {
-            &[]
-        } else {
-            &self.tools
-        }
     }
 
     fn scoped_capability(&self, session: &Session<'_>, name: &str) -> Option<&Capability> {
-        let capability = self.capabilities.as_ref()?.get(name)?;
-        // A status-only OAuth scope cannot authorize workspace reads or mutations.
-        if !session.full_tools()
-            && (name != "machine_status" || capability.effect() != Effect::Read)
-        {
+        if !session.full_tools() {
             return None;
         }
-        Some(capability)
+        self.capabilities.get(name)
     }
 
     /// Discovery uses the same grant/effect checks as invocation.
@@ -431,71 +387,11 @@ impl ToolRegistry {
         }
         backend(name, &action, TOOL_TIMEOUT, cancelled)
     }
-    /// Host must pass a live cancellation flag and enforce the timeout.
-    /// No automatic retries, including denied calls.
-    pub fn call<E>(
-        &self,
-        name: &str,
-        args: Option<Value>,
-        cancelled: &AtomicBool,
-        reauthorize: impl FnOnce() -> bool,
-        backend: impl FnOnce(&str, Value, Duration, &AtomicBool) -> Result<Value, E>,
-    ) -> Result<Value, E> {
-        if self.capabilities.is_some() || !self.names.contains(name) || name != "machine_status" {
-            return Ok(denied("Unknown tool"));
-        }
-        if cancelled.load(Ordering::Acquire) || !reauthorize() || cancelled.load(Ordering::Acquire)
-        {
-            return Ok(denied("Request cancelled or authorization expired."));
-        }
-        backend(
-            name,
-            args.unwrap_or_else(|| json!({})),
-            TOOL_TIMEOUT,
-            cancelled,
-        )
-    }
 }
 
 /// The OAuth adapter must call this before dynamic registration.
 pub fn registration_allowed(path: &str, pairing_active: bool) -> bool {
     path != "/register" || pairing_active
-}
-
-#[derive(Default)]
-pub struct Pilot {
-    observed: HashSet<String>,
-}
-impl Pilot {
-    /// Diagnostic observation only; never use it to update an OAuth allowlist.
-    pub fn observe<'a>(
-        &mut self,
-        method: &str,
-        path: &str,
-        pairing_active: bool,
-        client_id: &str,
-        redirect: &'a str,
-        official_redirect: impl FnOnce(&str) -> bool,
-    ) -> Option<&'a str> {
-        if method != "GET"
-            || path != "/authorize"
-            || !pairing_active
-            || client_id != GEMINI_CLIENT_ID
-            || redirect.encode_utf16().count() > 600
-            || self.observed.len() >= 8
-            || !official_redirect(redirect)
-        {
-            return None;
-        }
-        let url = Url::parse(redirect).ok()?;
-        if url.scheme() != "https" || !url.host_str()?.ends_with(".googleusercontent.com") {
-            return None;
-        }
-        if !self.observed.insert(redirect.to_owned()) {
-            return None;
-        }
-        Some(redirect)
-    }
 }
 
 /// Structural validation only. The caller must open the private credential

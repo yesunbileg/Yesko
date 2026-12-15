@@ -140,7 +140,7 @@ fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Com
             "--client",
             "b=https://client.fixture/callback",
             "--capability",
-            "machine_status",
+            "list_files",
             "--capability",
             "read_file",
             "--loopback-only",

@@ -63,9 +63,7 @@ fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for expected in ["machine_status", "list_files", "read_file", "codex_usage"] {
-        assert!(names.contains(&expected), "missing {expected}");
-    }
+    assert_eq!(names, ["list_files", "read_file"]);
     for prohibited in [
         "write_file",
         "edit_block",
@@ -125,16 +123,6 @@ fn read_file_denies_traversal_and_invalid_arguments() {
         fs::read(dir.path().join("outside.txt")).unwrap(),
         b"private"
     );
-}
-
-#[test]
-fn machine_status_refuses_nonempty_arguments() {
-    let dir = tempfile::tempdir().unwrap();
-    let rows = exchange(
-        dir.path(),
-        &[("machine_status", json!({"unapproved": true}))],
-    );
-    assert_eq!(result(&rows, 2)["result"]["isError"], true);
 }
 
 #[test]
@@ -232,7 +220,6 @@ fn error_messages_and_next_steps_are_distinct_and_accurate() {
                 "read_file",
                 json!({"path": "big.log", "start_line": 6990, "line_count": 5}),
             ),
-            ("codex_usage", json!({"timezone": "Invalid/NotAZone"})),
         ],
     );
 
@@ -265,8 +252,6 @@ fn error_messages_and_next_steps_are_distinct_and_accurate() {
     assert_eq!(partial["total_lines"], 7000);
     assert_eq!(partial["truncated"], true);
     assert_eq!(partial["next_line"], 6995);
-
-    assert_eq!(result(&rows, 6)["result"]["isError"], true);
 }
 
 #[test]

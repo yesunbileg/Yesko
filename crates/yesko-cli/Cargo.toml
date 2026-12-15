@@ -13,3 +13,6 @@ path = "src/bin/yesko.rs"
 serde_json = "1"
 libc.workspace = true
 yesko-mcp.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

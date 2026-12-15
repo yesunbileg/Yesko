@@ -10,7 +10,6 @@ crc32fast.workspace = true
 image.workspace = true
 libc.workspace = true
 memchr.workspace = true
-rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

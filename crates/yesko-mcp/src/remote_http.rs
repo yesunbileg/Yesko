@@ -1,7 +1,7 @@
 //! Bounded HTTP/1.1 loopback MCP gateway. Issuer is supplied by the trusted
 //! owner. Optional static-client OAuth lifecycle is provided by remote_oauth;
 //! tunnel deployment and TLS termination remain outside the process.
-use crate::http_pilot::{
+use crate::http_policy::{
     remote_host::{Reply, SharedRemoteHost},
     Admission, Claims, HttpPolicy, Rejection, Request as PilotRequest, HEADER_TIMEOUT, MAX_BODY,
     MAX_HEADER, REQUEST_TIMEOUT, TOOL_TIMEOUT,
@@ -100,7 +100,7 @@ impl Gateway {
             || allowed.len() > 128
             || allowed.iter().any(|s| s.is_empty() || s.len() > 256)
             || capabilities.is_empty()
-            || capabilities.len() > 4
+            || capabilities.len() > 2
             || capabilities.iter().any(|c| c.effect() != Effect::Read)
             || capabilities
                 .iter()
@@ -378,7 +378,7 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
         let authority = url
             .port()
             .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"));
-        if !get("host").is_some_and(|h| h == authority || h == crate::http_pilot::LISTEN_ADDR)
+        if !get("host").is_some_and(|h| h == authority || h == crate::http_policy::LISTEN_ADDR)
             || !peer.ip().is_loopback()
             || parts.headers.contains_key("origin")
         {

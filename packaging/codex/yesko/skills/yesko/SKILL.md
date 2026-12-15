@@ -1,16 +1,14 @@
 ---
 name: yesko
-description: Operate local workspace and system diagnostics through the Yesko Rust MCP server.
+description: Inspect a local workspace using the Yesko Rust MCP file tools.
 ---
 
 # Yesko Rust MCP Workflow
 
-Use the `yesko` MCP server for confined, fail-closed workspace inspection and system diagnostics:
+Use the `yesko` MCP server for confined, fail-closed workspace file inspection:
 
-- `machine_status`: inspect host health, CPU, memory, and disk status.
 - `list_files`: list files and directories within the authorized `--root` tree with bounded paging (`limit`, `offset`).
 - `read_file`: read UTF-8 text files within `--root` with verified file identity and revision metadata.
-- `codex_usage`: inspect local Codex usage statistics.
 
 ## Safety Rules
 

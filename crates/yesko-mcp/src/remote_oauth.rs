@@ -683,8 +683,7 @@ impl Gateway {
             || cfg.capabilities.len() > 4
             || cfg.capabilities.iter().any(|c| {
                 c.effect() != yesko_auth::session::Effect::Read
-                    || !["machine_status", "list_files", "read_file", "codex_usage"]
-                        .contains(&c.id())
+                    || !["list_files", "read_file"].contains(&c.id())
             })
             || cfg
                 .capabilities

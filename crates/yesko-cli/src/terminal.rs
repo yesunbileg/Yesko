@@ -267,7 +267,6 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
             }
             line(&mut frame, "TOOL COUNTS", w, body);
             for key in [
-                "machine_status",
                 "list_files",
                 "read_file",
                 "write_file",

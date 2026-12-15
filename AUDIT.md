@@ -1,3 +1,7 @@
+# HISTORICAL SNAPSHOT — audited pre-removal version
+
+The audit below describes obsolete pre-removal code. The ChatGPT agent, SQLite state and status tool features were subsequently removed from the Yesko source. It is retained for provenance, not as a current inventory.
+
 # Yesko — Senior Engineering Audit
 
 - **Commit audited:** `main` @ `139c1ab` ("Fix release packaging, Rust CI, and Android quickstart after audit")

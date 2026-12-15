@@ -5,7 +5,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use yesko_auth::session::{Action, Capability, Effect, Scope, SessionGrant};
-use yesko_mcp::http_pilot::{remote_host::*, *};
+use yesko_mcp::http_policy::{remote_host::*, *};
 const RESOURCE: &str = "https://synthetic.example/mcp";
 fn verify(token: &str) -> Option<Claims> {
     let client = match token {
@@ -54,7 +54,7 @@ struct Backend {
 }
 impl ReadBackend for Backend {
     fn validate(&self, name: &str, action: &Action) -> bool {
-        name == "machine_status" && action.args() == &json!({})
+        name == "list_files" && action.args() == &json!({})
             || name == "read_file" && action.args() == &json!({"path":"fixture"})
     }
     fn invoke(
@@ -81,7 +81,7 @@ fn host() -> RemoteHost {
         panic!()
     };
     let scope = Scope::new("/synthetic/workspace", RESOURCE).unwrap();
-    let status = Capability::new("machine.status", Effect::Read).unwrap();
+    let status = Capability::new("file.list", Effect::Read).unwrap();
     let read = Capability::new("file.read", Effect::Read).unwrap();
     let write = Capability::new("file.write", Effect::Write).unwrap();
     let grant = SessionGrant::new(
@@ -93,7 +93,7 @@ fn host() -> RemoteHost {
     .unwrap();
     let descriptors = vec![
         (
-            json!({"name":"machine_status","inputSchema":{"type":"object"}}),
+            json!({"name":"list_files","inputSchema":{"type":"object"}}),
             status,
         ),
         (
@@ -151,7 +151,7 @@ fn lifecycle_read_only_and_exactly_once() {
             .iter()
             .map(|x| x["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["machine_status", "read_file"]
+        ["list_files", "read_file"]
     );
     let call = message(
         3,
@@ -218,7 +218,7 @@ fn wrong_principal_expiry_revocation_and_bad_envelopes() {
         send(&h, &b, ready(), a, 101.0).unwrap(),
         Reply::NoContent
     ));
-    let call = message(2, "tools/call", json!({"name":"machine_status"}));
+    let call = message(2, "tools/call", json!({"name":"list_files"}));
     assert_eq!(
         send(&h, &b, call.clone(), a, 150.0).err().unwrap().status,
         403
@@ -262,7 +262,7 @@ fn expiry_during_validation_and_notifications_do_not_invoke() {
         send(
             &h,
             &b,
-            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"machine_status"}}),
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_files"}}),
             a,
             101.0
         )
@@ -274,8 +274,7 @@ fn expiry_during_validation_and_notifications_do_not_invoke() {
         clock: &time,
         calls: AtomicUsize::new(0),
     };
-    let data =
-        serde_json::to_vec(&message(2, "tools/call", json!({"name":"machine_status"}))).unwrap();
+    let data = serde_json::to_vec(&message(2, "tools/call", json!({"name":"list_files"}))).unwrap();
     let result = rpc(h
         .handle(
             &request(&data, a),
@@ -313,7 +312,7 @@ fn shared_remote_host_reads_the_same_fixture_as_local_stdio() {
         identity,
         scope.clone(),
         [
-            Capability::new("machine_status", Effect::Read).unwrap(),
+            Capability::new("list_files", Effect::Read).unwrap(),
             Capability::new("read_file", Effect::Read).unwrap(),
         ],
         150.0,

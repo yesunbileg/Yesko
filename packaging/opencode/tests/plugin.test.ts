@@ -59,7 +59,8 @@ describe("Yesko OpenCode native plugin", () => {
       expect(plugin.skippedDuplicateRegistration).toBe(false);
       expect(Object.keys(plugin.tools)).toContain("yesko_read_file");
       expect(Object.keys(plugin.tools)).toContain("yesko_list_files");
-      expect(Object.keys(plugin.tools)).toContain("yesko_machine_status");
+      expect(Object.keys(plugin.tools)).not.toContain("yesko_machine_status");
+      expect(Object.keys(plugin.tools)).not.toContain("yesko_codex_usage");
       expect(Object.keys(plugin.tools)).not.toContain("yesko_write_file");
 
       const readRes = await plugin.client.callTool("read_file", {

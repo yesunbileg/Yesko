@@ -1,6 +1,6 @@
 # Yesko — Rust Workspace
 
-This is the local **Yesko** Rust source workspace containing 10 first-party crates.
+This is the local **Yesko** Rust source workspace containing 9 first-party crates.
 
 ## Layout
 
@@ -9,10 +9,9 @@ This is the local **Yesko** Rust source workspace containing 10 first-party crat
 - `crates/yesko-auth` — authorization and private path protections.
 - `crates/yesko-platform` — Linux, Hyprland, filesystem, screenshot and image handling.
 - `crates/yesko-exec` — command, workflow, search and native jobs.
-- `crates/yesko-state` — durable state, SQLite and events.
 - `crates/yesko-mcp` — MCP transport and dispatch building blocks.
-- `crates/yesko-integrations` — adapters including OpenCode, Codex and StatusSA.
-- `crates/yesko-cli` — CLI and TUI routing modules.
+- `crates/yesko-integrations` — retained browser, OpenCode, and tunnel adapters.
+- `crates/yesko-cli` — minimal native MCP CLI and preserved helper libraries.
 - `crates/yesko-ops` — operations helpers and Codex launcher.
 
 ## Deprecated AI Memory integration removed
@@ -27,13 +26,11 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 
 ## Native Rust CLI and read-only MCP
 
-- `Yesko`: open the native Rust **read-only operator TUI** in an interactive terminal. It shows **systemd service activity**, not proof of an authenticated cloud connection. This is a minimal status dashboard, not a full TUI with tool management.
-- `Yesko status --json`: machine-readable Rust, OmniMCP and UD *service* status.
-- `Yesko omni`, `Yesko ud`: inspect the existing services; neither command starts or stops them.
+- `Yesko` (no args): display help; `Yesko --version` displays version. Status/dashboard subcommands have been removed.
 - `Yesko mcp --root /absolute/allowed/folder`: start the native **read-only** MCP stdio transport.
 - `yesko-mcp --root /absolute/allowed/folder`: standalone read-only MCP stdio binary for Codex/OpenCode plugins.
-- Only `machine_status`, `list_files`, `read_file`, and `codex_usage` are exposed by the standalone preview. Legacy `memory_status` and `memory_ask` are not present.
-- The standalone preview rejects write flags. Mutations require a separate authorized host.
+- The standalone MCP exposes exactly `list_files` and `read_file`. ChatGPT-agent, status/usage and SQLite-backed database features were removed from source.
+- The standalone preview rejects write flags. The old SQLite-backed authorized host prototype has been removed.
 - Capitalization matters on Linux. `Yesko` is the new native Rust CLI; any existing lowercase `yesko` launcher may belong to an older unrelated dashboard.
 
 ## Codex and OpenCode plugin QA
@@ -50,7 +47,7 @@ Start or restart Codex from that shell. The [Codex launcher](packaging/codex/yes
 
 - [Codex](packaging/codex/yesko/README.md): `sh packaging/codex/install.sh` registers the local marketplace. Check `codex plugin list --json` for enabled `yesko@yesko-local` and `codex mcp list --json` for one enabled `yesko` server. These lists show registration, not a live connection.
 - [OpenCode v2](packaging/opencode/README.md): `sh packaging/opencode/install.sh` installs the auto-discovered plugin and records the binary path. Restart OpenCode after installation.
-- Isolated smoke tests require the built binary and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` invokes the registered launcher, checks the four tools and reads a temporary file. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
+- Isolated smoke tests require the built binary and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` invokes the registered launcher, checks the two file tools and reads a temporary file. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.
 
 ## Cloud CI and release review

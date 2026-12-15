@@ -9,14 +9,14 @@
       "interface": {
         "displayName": "Yesko",
         "shortDescription": "Yesko Rust MCP tools",
-        "longDescription": "Connect Codex to the native Yesko Rust MCP server with fail-closed security, confined filesystem inspection, and system diagnostics.",
+        "longDescription": "Connect Codex to the native Yesko Rust MCP server with fail-closed security, confined filesystem inspection, and bounded file inspection.",
         "category": "Developer Tools",
         "capabilities": [
           "Read",
           "Interactive"
         ],
         "defaultPrompt": [
-          "Check machine_status and inspect my workspace with Yesko."
+          "List and read files in my configured workspace with Yesko."
         ],
         "logo": "./assets/icon.svg",
         "composerIcon": "./assets/icon.svg"

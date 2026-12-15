@@ -137,5 +137,5 @@ fn run() -> Result<(), String> {
     }
 }
 fn usage() -> String {
-    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope ud:tools --client id=https://exact/callback --capability machine_status [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nStatic public PKCE clients only; no refresh or dynamic registration. External TLS/tunnel routing is not configured by this binary.".into()
+    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope ud:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nStatic public PKCE clients only; no refresh or dynamic registration. External TLS/tunnel routing is not configured by this binary.".into()
 }

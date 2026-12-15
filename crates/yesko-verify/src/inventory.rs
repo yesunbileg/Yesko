@@ -14,7 +14,6 @@ const BRIDGE_REQUIRED: &[&str] = &[
     "search_start",
 ];
 const UD_EXTRA: &[&str] = &[
-    "machine_status",
     "list_files",
     "read_file",
     "write_file",
@@ -26,7 +25,6 @@ const UD_EXTRA: &[&str] = &[
     "move_file",
     "read_multiple_files",
     "capture_screenshot",
-    "chatgpt_agent",
     "workspace",
 ];
 const REMOVED: &[&str] = &[
@@ -130,10 +128,7 @@ pub fn verify_ud_inventory(result: &Value, bridge_names: &[String]) -> Check {
     let mut expected: BTreeSet<&str> = bridge_names.iter().map(String::as_str).collect();
     expected.extend(UD_EXTRA.iter().copied());
     exact_names(&rows, expected)?;
-    let checks = [
-        ("developer_route", "readOnlyHint", true),
-        ("chatgpt_agent", "openWorldHint", true),
-    ];
+    let checks = [("developer_route", "readOnlyHint", true)];
     for (name, key, expected_value) in checks {
         let observed = rows
             .get(name)
