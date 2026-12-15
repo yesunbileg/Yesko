@@ -63,7 +63,15 @@ fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names, ["get_file_info", "list_files", "read_file"]);
+    assert_eq!(
+        names,
+        [
+            "get_file_info",
+            "list_files",
+            "read_file",
+            "read_multiple_files"
+        ]
+    );
     for prohibited in [
         "write_file",
         "edit_block",
@@ -131,6 +139,67 @@ fn get_file_info_matches_ud_metadata_contract_and_denies_unsafe_paths() {
     assert!(directory["sizeBytes"].is_null());
     for id in 4..=8 {
         assert_eq!(result(&rows, id)["result"]["isError"], true, "request {id}");
+    }
+}
+
+#[test]
+fn read_multiple_files_retains_order_budget_and_per_item_errors() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("large.txt"), vec![b'A'; 250_000]).unwrap();
+    fs::write(root.join("too-big.txt"), vec![b'B'; 20_000]).unwrap();
+    fs::write(root.join("last.txt"), b"ok").unwrap();
+    fs::write(root.join("invalid.bin"), [0xff, 0x00]).unwrap();
+    fs::write(root.join(".env"), b"SYNTHETIC_SECRET").unwrap();
+    fs::write(dir.path().join("outside.txt"), b"outside").unwrap();
+    symlink(dir.path().join("outside.txt"), root.join("link.txt")).unwrap();
+    let names = [
+        "large.txt",
+        "missing.txt",
+        "too-big.txt",
+        "last.txt",
+        "invalid.bin",
+        ".env",
+        "link.txt",
+        "../outside.txt",
+    ];
+    let rows = exchange(
+        &root,
+        &[
+            ("read_multiple_files", json!({"paths":names})),
+            ("read_multiple_files", json!({"paths":[]})),
+            (
+                "read_multiple_files",
+                json!({"paths": vec!["last.txt"; 11]}),
+            ),
+            (
+                "read_multiple_files",
+                json!({"paths":["last.txt"], "unexpected":true}),
+            ),
+        ],
+    );
+    let batch = text_payload(result(&rows, 2));
+    assert_eq!(batch["totalBytes"], 250_002);
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results.len(), names.len());
+    for (index, original) in names.iter().enumerate() {
+        assert_eq!(results[index]["path"], *original);
+    }
+    for index in [0, 3] {
+        assert_eq!(results[index]["ok"], true, "{index}");
+    }
+    assert_eq!(results[3]["text"], "ok");
+    assert_eq!(results[0]["text"].as_str().unwrap().len(), 250_000);
+    for index in [1, 2, 4, 5, 6, 7] {
+        assert_eq!(results[index]["ok"], false, "{index}");
+        let error = results[index]["error"].as_str().expect("item-local error");
+        assert!(!error.contains("SYNTHETIC_SECRET"));
+        assert!(!error.contains("outside.txt"));
+    }
+    for id in [3, 4, 5] {
+        assert_eq!(result(&rows, id)["result"]["isError"], true, "{id}");
     }
 }
 

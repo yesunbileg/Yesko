@@ -121,9 +121,14 @@ fn real_loopback_oauth_session_read_and_revoke() {
     let a = issue(&mut o, "a");
     let b = issue(&mut o, "b");
     let oauth = Arc::new(Mutex::new(o));
-    let caps = ["get_file_info", "list_files", "read_file"]
-        .map(|id| Capability::new(id, Effect::Read).unwrap())
-        .to_vec();
+    let caps = [
+        "get_file_info",
+        "list_files",
+        "read_file",
+        "read_multiple_files",
+    ]
+    .map(|id| Capability::new(id, Effect::Read).unwrap())
+    .to_vec();
     let g = Arc::new(
         Gateway::new(
             RESOURCE,
@@ -182,7 +187,15 @@ fn real_loopback_oauth_session_read_and_revoke() {
         .iter()
         .map(|x| x["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names, ["get_file_info", "list_files", "read_file"]);
+    assert_eq!(
+        names,
+        [
+            "get_file_info",
+            "list_files",
+            "read_file",
+            "read_multiple_files"
+        ]
+    );
     let read = raw(
         addr,
         &a,
@@ -215,6 +228,28 @@ fn real_loopback_oauth_session_read_and_revoke() {
     assert_eq!(parsed["type"], "file");
     assert_eq!(parsed["sizeBytes"], 12);
     assert!(parsed["modifiedAt"].as_str().unwrap().ends_with('Z'));
+    // Web OAuth authorizes the same shared Rust batch-read implementation.
+    let batch = raw(
+        addr,
+        &a,
+        Some(&sid),
+        &rpc(
+            34,
+            "tools/call",
+            json!({"name":"read_multiple_files","arguments":{
+                "paths":["fixture.txt","missing.txt","../outside.txt"]
+            }}),
+        ),
+        "",
+    );
+    assert_eq!(batch.status, 200);
+    let batch_body = batch.json();
+    let batch_text = batch_body["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(batch_text).unwrap();
+    assert_eq!(parsed["totalBytes"], 12);
+    assert_eq!(parsed["results"][0]["text"], "socket proof");
+    assert_eq!(parsed["results"][1]["ok"], false);
+    assert_eq!(parsed["results"][2]["ok"], false);
     let denied = raw(
         addr,
         &a,

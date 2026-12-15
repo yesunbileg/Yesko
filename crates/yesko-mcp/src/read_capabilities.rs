@@ -12,7 +12,12 @@ use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_B
 use crate::dispatch::{CallContext, Registry, Tool, ToolFailure};
 
 /// Stable read capability IDs equal the existing public tool names.
-pub(crate) const SHARED_READ_IDS: [&str; 3] = ["get_file_info", "list_files", "read_file"];
+pub(crate) const SHARED_READ_IDS: [&str; 4] = [
+    "get_file_info",
+    "list_files",
+    "read_file",
+    "read_multiple_files",
+];
 pub(crate) fn read_capability(name: &str) -> Option<yesko_auth::session::Capability> {
     use yesko_auth::session::{Capability, Effect};
     SHARED_READ_IDS
@@ -136,6 +141,30 @@ pub(crate) fn verified_read_files(
         }
         Ok(resolved)
     })
+}
+
+fn batch_preflight_message(error: ToolFailure) -> &'static str {
+    match error {
+        ToolFailure::NotFound => "File not found.",
+        ToolFailure::PermissionRequired => "Permission denied.",
+        ToolFailure::InvalidArguments | ToolFailure::InvalidParams(_) => "Invalid local path.",
+        _ => "Could not read file.",
+    }
+}
+
+fn batch_file_error(error: &FileError, accepted_bytes: usize) -> String {
+    match error {
+        FileError::NotFound => "File not found.".into(),
+        FileError::Denied | FileError::Symlink => "Permission denied.".into(),
+        FileError::InvalidText => "Expected UTF-8 text. Binary files are not supported.".into(),
+        FileError::TooLarge { limit } if accepted_bytes > 0 => {
+            format!("File exceeds remaining batch budget of {limit} bytes. Retry individually.")
+        }
+        FileError::TooLarge { limit } => format!("File exceeds {limit} bytes."),
+        FileError::Unsupported => "Unsupported filesystem object.".into(),
+        FileError::StaleRevision => "File changed during read. Retry the request.".into(),
+        _ => "Could not read file.".into(),
+    }
 }
 
 fn map_file_error(err: FileError) -> ToolFailure {
@@ -429,6 +458,14 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
             },
             "additionalProperties": false
         }),
+        "read_multiple_files" => json!({
+            "type": "object",
+            "properties": {"paths": {
+                "type": "array", "minItems": 1, "maxItems": 10,
+                "items": {"type": "string", "minLength": 1, "maxLength": 2048}
+            }},
+            "required": ["paths"], "additionalProperties": false
+        }),
         "read_file" if legacy => json!({
             "type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":2048}},
             "required":["path"],"additionalProperties":false
@@ -506,6 +543,22 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
+        "read_multiple_files"
+            if args.as_object().is_some_and(|v| {
+                v.len() == 1
+                    && v.get("paths")
+                        .and_then(Value::as_array)
+                        .is_some_and(|paths| {
+                            (1..=10).contains(&paths.len())
+                                && paths.iter().all(|path| {
+                                    path.as_str()
+                                        .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
+                                })
+                        })
+            }) =>
+        {
+            Ok(())
+        }
         "read_file"
             if args.as_object().is_some_and(|v| {
                 v.keys().all(|k| {
@@ -531,7 +584,9 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
-        "get_file_info" | "list_files" | "read_file" => Err(ToolFailure::InvalidArguments),
+        "get_file_info" | "list_files" | "read_file" | "read_multiple_files" => {
+            Err(ToolFailure::InvalidArguments)
+        }
         _ => Err(ToolFailure::InvalidArguments),
     }
 }
@@ -551,7 +606,7 @@ fn register_validated(
     reg.register(tool)
 }
 
-/// Both ingress profiles register the same three read-only file capabilities. The legacy flag
+/// Both ingress profiles register the same four read-only file capabilities. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
 /// it does not grant permission. The host-supplied gate is held throughout execution.
 pub(crate) fn register_shared<P, G>(
@@ -712,6 +767,75 @@ where
                     "nextRevisionCursor": next_revision_cursor,
                     "truncated": has_more
                 }),
+                legacy,
+            ))
+        })?;
+    }
+
+    // Read 1-10 verified UTF-8 files with one shared 256 KiB accepted budget.
+    // A missing/denied path returns an item-local error and later items proceed.
+    {
+        let root = Arc::clone(&root);
+        let gate = Arc::clone(&gate);
+        register_validated(reg, "read_multiple_files", legacy, move |args, ctx| {
+            let _permit = gate()?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let requested = args["paths"]
+                .as_array()
+                .ok_or(ToolFailure::InvalidArguments)?;
+            let mut authorized = Vec::with_capacity(requested.len());
+            let mut preflight = Vec::with_capacity(requested.len());
+            for raw in requested {
+                if ctx.is_cancelled() {
+                    return Err(ToolFailure::Backend);
+                }
+                let path = raw.as_str().ok_or(ToolFailure::InvalidArguments)?;
+                match resolve_read_target(&root, path, false) {
+                    Ok(path) => {
+                        authorized.push(path);
+                        preflight.push(None);
+                    }
+                    Err(error) => preflight.push(Some(batch_preflight_message(error))),
+                }
+            }
+            let batch = if authorized.is_empty() {
+                None
+            } else {
+                Some(
+                    verified_read_files(root.as_ref().clone())
+                        .read_multiple_files(&authorized, TEXT_BYTES)
+                        .map_err(map_file_error)?,
+                )
+            };
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let total_bytes = batch.as_ref().map_or(0, |b| b.total_bytes);
+            let mut verified = batch.into_iter().flat_map(|b| b.results);
+            let mut results = Vec::with_capacity(requested.len());
+            let mut accepted = 0usize;
+            for (path, denied) in requested.iter().zip(preflight) {
+                let path = path.as_str().ok_or(ToolFailure::InvalidArguments)?;
+                if let Some(error) = denied {
+                    results.push(json!({"path": path, "ok": false, "error": error}));
+                    continue;
+                }
+                let entry = verified.next().ok_or(ToolFailure::Backend)?;
+                match entry.result {
+                    Ok(text) => {
+                        accepted += text.len();
+                        results.push(json!({"path": path, "ok": true, "text": text}));
+                    }
+                    Err(error) => results.push(json!({
+                        "path": path, "ok": false,
+                        "error": batch_file_error(&error, accepted)
+                    })),
+                }
+            }
+            Ok(json_text(
+                json!({"results": results, "totalBytes": total_bytes}),
                 legacy,
             ))
         })?;

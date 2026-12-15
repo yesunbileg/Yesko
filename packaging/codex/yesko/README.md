@@ -15,7 +15,7 @@ The installer calls Codex's official `plugin marketplace add` and `plugin add` c
 
 - `codex plugin list --json` — `yesko@yesko-local` must be enabled.
 - `codex mcp list --json` — exactly one `yesko` MCP server.
-- `python3 packaging/codex/tests/live_smoke.py` — isolated marketplace installation, live MCP initialize/tools/list handshake, 3 read-only file tools, and uninstall.
+- `python3 packaging/codex/tests/live_smoke.py` — isolated marketplace installation, live MCP initialize/tools/list handshake, 4 read-only file tools, and uninstall.
 
 Update with `sh packaging/codex/update.sh`; uninstall with `sh packaging/codex/uninstall.sh`. Both use Codex's plugin manager and preserve unrelated plugins.
 
