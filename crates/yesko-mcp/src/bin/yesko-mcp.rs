@@ -2,7 +2,7 @@
 //! Read-only by construction: writable desktop tools require a separate
 //! reviewed host authorization/approval integration.
 use std::{env, io, path::PathBuf, process::ExitCode};
-use yesko_mcp::server::{serve_stdio, ServerConfig};
+use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 
 enum Action {
     Help,
@@ -10,7 +10,7 @@ enum Action {
 }
 
 fn usage() -> &'static str {
-    "Usage: yesko-mcp [--root ABSOLUTE_DIRECTORY] [--help]\n\
+    "Usage: yesko-mcp --root ABSOLUTE_DIRECTORY [--help] (or YESKO_MCP_ROOT)\n\
      Read-only Rust MCP stdio preview. No service install or mutations.\n\
      The configured root is the only directory tree visible to file tools."
 }
@@ -18,19 +18,17 @@ fn usage() -> &'static str {
 fn parse(args: impl Iterator<Item = String>) -> Result<Action, &'static str> {
     let args: Vec<_> = args.collect();
     let root = match args.as_slice() {
-        [] => env::current_dir().map_err(|_| "cannot read current directory")?,
+        [] => env::var_os("YESKO_MCP_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or("explicit --root or YESKO_MCP_ROOT required")?,
         [flag] if flag == "--help" || flag == "-h" => return Ok(Action::Help),
         [flag, raw] if flag == "--root" && PathBuf::from(raw).is_absolute() => PathBuf::from(raw),
         [flag] if flag == "--root" => return Err("missing --root value"),
         [flag, _] if flag == "--root" => return Err("--root must be an absolute path"),
         _ => return Err("unknown or repeated argument"),
     };
-    let canonical = root
-        .canonicalize()
-        .map_err(|_| "root does not exist or is inaccessible")?;
-    if !canonical.is_dir() {
-        return Err("root must be a directory");
-    }
+    let canonical = admit_mcp_root(&root)?;
     Ok(Action::Serve(canonical))
 }
 
@@ -84,6 +82,16 @@ mod tests {
             vec!["--root".into(), "/tmp".into(), "--root".into(), "/".into()].into_iter()
         )
         .is_err());
+    }
+
+    #[test]
+    fn root_admission_denies_home_and_filesystem_root() {
+        assert!(parse(vec!["--root".into(), "/".into()].into_iter()).is_err());
+        let home = std::env::var("HOME").expect("test requires HOME");
+        assert!(parse(vec!["--root".into(), home].into_iter()).is_err());
+        if std::env::var_os("YESKO_MCP_ROOT").is_none() {
+            assert!(parse(Vec::<String>::new().into_iter()).is_err());
+        }
     }
 
     #[test]

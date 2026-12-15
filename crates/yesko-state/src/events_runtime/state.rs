@@ -252,11 +252,14 @@ impl State {
                     tx.execute("DELETE FROM diagnostic_output WHERE id=?", [&key])?;
                 }
             }
-            let used: u64 = tx.query_row(
+            let used: i64 = tx.query_row(
                 "SELECT COALESCE(SUM(bytes),0) FROM diagnostic_output",
                 [],
                 |r| r.get(0),
             )?;
+            let used = u64::try_from(used).map_err(|_| {
+                Fault::new("backend_error", "Invalid diagnostic storage accounting")
+            })?;
             if used.saturating_add(size) > DIAGNOSTIC_BUDGET {
                 return Err(Fault::new("output_limit", "Diagnostic storage budget reached; stop the worker and run worker prune --apply"));
             }
@@ -266,7 +269,12 @@ impl State {
             )?;
             tx.execute(
                 "INSERT INTO diagnostic_output VALUES(?,?,1,?)",
-                params![id, size, job_id],
+                params![
+                    id,
+                    i64::try_from(size)
+                        .map_err(|_| Fault::new("output_limit", "Output size is too large"))?,
+                    job_id
+                ],
             )?;
             tx.commit()?;
             Ok(())
@@ -291,7 +299,13 @@ impl State {
                 crate::events_runtime::retention::private_file(&m)?;
                 self.db.execute(
                     "UPDATE diagnostic_output SET bytes=?,active=0 WHERE id=?",
-                    params![m.len(), id],
+                    params![
+                        i64::try_from(m.len()).map_err(|_| Fault::new(
+                            "output_limit",
+                            "Diagnostic output is too large"
+                        ))?,
+                        id
+                    ],
                 )?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

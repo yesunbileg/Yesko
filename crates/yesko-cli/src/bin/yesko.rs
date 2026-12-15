@@ -2,7 +2,7 @@
 //! MCP protocol is opt-in via Yesko mcp (or serve), never started implicitly.
 use std::{env, path::PathBuf, process::ExitCode};
 use yesko_cli::{native_dashboard, parse_omni};
-use yesko_mcp::server::{serve_stdio, ServerConfig};
+use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 
 const HELP: &str = "Yesko Rust | OmniMCP | Universal Developer
 Usage:
@@ -11,7 +11,7 @@ Usage:
   Yesko status [--json] [--probe]  Observe state (--probe adds a live MCP handshake)
   Yesko omni                Observe existing OmniMCP service
   Yesko ud                  Observe existing UD services
-  Yesko mcp [--root DIR]    Native Rust read-only MCP stdio server
+  Yesko mcp --root DIR      Native Rust read-only MCP stdio server (or YESKO_MCP_ROOT)
   Yesko serve [--root DIR]  Alias of 'mcp'
   Yesko --help | --version
 
@@ -81,18 +81,10 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         Some(root) => root,
         None => match env::var("YESKO_MCP_ROOT") {
             Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-            _ => env::current_dir().map_err(|_| "cannot determine working directory")?,
+            _ => return Err("explicit --root or YESKO_MCP_ROOT required"),
         },
     };
-    if !root.is_absolute() {
-        return Err("root must be absolute");
-    }
-    let canon = root
-        .canonicalize()
-        .map_err(|_| "root does not exist or is inaccessible")?;
-    if !canon.is_dir() {
-        return Err("root must be a directory");
-    }
+    let canon = admit_mcp_root(&root)?;
     Ok(Action::Serve(canon))
 }
 
@@ -219,6 +211,16 @@ mod tests {
         assert!(parse(&["mcp".into(), "--read-write".into()]).is_err());
         assert!(parse(&["mcp".into(), "--root".into(), "relative".into()]).is_err());
         assert!(parse(&["serve".into(), "--root".into()]).is_err());
+    }
+
+    #[test]
+    fn mcp_root_admission_denies_home_and_filesystem_root() {
+        assert!(parse(&["mcp".into(), "--root".into(), "/".into()]).is_err());
+        let home = std::env::var("HOME").expect("test requires HOME");
+        assert!(parse(&["mcp".into(), "--root".into(), home]).is_err());
+        if std::env::var_os("YESKO_MCP_ROOT").is_none() {
+            assert!(parse(&["mcp".into()]).is_err());
+        }
     }
 
     #[test]

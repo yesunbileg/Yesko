@@ -4,7 +4,7 @@ use serde_json::Value;
 #[cfg(test)]
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::dispatch::{serve, Registry};
 
@@ -25,14 +25,27 @@ impl ServerConfig {
     }
 }
 
-pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
-    let root = cfg
-        .root
-        .canonicalize()
-        .map_err(|_| "cannot resolve local root")?;
-    if !root.is_dir() {
-        return Err("local root is not a directory");
+/// Explicit, narrow local workspace admission shared by native launchers.
+pub fn admit_mcp_root(root: &Path) -> Result<PathBuf, &'static str> {
+    if !root.is_absolute() {
+        return Err("MCP root must be an absolute path");
     }
+    let canonical = root.canonicalize().map_err(|_| "cannot resolve MCP root")?;
+    if !canonical.is_dir() {
+        return Err("MCP root must be a directory");
+    }
+    let home = std::env::var_os("HOME").ok_or("HOME must be known for safe MCP root")?;
+    let home = PathBuf::from(home)
+        .canonicalize()
+        .map_err(|_| "cannot resolve HOME for safe MCP root")?;
+    if canonical == Path::new("/") || canonical == home {
+        return Err("MCP root cannot be filesystem root or HOME");
+    }
+    Ok(canonical)
+}
+
+pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
+    let root = admit_mcp_root(&cfg.root)?;
     let session = crate::session_core::SessionBinding::local(&root)?;
     let mut reg = Registry::new();
     crate::read_capabilities::register_shared(&mut reg, root, false, || Ok(()))?;

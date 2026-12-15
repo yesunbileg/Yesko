@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   createYeskoPlugin,
+  resolveYeskoBinary,
   yeskoOpenCodePlugin,
   YeskoStdioClient,
   type OpenCodeRunRequest,
@@ -13,6 +14,27 @@ const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const YESKO_BIN = path.resolve(process.env.YESKO_MCP_BIN || path.join(REPO_ROOT, "target/debug/yesko-mcp"));
 
 describe("Yesko OpenCode native plugin", () => {
+  test("does not select a repo-local executable from the current directory", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "yesko-repo-binary-"));
+    const previous = { cwd: process.cwd(), path: process.env.PATH, home: process.env.HOME, bin: process.env.YESKO_MCP_BIN };
+    const fakeBin = path.join(root, "target/debug/yesko-mcp");
+    fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
+    fs.writeFileSync(fakeBin, "#!/bin/sh\\nexit 0\\n", { mode: 0o755 });
+    try {
+      process.chdir(root);
+      process.env.PATH = "/nonexistent";
+      process.env.HOME = root;
+      delete process.env.YESKO_MCP_BIN;
+      expect(() => resolveYeskoBinary()).toThrow("yesko-mcp Rust binary not found");
+    } finally {
+      process.chdir(previous.cwd);
+      if (previous.path === undefined) delete process.env.PATH; else process.env.PATH = previous.path;
+      if (previous.home === undefined) delete process.env.HOME; else process.env.HOME = previous.home;
+      if (previous.bin === undefined) delete process.env.YESKO_MCP_BIN; else process.env.YESKO_MCP_BIN = previous.bin;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("availability fails closed without legacy OmniMCP fallback when binary is missing", () => {
     const client = new YeskoStdioClient({
       binaryPath: "/nonexistent/yesko-mcp-missing",

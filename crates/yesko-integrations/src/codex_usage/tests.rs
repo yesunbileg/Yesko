@@ -101,6 +101,29 @@ mod fixture {
         }
     }
     #[test]
+    fn path_search_rejects_relative_and_keeps_explicit_absolute() {
+        let script = Script::new("exit 0");
+        assert_eq!(find_in_path(std::ffi::OsStr::new(".")), None);
+        let path = std::env::join_paths([script.0.as_path()]).unwrap();
+        assert_eq!(find_in_path(&path), Some(script.0.join("codex")));
+    }
+
+    #[test]
+    fn executable_busy_retry_obeys_deadline() {
+        use std::fs::OpenOptions;
+        use std::time::{Duration, Instant};
+        let script = Script::new("exit 0");
+        let _writer = OpenOptions::new()
+            .write(true)
+            .open(script.0.join("codex"))
+            .unwrap();
+        let start = Instant::now();
+        let result = script.run(0.035).unwrap_err();
+        assert_eq!(result.status, "timeout");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn read_only_handshake_and_notification_filter() {
         let script = Script::new(
             r#"

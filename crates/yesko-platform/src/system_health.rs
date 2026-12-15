@@ -45,13 +45,13 @@ pub fn worker_result(status: &str, message: Option<&str>) -> Check {
 }
 pub fn sqlite_check(database: &Path) -> Check {
     let result = (|| -> rusqlite::Result<bool> {
-        let db = rusqlite::Connection::open_with_flags(
+        let mut db = rusqlite::Connection::open_with_flags(
             database,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let deadline = Instant::now() + PROBE_TIMEOUT;
         db.busy_timeout(PROBE_TIMEOUT)?;
-        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        db.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
         let mut stmt = db.prepare("SELECT id FROM jobs LIMIT 1")?;
         let mut rows = stmt.query([])?;
         rows.next()?;

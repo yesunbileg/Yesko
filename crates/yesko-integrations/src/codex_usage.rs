@@ -188,32 +188,35 @@ fn normalize(raw: &Value, zone: &Zone) -> Result<Value> {
 }
 
 #[cfg(unix)]
-fn find_executable() -> Option<PathBuf> {
+fn usable_executable(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    let usable = |p: &Path| {
-        // access() checks actual process identity permissions, not just mode bits.
-        use std::os::unix::ffi::OsStrExt;
-        p.metadata()
+    p.is_absolute()
+        && p.metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            && std::ffi::CString::new(p.as_os_str().as_bytes()).is_ok_and(|s| {
-                // SAFETY: s is a live NUL-terminated pathname.
-                unsafe { libc::access(s.as_ptr(), libc::X_OK) == 0 }
-            })
-    };
+        && std::ffi::CString::new(p.as_os_str().as_bytes()).is_ok_and(|name| {
+            // SAFETY: name is a live, NUL-terminated pathname.
+            unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+        })
+}
+
+#[cfg(unix)]
+fn find_in_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("codex"))
+        .find(|candidate| usable_executable(candidate))
+}
+
+#[cfg(unix)]
+fn find_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let p = dir.join("codex");
-            if usable(&p) {
-                return Some(if p.is_absolute() {
-                    p
-                } else {
-                    std::env::current_dir().ok()?.join(p)
-                });
-            }
+        if let Some(executable) = find_in_path(&path) {
+            return Some(executable);
         }
     }
     let p = PathBuf::from(std::env::var_os("HOME")?).join(".local/bin/codex");
-    usable(&p).then_some(p)
+    usable_executable(&p).then_some(p)
 }
 #[cfg(not(unix))]
 fn find_executable() -> Option<PathBuf> {
@@ -265,7 +268,14 @@ fn query(executable: &Path, timeout: Duration) -> Result<Value> {
         {
             Ok(c) => break c,
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                std::thread::sleep(Duration::from_millis(5))
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(UsageError::new(
+                        "timeout",
+                        "Codex account usage request timed out.",
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
             }
             Err(_) => return Err(backend()),
         }

@@ -90,13 +90,11 @@ export function resolveYeskoBinary(explicitPath?: string): string {
     return binary;
   }
   const home = process.env.HOME ?? "";
-  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter((dir) => path.isAbsolute(dir));
   const candidates = [
-    path.join(home, ".local/bin/yesko-mcp"),
+    ...(path.isAbsolute(home) ? [path.join(home, ".local/bin/yesko-mcp")] : []),
     "/usr/local/bin/yesko-mcp",
     ...pathDirs.map((dir) => path.join(dir, "yesko-mcp")),
-    path.resolve(process.cwd(), "target/release/yesko-mcp"),
-    path.resolve(process.cwd(), "target/debug/yesko-mcp"),
   ];
   for (const cand of candidates) {
     if (isExecutable(cand)) {
