@@ -694,7 +694,8 @@ fn long_command_failed_exec_has_bounded_diagnostic() {
     let deadline = Instant::now() + Duration::from_secs(8);
     let page = loop {
         let p = client.process_output(&id, 0, 16384).unwrap();
-        if !p.job.running || Instant::now() >= deadline {
+        // The child may exit before its terminal receipt is committed.
+        if p.job.status == Status::Failed || Instant::now() >= deadline {
             break p;
         }
         thread::sleep(Duration::from_millis(20));

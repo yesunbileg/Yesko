@@ -45,7 +45,11 @@ fn read_frame(reader: &mut impl BufRead) -> io::Result<Frame> {
         }
         reader.consume(len + usize::from(newline.is_some()));
         if newline.is_some() {
-            return Ok(if oversized { Frame::Bad } else { Frame::Data(bytes) });
+            return Ok(if oversized {
+                Frame::Bad
+            } else {
+                Frame::Data(bytes)
+            });
         }
     }
 }
@@ -66,6 +70,107 @@ fn tool_error(message: &str) -> Value {
     json!({"content":[{"type":"text","text":message}],"isError":true})
 }
 
+fn credential_path_blocked(path: &Path) -> bool {
+    // Sensitive names are denied in every read-only adapter, including listings.
+    let mut previous = String::new();
+    let mut previous2 = String::new();
+    for component in path.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            return true;
+        };
+        let name = name.to_ascii_lowercase();
+        let denied = matches!(
+            name.as_str(),
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".git"
+                | ".password-store"
+                | ".netrc"
+                | ".pgpass"
+                | ".npmrc"
+                | ".pypirc"
+                | ".env"
+                | ".envrc"
+                | "auth.json"
+                | "token.txt"
+                | "id_rsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | ".bash_history"
+                | ".zsh_history"
+                | ".python_history"
+        ) || name.starts_with(".env.")
+            || (name.starts_with("id_") && !name.ends_with(".pub"))
+            || name.ends_with("_history")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.ends_with(".p12")
+            || name.ends_with(".pfx")
+            || name.ends_with(".kdbx")
+            || name.contains("secret")
+            || name.contains("credentials")
+            || (previous == ".config" && name == "gh")
+            || (previous2 == ".local" && previous == "share" && name == "keyrings");
+        if denied {
+            return true;
+        }
+        previous2 = std::mem::replace(&mut previous, name);
+    }
+    false
+}
+
+/// Open via an anchored root fd; deny symlink traversal and blocking FIFOs.
+fn open_confined_file(root: &Path, target: &Path) -> Result<File, &'static str> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let relative = target
+        .strip_prefix(root)
+        .map_err(|_| "Path outside permitted root")?;
+    let name = CString::new(root.as_os_str().as_bytes()).map_err(|_| "Invalid root")?;
+    // SAFETY: name is NUL-terminated; the returned fd is owned here.
+    let base = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if base < 0 {
+        return Err("Root unavailable");
+    }
+    // SAFETY: base is a fresh valid descriptor.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(base) };
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(part) = part else {
+            return Err("Invalid path");
+        };
+        let name = CString::new(part.as_bytes()).map_err(|_| "Invalid path")?;
+        let last = parts.peek().is_none();
+        let flags = if last {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        } else {
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        // SAFETY: both dir and name remain valid throughout the call.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err("Cannot open confined file");
+        }
+        // SAFETY: fd is fresh and now owned exclusively.
+        let opened = unsafe { OwnedFd::from_raw_fd(fd) };
+        if last {
+            return Ok(File::from(opened));
+        }
+        dir = opened;
+    }
+    Err("Not a regular file")
+}
+
 fn allowed_path(cfg: &Config, supplied: &str) -> Result<PathBuf, &'static str> {
     if supplied.is_empty() || supplied.len() > 2048 || supplied.contains('\0') {
         return Err("Invalid path");
@@ -76,8 +181,14 @@ fn allowed_path(cfg: &Config, supplied: &str) -> Result<PathBuf, &'static str> {
     } else {
         cfg.root.join(path)
     };
+    if credential_path_blocked(&absolute) {
+        return Err("Credential path denied");
+    }
     // Resolve parent components and deny escapes, including symlinks to outside.
     let resolved = absolute.canonicalize().map_err(|_| "Path unavailable")?;
+    if credential_path_blocked(&resolved) {
+        return Err("Credential path denied");
+    }
     if !resolved.starts_with(&cfg.root) {
         return Err("Path outside permitted root");
     }
@@ -94,7 +205,10 @@ fn allowed_path(cfg: &Config, supplied: &str) -> Result<PathBuf, &'static str> {
 
 fn list_files(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
     let object = args.as_object().ok_or("Arguments must be an object")?;
-    if object.keys().any(|key| !matches!(key.as_str(), "path" | "limit" | "offset")) {
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "path" | "limit" | "offset"))
+    {
         return Err("Unexpected argument");
     }
     let path = match object.get("path") {
@@ -103,11 +217,17 @@ fn list_files(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
     };
     let limit = match object.get("limit") {
         None => 100,
-        Some(value) => value.as_u64().filter(|v| (1..=200).contains(v)).ok_or("Invalid limit")?,
+        Some(value) => value
+            .as_u64()
+            .filter(|v| (1..=200).contains(v))
+            .ok_or("Invalid limit")?,
     };
     let offset = match object.get("offset") {
         None => 0,
-        Some(value) => value.as_u64().filter(|v| *v <= 9_007_199_254_740_991).ok_or("Invalid offset")?,
+        Some(value) => value
+            .as_u64()
+            .filter(|v| *v <= 9_007_199_254_740_991)
+            .ok_or("Invalid offset")?,
     };
     let dir = allowed_path(cfg, path)?;
     let mut entries = Vec::new();
@@ -116,6 +236,9 @@ fn list_files(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
             return Err("Directory entry limit exceeded");
         }
         let entry = item.map_err(|_| "Cannot read directory entry")?;
+        if credential_path_blocked(&entry.path()) {
+            continue;
+        }
         let kind = entry.file_type().map_err(|_| "Cannot inspect entry")?;
         entries.push(json!({
             "name": entry.file_name().to_string_lossy(),
@@ -125,7 +248,11 @@ fn list_files(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
     entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let total = entries.len();
     let start = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
-    let selected: Vec<Value> = entries.into_iter().skip(start).take(limit as usize).collect();
+    let selected: Vec<Value> = entries
+        .into_iter()
+        .skip(start)
+        .take(limit as usize)
+        .collect();
     let next = start.checked_add(selected.len()).filter(|v| *v < total);
     Ok(json!({"path":dir,"entries":selected,"total":total,"nextOffset":next}))
 }
@@ -135,16 +262,21 @@ fn read_file(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
     if object.len() != 1 {
         return Err("Expected only path");
     }
-    let path = object.get("path").and_then(Value::as_str).ok_or("Missing path")?;
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("Missing path")?;
     let resolved = allowed_path(cfg, path)?;
-    let mut file = File::open(&resolved).map_err(|_| "Cannot open file")?;
+    let mut file = open_confined_file(&cfg.root, &resolved)?;
     let metadata = file.metadata().map_err(|_| "Cannot inspect file")?;
     if !metadata.is_file() || metadata.len() > MAX_FILE as u64 {
         return Err("Not a bounded regular file");
     }
     let mut data = Vec::new();
-    Read::by_ref(&mut file).take((MAX_FILE + 1) as u64)
-        .read_to_end(&mut data).map_err(|_| "Cannot read file")?;
+    Read::by_ref(&mut file)
+        .take((MAX_FILE + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| "Cannot read file")?;
     if data.len() > MAX_FILE {
         return Err("File exceeds size limit");
     }
@@ -185,9 +317,14 @@ fn tools_list() -> Value {
 }
 
 fn call(cfg: &Config, params: &Value) -> Result<Value, Value> {
-    let name = params.get("name").and_then(Value::as_str)
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
         .ok_or_else(|| tool_error("Missing tool name"))?;
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     if !args.is_object() {
         return Err(tool_error("Arguments must be an object"));
     }
@@ -196,8 +333,10 @@ fn call(cfg: &Config, params: &Value) -> Result<Value, Value> {
             if args.as_object().is_some_and(|v| !v.is_empty()) {
                 Err("Unexpected argument")
             } else {
-                Ok(json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-                    "root":cfg.root,"readOnly":true,"transport":"stdio"}))
+                Ok(
+                    json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                    "root":cfg.root,"readOnly":true,"transport":"stdio"}),
+                )
             }
         }
         "list_files" => list_files(cfg, &args),
@@ -220,8 +359,10 @@ fn serve<R: BufRead, W: Write>(mut reader: R, output: &mut W, cfg: &Config) -> i
             Frame::Data(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
                 Ok(msg) => {
-                    if !msg.is_object() || msg.get("jsonrpc") != Some(&json!("2.0"))
-                        || msg.get("result").is_some() || msg.get("error").is_some()
+                    if !msg.is_object()
+                        || msg.get("jsonrpc") != Some(&json!("2.0"))
+                        || msg.get("result").is_some()
+                        || msg.get("error").is_some()
                     {
                         Some(rpc_error(Value::Null, -32600, "Invalid Request"))
                     } else {
@@ -230,7 +371,9 @@ fn serve<R: BufRead, W: Write>(mut reader: R, output: &mut W, cfg: &Config) -> i
                         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                         match (id, method) {
                             (None, Some("notifications/initialized")) if phase == 1 => {
-                                if params.is_object() { phase = 2; }
+                                if params.is_object() {
+                                    phase = 2;
+                                }
                                 None
                             }
                             (None, _) => None,
@@ -241,30 +384,50 @@ fn serve<R: BufRead, W: Write>(mut reader: R, output: &mut W, cfg: &Config) -> i
                                     Some(match method {
                                         "ping" => reply(id, json!({})),
                                         "initialize" if phase == 0 => {
-                                            if !params.get("clientInfo").is_some_and(Value::is_object)
-                                                || !params.get("capabilities").is_some_and(Value::is_object)
-                                                || params.get("protocolVersion").and_then(Value::as_str).is_none()
+                                            if !params
+                                                .get("clientInfo")
+                                                .is_some_and(Value::is_object)
+                                                || !params
+                                                    .get("capabilities")
+                                                    .is_some_and(Value::is_object)
+                                                || params
+                                                    .get("protocolVersion")
+                                                    .and_then(Value::as_str)
+                                                    .is_none()
                                             {
                                                 rpc_error(id, -32602, "Invalid initialization")
                                             } else {
-                                                let proposed = params["protocolVersion"].as_str().unwrap_or("");
-                                                let agreed = if PROTOCOLS.contains(&proposed) { proposed } else { PROTOCOLS[0] };
+                                                let proposed = params["protocolVersion"]
+                                                    .as_str()
+                                                    .unwrap_or("");
+                                                let agreed = if PROTOCOLS.contains(&proposed) {
+                                                    proposed
+                                                } else {
+                                                    PROTOCOLS[0]
+                                                };
                                                 phase = 1;
-                                                reply(id, json!({"protocolVersion":agreed,
+                                                reply(
+                                                    id,
+                                                    json!({"protocolVersion":agreed,
                                                     "capabilities":{"tools":{"listChanged":false}},
                                                     "serverInfo":{"name":"yesko-android-mcp","version":"0.1.0"},
-                                                    "instructions":"Local read-only Termux MCP. No shell, writes, networking or other-app control."}))
+                                                    "instructions":"Local read-only Termux MCP. No shell, writes, networking or other-app control."}),
+                                                )
                                             }
                                         }
-                                        "initialize" => rpc_error(id, -32600, "Already initialized"),
-                                        _ if phase != 2 => rpc_error(id, -32002, "Server not initialized"),
-                                        "tools/list" if params.get("cursor").is_none() => reply(id, tools_list()),
+                                        "initialize" => {
+                                            rpc_error(id, -32600, "Already initialized")
+                                        }
+                                        _ if phase != 2 => {
+                                            rpc_error(id, -32002, "Server not initialized")
+                                        }
+                                        "tools/list" if params.get("cursor").is_none() => {
+                                            reply(id, tools_list())
+                                        }
                                         "tools/list" => rpc_error(id, -32602, "Invalid cursor"),
-                                        "tools/call" => {
-                                            match call(cfg, &params) {
-                                                Ok(value) | Err(value) => reply(id, value)
-                                            }
-                                        }
+                                        "tools/call" => match call(cfg, &params) {
+                                            Ok(value) | Err(value) => reply(id, value),
+                                        },
                                         _ => rpc_error(id, -32601, "Method not found"),
                                     })
                                 }
@@ -273,7 +436,7 @@ fn serve<R: BufRead, W: Write>(mut reader: R, output: &mut W, cfg: &Config) -> i
                         }
                     }
                 }
-            }
+            },
         };
         if let Some(value) = response {
             serde_json::to_writer(&mut *output, &value)?;
@@ -327,15 +490,25 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let path = std::env::temp_dir().join(format!("yesko-android-{}-{n}", std::process::id()));
+            let n = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("yesko-android-{}-{n}", std::process::id()));
             fs::create_dir(&path).unwrap();
             Self(path.canonicalize().unwrap())
         }
-        fn cfg(&self) -> Config { Config { root: self.0.clone() } }
+        fn cfg(&self) -> Config {
+            Config {
+                root: self.0.clone(),
+            }
+        }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn conversation(cfg: &Config, extra: &str) -> Vec<Value> {
@@ -348,8 +521,11 @@ mod tests {
         );
         let mut out = Vec::new();
         serve(io::Cursor::new(input), &mut out, cfg).unwrap();
-        String::from_utf8(out).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).collect()
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     #[test]
@@ -357,8 +533,12 @@ mod tests {
         let f = Fixture::new();
         let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
         let rows = conversation(&f.cfg(), &format!("{request}\n"));
-        let names: Vec<_> = rows[1]["result"]["tools"].as_array().unwrap().iter()
-            .map(|tool| tool["name"].as_str().unwrap()).collect();
+        let names: Vec<_> = rows[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["device_info", "list_files", "read_file"]);
     }
 
@@ -366,12 +546,20 @@ mod tests {
     fn read_and_traversal_denial() {
         let f = Fixture::new();
         fs::write(f.0.join("hello.txt"), "Hello Android").unwrap();
-        let request = |id, path| json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":"read_file","arguments":{"path":path}}});
-        let input = format!("{}\n{}\n",
-            request(2, "hello.txt"), request(3, "../outside.txt"));
+        let request = |id, path| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"read_file","arguments":{"path":path}}})
+        };
+        let input = format!(
+            "{}\n{}\n",
+            request(2, "hello.txt"),
+            request(3, "../outside.txt")
+        );
         let rows = conversation(&f.cfg(), &input);
-        assert!(rows[1]["result"]["content"][0]["text"].as_str().unwrap().contains("Hello Android"));
+        assert!(rows[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Hello Android"));
         assert_eq!(rows[2]["result"]["isError"], true);
     }
 
@@ -380,10 +568,19 @@ mod tests {
         let f = Fixture::new();
         fs::write(f.0.join("binary"), [0xff_u8, 0]).unwrap();
         symlink(f.0.join("binary"), f.0.join("alias")).unwrap();
-        let req = |id, name, path| json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":name,"arguments":{"path":path}}});
-        let rows = conversation(&f.cfg(), &format!("{}\n{}\n{}\n",
-            req(2,"read_file","binary"), req(3,"read_file","alias"), req(4,"write_file","binary")));
+        let req = |id, name, path| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":{"path":path}}})
+        };
+        let rows = conversation(
+            &f.cfg(),
+            &format!(
+                "{}\n{}\n{}\n",
+                req(2, "read_file", "binary"),
+                req(3, "read_file", "alias"),
+                req(4, "write_file", "binary")
+            ),
+        );
         for row in rows.iter().skip(1) {
             assert_eq!(row["result"]["isError"], true);
         }
@@ -396,15 +593,79 @@ mod tests {
     }
 
     #[test]
+    fn credential_names_are_denied_and_hidden_from_listings() {
+        let f = Fixture::new();
+        for name in [
+            ".netrc",
+            ".pgpass",
+            ".npmrc",
+            "token.txt",
+            ".envrc",
+            ".bash_history",
+        ] {
+            fs::write(f.0.join(name), b"synthetic fixture").unwrap();
+            assert!(
+                read_file(&f.cfg(), &json!({"path":name})).is_err(),
+                "{name}"
+            );
+        }
+        for (parent, name) in [
+            (".ssh", "id_ecdsa"),
+            (".aws", "config"),
+            (".docker", "config.json"),
+            (".kube", "config"),
+            (".config/gh", "hosts.yml"),
+        ] {
+            fs::create_dir_all(f.0.join(parent)).unwrap();
+            fs::write(f.0.join(parent).join(name), b"synthetic fixture").unwrap();
+            assert!(read_file(&f.cfg(), &json!({"path":format!("{parent}/{name}")})).is_err());
+        }
+        fs::write(f.0.join("ordinary.txt"), b"harmless").unwrap();
+        assert!(read_file(&f.cfg(), &json!({"path":"ordinary.txt"})).is_ok());
+        let listing = list_files(&f.cfg(), &json!({"path":"."})).unwrap();
+        let names: Vec<_> = listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(names.contains(&"ordinary.txt"));
+        assert!(!names.contains(&".netrc"));
+        assert!(!names.contains(&".ssh"));
+    }
+
+    #[test]
+    fn fifo_and_nested_symlinks_cannot_be_read() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let f = Fixture::new();
+        let fifo = f.0.join("pipe");
+        let cname = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cname is an owned NUL-terminated filename.
+        assert_eq!(unsafe { libc::mkfifo(cname.as_ptr(), 0o600) }, 0);
+        assert!(read_file(&f.cfg(), &json!({"path":"pipe"})).is_err());
+        fs::create_dir(f.0.join("subdir")).unwrap();
+        fs::write(f.0.join("subdir/good.txt"), b"safe").unwrap();
+        assert!(read_file(&f.cfg(), &json!({"path":"subdir/good.txt"})).is_ok());
+        symlink("/etc", f.0.join("outside")).unwrap();
+        assert!(read_file(&f.cfg(), &json!({"path":"outside/passwd"})).is_err());
+    }
+
+    #[test]
     fn oversized_frame_drained_without_running_suffix() {
         let f = Fixture::new();
-        let data = format!("{}\n{}\n",
+        let data = format!(
+            "{}\n{}\n",
             "a".repeat(MAX_FRAME + 5),
-            json!({"jsonrpc":"2.0","id":7,"method":"ping"}));
+            json!({"jsonrpc":"2.0","id":7,"method":"ping"})
+        );
         let mut out = Vec::new();
         serve(io::Cursor::new(data), &mut out, &f.cfg()).unwrap();
-        let replies: Vec<Value> = String::from_utf8(out).unwrap().lines()
-            .map(|v| serde_json::from_str(v).unwrap()).collect();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|v| serde_json::from_str(v).unwrap())
+            .collect();
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0]["error"]["code"], -32700);
         assert_eq!(replies[1]["id"], 7);

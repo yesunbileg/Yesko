@@ -23,22 +23,53 @@ pub(crate) fn read_capability(name: &str) -> Option<yesko_auth::session::Capabil
 }
 
 pub(crate) fn is_secret_path(path: &Path) -> bool {
-    for comp in path.components() {
-        if let Some(name) = comp.as_os_str().to_str() {
-            let lower = name.to_ascii_lowercase();
-            if lower == ".env"
-                || lower.starts_with(".env.")
-                || lower == "auth.json"
-                || lower == "id_rsa"
-                || lower == "id_ed25519"
-                || lower.ends_with(".pem")
-                || lower.ends_with(".key")
-                || lower.contains("secret")
-                || lower.contains("credentials")
-            {
-                return true;
-            }
+    // Sensitive names are denied in every read-only adapter, including listings.
+    let mut previous = String::new();
+    let mut previous2 = String::new();
+    for component in path.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            return true;
+        };
+        let name = name.to_ascii_lowercase();
+        let denied = matches!(
+            name.as_str(),
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".git"
+                | ".password-store"
+                | ".netrc"
+                | ".pgpass"
+                | ".npmrc"
+                | ".pypirc"
+                | ".env"
+                | ".envrc"
+                | "auth.json"
+                | "token.txt"
+                | "id_rsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | ".bash_history"
+                | ".zsh_history"
+                | ".python_history"
+        ) || name.starts_with(".env.")
+            || (name.starts_with("id_") && !name.ends_with(".pub"))
+            || name.ends_with("_history")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.ends_with(".p12")
+            || name.ends_with(".pfx")
+            || name.ends_with(".kdbx")
+            || name.contains("secret")
+            || name.contains("credentials")
+            || (previous == ".config" && name == "gh")
+            || (previous2 == ".local" && previous == "share" && name == "keyrings");
+        if denied {
+            return true;
         }
+        previous2 = std::mem::replace(&mut previous, name);
     }
     false
 }
@@ -805,6 +836,52 @@ mod paging_r3_tests {
     use super::*;
     use crate::server::{build_registry, ServerConfig};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn credential_paths_are_denied_and_listed_only_when_safe() {
+        for blocked in [
+            ".ssh/id_ecdsa",
+            ".ssh/config",
+            ".aws/config",
+            ".config/gh/hosts.yml",
+            ".docker/config.json",
+            ".kube/config",
+            ".gnupg/private-keys-v1.d/key",
+            ".netrc",
+            ".npmrc",
+            ".pgpass",
+            ".envrc",
+            "token.txt",
+            ".bash_history",
+            "id_ecdsa",
+            ".local/share/keyrings/session",
+        ] {
+            assert!(is_secret_path(Path::new(blocked)), "{blocked}");
+        }
+        for permitted in ["hello.txt", "code/main.rs", "id_ed25519.pub"] {
+            assert!(!is_secret_path(Path::new(permitted)), "{permitted}");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(".netrc"), b"synthetic fixture").unwrap();
+        fs::write(temp.path().join("hello.txt"), b"hello").unwrap();
+        let reg = registry(temp.path());
+        assert!(reg
+            .invoke_read_only(
+                "read_file",
+                json!({"path":".netrc"}),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .is_err());
+        assert!(reg
+            .invoke_read_only(
+                "read_file",
+                json!({"path":"hello.txt"}),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .is_ok());
+        let page = call(&reg, json!({})).unwrap();
+        assert!(!names(&page).contains(&".netrc"));
+    }
 
     fn registry(root: &Path) -> Registry {
         build_registry(ServerConfig::new(root, root.join("unused-state"))).unwrap()
