@@ -31,6 +31,25 @@ def run(args, env, cwd=REPO, timeout=15):
     )
 
 
+class ManifestContract(unittest.TestCase):
+    def test_legacy_and_modern_manifest_identity_and_description_match(self):
+        legacy = json.loads((PLUGIN / "yesko/.codex-plugin/plugin.json").read_text())
+        modern = json.loads((PLUGIN / "yesko/plugin.json").read_text())
+        self.assertEqual(legacy["name"], modern["name"])
+        self.assertEqual(legacy["version"], modern["version"])
+        self.assertEqual(legacy["interface"], modern["extensions"]["com.openai"]["interface"])
+        for data in [legacy, modern]:
+            self.assertNotIn("machine_status", json.dumps(data))
+            self.assertNotIn("codex_usage", json.dumps(data))
+            self.assertNotIn("chatgpt_agent", json.dumps(data))
+
+    def test_mcp_registry_names_and_launcher_are_consistent(self):
+        legacy = json.loads((PLUGIN / "yesko/.mcp.json").read_text())["mcpServers"]["yesko"]
+        modern = json.loads((PLUGIN / "yesko/mcp.json").read_text())["mcpServers"]["yesko"]
+        for key in ("type", "command", "env"):
+            self.assertEqual(legacy[key], modern[key])
+
+
 @unittest.skipUnless(CODEX and RUNTIME.is_file(), "Codex and built yesko-mcp required")
 class RootAndRollback(unittest.TestCase):
     def test_f04_missing_explicit_root_fails_closed_not_plugin_cache(self):

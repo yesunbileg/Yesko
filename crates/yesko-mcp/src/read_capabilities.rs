@@ -1,4 +1,5 @@
 //! Shared read capability catalog and implementations; ingress owns authorization.
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
@@ -11,7 +12,7 @@ use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_B
 use crate::dispatch::{CallContext, Registry, Tool, ToolFailure};
 
 /// Stable read capability IDs equal the existing public tool names.
-pub(crate) const SHARED_READ_IDS: [&str; 2] = ["list_files", "read_file"];
+pub(crate) const SHARED_READ_IDS: [&str; 3] = ["get_file_info", "list_files", "read_file"];
 pub(crate) fn read_capability(name: &str) -> Option<yesko_auth::session::Capability> {
     use yesko_auth::session::{Capability, Effect};
     SHARED_READ_IDS
@@ -410,6 +411,11 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
     // The UD schema is intentionally an exact tool set. These local read-only
     // additions need explicit contracts rather than an empty fallback schema.
     let schema = match name {
+        "get_file_info" => json!({
+            "type": "object",
+            "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 2048}},
+            "required": ["path"], "additionalProperties": false
+        }),
         "list_files" if legacy => tools()["list_files"]["inputSchema"].clone(),
         "list_files" => json!({
             "type": "object",
@@ -490,6 +496,16 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
+        "get_file_info"
+            if args.as_object().is_some_and(|v| {
+                v.len() == 1
+                    && v.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
+            }) =>
+        {
+            Ok(())
+        }
         "read_file"
             if args.as_object().is_some_and(|v| {
                 v.keys().all(|k| {
@@ -515,7 +531,7 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
-        "list_files" | "read_file" => Err(ToolFailure::InvalidArguments),
+        "get_file_info" | "list_files" | "read_file" => Err(ToolFailure::InvalidArguments),
         _ => Err(ToolFailure::InvalidArguments),
     }
 }
@@ -535,7 +551,7 @@ fn register_validated(
     reg.register(tool)
 }
 
-/// Both ingress profiles register only the two file capabilities. The legacy flag
+/// Both ingress profiles register the same three read-only file capabilities. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
 /// it does not grant permission. The host-supplied gate is held throughout execution.
 pub(crate) fn register_shared<P, G>(
@@ -549,6 +565,32 @@ where
 {
     let root = Arc::new(root);
     let gate = Arc::new(gate);
+
+    // A. get_file_info — verified metadata only; never read bytes from the target.
+    {
+        let root = Arc::clone(&root);
+        let gate = Arc::clone(&gate);
+        register_validated(reg, "get_file_info", legacy, move |args, ctx| {
+            let _permit = gate()?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let raw = args["path"].as_str().ok_or(ToolFailure::InvalidArguments)?;
+            let confined = resolve_read_target(&root, raw, false)?;
+            let info = verified_read_files(root.as_ref().clone())
+                .get_info(&confined)
+                .map_err(map_file_error)?;
+            let modified: DateTime<Utc> = info.modified_at.into();
+            Ok(json_text(
+                json!({
+                    "type": info.kind,
+                    "sizeBytes": info.size_bytes,
+                    "modifiedAt": modified.to_rfc3339_opts(SecondsFormat::Millis, true)
+                }),
+                legacy,
+            ))
+        })?;
+    }
 
     // 2. list_files
     {

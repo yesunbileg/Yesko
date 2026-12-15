@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono.workspace = true
 getrandom.workspace = true
 hyper = { version = "=1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }

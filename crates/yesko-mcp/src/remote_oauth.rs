@@ -680,10 +680,10 @@ impl Gateway {
         super::HttpPolicy::new(&cfg.resource, &cfg.scope, cfg.scope == "ud:tools")?;
         if !matches!(cfg.scope.as_str(), "ud:tools" | "ud:status")
             || cfg.capabilities.is_empty()
-            || cfg.capabilities.len() > 4
+            || cfg.capabilities.len() > crate::read_capabilities::SHARED_READ_IDS.len()
             || cfg.capabilities.iter().any(|c| {
                 c.effect() != yesko_auth::session::Effect::Read
-                    || !["list_files", "read_file"].contains(&c.id())
+                    || !crate::read_capabilities::SHARED_READ_IDS.contains(&c.id())
             })
             || cfg
                 .capabilities

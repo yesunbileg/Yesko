@@ -121,7 +121,7 @@ fn real_loopback_oauth_session_read_and_revoke() {
     let a = issue(&mut o, "a");
     let b = issue(&mut o, "b");
     let oauth = Arc::new(Mutex::new(o));
-    let caps = ["list_files", "read_file"]
+    let caps = ["get_file_info", "list_files", "read_file"]
         .map(|id| Capability::new(id, Effect::Read).unwrap())
         .to_vec();
     let g = Arc::new(
@@ -176,7 +176,13 @@ fn real_loopback_oauth_session_read_and_revoke() {
     assert_eq!(raw(addr, &a, Some(&sid), &ready, "").status, 202);
     let list = raw(addr, &a, Some(&sid), &rpc(2, "tools/list", json!({})), "");
     assert_eq!(list.status, 200);
-    assert_eq!(list.json()["result"]["tools"].as_array().unwrap().len(), 2);
+    let names: Vec<_> = list.json()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["get_file_info", "list_files", "read_file"]);
     let read = raw(
         addr,
         &a,
@@ -190,6 +196,25 @@ fn real_loopback_oauth_session_read_and_revoke() {
     );
     assert_eq!(read.status, 200);
     assert!(read.body.contains("socket proof"), "{}", read.body);
+    // Same verified metadata implementation as the Local MCP, behind OAuth.
+    let info = raw(
+        addr,
+        &a,
+        Some(&sid),
+        &rpc(
+            33,
+            "tools/call",
+            json!({"name":"get_file_info","arguments":{"path":"fixture.txt"}}),
+        ),
+        "",
+    );
+    assert_eq!(info.status, 200);
+    let document = info.json();
+    let info_text = document["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(info_text).unwrap();
+    assert_eq!(parsed["type"], "file");
+    assert_eq!(parsed["sizeBytes"], 12);
+    assert!(parsed["modifiedAt"].as_str().unwrap().ends_with('Z'));
     let denied = raw(
         addr,
         &a,

@@ -100,7 +100,7 @@ impl Gateway {
             || allowed.len() > 128
             || allowed.iter().any(|s| s.is_empty() || s.len() > 256)
             || capabilities.is_empty()
-            || capabilities.len() > 2
+            || capabilities.len() > crate::read_capabilities::SHARED_READ_IDS.len()
             || capabilities.iter().any(|c| c.effect() != Effect::Read)
             || capabilities
                 .iter()

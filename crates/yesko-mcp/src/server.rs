@@ -117,7 +117,7 @@ mod tests {
             .iter()
             .filter_map(|v| v["name"].as_str())
             .collect();
-        assert_eq!(names, ["list_files", "read_file"]);
+        assert_eq!(names, ["get_file_info", "list_files", "read_file"]);
         for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {
             assert!(
                 !names.contains(&removed),

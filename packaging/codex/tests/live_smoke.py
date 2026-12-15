@@ -64,14 +64,14 @@ def main() -> None:
         responses = [json.loads(line) for line in reply.splitlines() if line.strip()]
         tool_list = next(row["result"]["tools"] for row in responses if row.get("id") == 2)
         names = {item["name"] for item in tool_list}
-        assert names == {"list_files", "read_file"}, names
-        assert len(tool_list) == 4, "Duplicate tool descriptors"
+        assert names == {"get_file_info", "list_files", "read_file"}, names
+        assert len(tool_list) == 3, "Duplicate tool descriptors"
         read = next(row["result"] for row in responses if row.get("id") == 3)
         assert not read.get("isError"), read
         payload = json.loads(read["content"][0]["text"])
         assert Path(payload["path"]) == Path(root) / marker.name
         assert payload["content"] == "YESKO_CANDIDATE_READ_PROOF"
-        print("CODEX_PLUGIN_MCP_HANDSHAKE_4_TOOLS_PASS")
+        print("CODEX_PLUGIN_MCP_HANDSHAKE_3_TOOLS_PASS")
         print("CODEX_CANDIDATE_EXACT_ROOT_READ_PASS")
 
         cmd(["sh", str(PLUGIN / "uninstall.sh")], env)

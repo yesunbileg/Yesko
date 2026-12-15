@@ -63,7 +63,7 @@ fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names, ["list_files", "read_file"]);
+    assert_eq!(names, ["get_file_info", "list_files", "read_file"]);
     for prohibited in [
         "write_file",
         "edit_block",
@@ -93,6 +93,45 @@ fn paging_is_sorted_and_bounded() {
     assert_eq!(second["entries"][0]["name"], "z.txt");
     assert_eq!(first["nextOffset"], 1);
     assert!(second["nextOffset"].is_null());
+}
+
+#[test]
+fn get_file_info_matches_ud_metadata_contract_and_denies_unsafe_paths() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fixture.txt"), b"safe!").unwrap();
+    fs::write(root.join(".env"), b"test-only-secret").unwrap();
+    fs::write(dir.path().join("outside.txt"), b"outside").unwrap();
+    symlink(dir.path().join("outside.txt"), root.join("link.txt")).unwrap();
+
+    let rows = exchange(
+        &root,
+        &[
+            ("get_file_info", json!({"path":"fixture.txt"})),
+            ("get_file_info", json!({"path":"."})),
+            ("get_file_info", json!({"path":"../outside.txt"})),
+            ("get_file_info", json!({"path":".env"})),
+            ("get_file_info", json!({"path":"link.txt"})),
+            ("get_file_info", json!({"path":"missing.txt"})),
+            ("get_file_info", json!({"path":"fixture.txt","extra":true})),
+        ],
+    );
+    let file = text_payload(result(&rows, 2));
+    assert_eq!(file["type"], "file");
+    assert_eq!(file["sizeBytes"], 5);
+    let timestamp = file["modifiedAt"].as_str().expect("UTC timestamp");
+    assert!(
+        timestamp.ends_with('Z') && timestamp.contains('T'),
+        "{timestamp}"
+    );
+    let directory = text_payload(result(&rows, 3));
+    assert_eq!(directory["type"], "directory");
+    assert!(directory["sizeBytes"].is_null());
+    for id in 4..=8 {
+        assert_eq!(result(&rows, id)["result"]["isError"], true, "request {id}");
+    }
 }
 
 #[test]
