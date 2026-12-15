@@ -18,7 +18,7 @@ BINS = ("Yesko", "yesko-mcp")
 WEB_BIN = "yesko-web"
 PROFILES = ("debug", "release")
 SOURCE_FILES = frozenset({
-    "Cargo.toml", "Cargo.lock", "README.md", ".gitignore",
+    "Cargo.toml", "Cargo.lock", "README.md", "AUDIT.md", ".gitignore",
     # The standalone crate is source only. Do not admit arbitrary Android files.
     "android/yesko-mcp/Cargo.toml",
     "android/yesko-mcp/Cargo.lock",
