@@ -52,9 +52,9 @@ fn ready() -> Value {
 struct Backend {
     calls: AtomicUsize,
 }
-impl ReadBackend for Backend {
+impl ToolBackend for Backend {
     fn validate(&self, name: &str, action: &Action) -> bool {
-        name == "list_files" && action.args() == &json!({})
+        matches!(name, "list_files" | "write_file") && action.args() == &json!({})
             || name == "read_file" && action.args() == &json!({"path":"fixture"})
     }
     fn invoke(
@@ -101,7 +101,7 @@ fn host() -> RemoteHost {
             read,
         ),
         (
-            json!({"name":"write_file","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}),
+            json!({"name":"write_file","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}),
             write,
         ),
     ];
@@ -125,7 +125,7 @@ fn rpc(r: Reply) -> Value {
     }
 }
 #[test]
-fn lifecycle_read_only_and_exactly_once() {
+fn lifecycle_dispatches_granted_effects_exactly_once() {
     let h = host();
     let b = Backend {
         calls: AtomicUsize::new(0),
@@ -151,7 +151,7 @@ fn lifecycle_read_only_and_exactly_once() {
             .iter()
             .map(|x| x["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["list_files", "read_file"]
+        ["list_files", "read_file", "write_file"]
     );
     let call = message(
         3,
@@ -171,8 +171,8 @@ fn lifecycle_read_only_and_exactly_once() {
             a,
             101.0
         )
-        .unwrap())["result"]["isError"],
-        true
+        .unwrap())["result"]["content"][0]["text"],
+        "write_file"
     );
     assert!(
         rpc(send(
@@ -189,7 +189,7 @@ fn lifecycle_read_only_and_exactly_once() {
         .unwrap())["result"]["isError"]
             == true
     );
-    assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(b.calls.load(Ordering::SeqCst), 2);
 }
 #[test]
 fn wrong_principal_expiry_revocation_and_bad_envelopes() {
@@ -235,7 +235,7 @@ fn expiry_during_validation_and_notifications_do_not_invoke() {
         clock: &'a Cell<f64>,
         calls: AtomicUsize,
     }
-    impl ReadBackend for Slow<'_> {
+    impl ToolBackend for Slow<'_> {
         fn validate(&self, _: &str, _: &Action) -> bool {
             self.clock.set(150.0);
             true

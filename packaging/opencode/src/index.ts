@@ -41,15 +41,6 @@ export interface OpenCodeRunAdapter {
   execute(req: OpenCodeRunRequest): Promise<Record<string, unknown>>;
 }
 
-const MUTATION_OR_EXEC_TOOLS = new Set([
-  "write_file",
-  "edit_block",
-  "delete_file",
-  "run_command",
-  "run_long_command",
-  "opencode.run",
-]);
-
 function isExecutable(candidate: string): boolean {
   try {
     accessSync(candidate, constants.X_OK);
@@ -187,7 +178,7 @@ export class YeskoStdioClient {
       ? (result.tools as McpToolDescriptor[])
       : [];
 
-    this.toolsCache = this.filterToolsForProfile(rawTools);
+    this.toolsCache = rawTools;
     this.loaded = true;
     return {
       tools: this.toolsCache,
@@ -200,25 +191,10 @@ export class YeskoStdioClient {
     return existing.some((name) => name.toLowerCase() === "yesko");
   }
 
-  private filterToolsForProfile(tools: McpToolDescriptor[]): McpToolDescriptor[] {
-    const profile = this.options.profile ?? "readonly";
-    if (profile === "readonly") {
-      return tools.filter((t) => !MUTATION_OR_EXEC_TOOLS.has(t.name));
-    }
-    return tools;
-  }
-
   async callTool(
     name: string,
     args: Record<string, unknown> = {}
   ): Promise<Record<string, unknown>> {
-    const profile = this.options.profile ?? "readonly";
-    if (profile === "readonly" && MUTATION_OR_EXEC_TOOLS.has(name)) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Permission required." }],
-      };
-    }
     if (!this.loaded) {
       await this.load();
     }

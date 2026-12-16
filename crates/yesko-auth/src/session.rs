@@ -169,7 +169,6 @@ pub enum Denial {
     Capability,
     Expired,
     Revoked,
-    ApprovalRequired,
 }
 
 /// No implicit permissions. Immutable grant, shared revocation flag; no serialization.
@@ -180,13 +179,6 @@ pub struct SessionGrant {
     capabilities: BTreeMap<String, Effect>,
     expires_at: f64,
     revoked: Arc<AtomicBool>,
-}
-
-pub struct Approval {
-    grant: Arc<AtomicBool>,
-    action: Action,
-    expires_at: f64,
-    used: AtomicBool,
 }
 
 impl SessionGrant {
@@ -245,7 +237,7 @@ impl SessionGrant {
         Ok(())
     }
 
-    /// Discovery permission only. Mutations still require exact, one-use approval.
+    /// Verify the session and that this exact capability was granted.
     pub fn permits(
         &self,
         identity: &SessionIdentity,
@@ -260,59 +252,15 @@ impl SessionGrant {
         Ok(())
     }
 
-    /// The trusted host supplies a real user-consent callback, not an MCP argument.
-    /// Receipt is bound to this grant instance, complete action and expiration.
-    pub fn approve_action(
-        &self,
-        identity: &SessionIdentity,
-        action: &Action,
-        now: f64,
-        expires_at: f64,
-        confirm: impl FnOnce(&Action) -> bool,
-    ) -> Result<Approval, Denial> {
-        self.permits(identity, action.scope(), action.capability(), now)?;
-        if action.capability.effect == Effect::Read
-            || !expires_at.is_finite()
-            || expires_at <= now
-            || expires_at > self.expires_at
-        {
-            return Err(Denial::Invalid);
-        }
-        if !confirm(action) {
-            return Err(Denial::ApprovalRequired);
-        }
-        self.permits(identity, action.scope(), action.capability(), now)?;
-        Ok(Approval {
-            grant: self.revoked.clone(),
-            action: action.clone(),
-            expires_at,
-            used: AtomicBool::new(false),
-        })
-    }
-
     /// Check immediately before backend dispatch; revocation after dispatch cannot
     /// undo an operation already started. Adapter must handle live cancellation.
+    /// Granted capabilities authorize directly; no per-tool approval receipt is required.
     pub fn authorize(
         &self,
         identity: &SessionIdentity,
         action: &Action,
         now: f64,
-        approval: Option<&Approval>,
     ) -> Result<(), Denial> {
-        self.permits(identity, action.scope(), action.capability(), now)?;
-        if action.capability.effect != Effect::Read {
-            let receipt = approval.ok_or(Denial::ApprovalRequired)?;
-            if !Arc::ptr_eq(&self.revoked, &receipt.grant)
-                || receipt.action != *action
-                || now >= receipt.expires_at
-                || receipt
-                    .used
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-            {
-                return Err(Denial::ApprovalRequired);
-            }
-        }
         self.permits(identity, action.scope(), action.capability(), now)
     }
 }

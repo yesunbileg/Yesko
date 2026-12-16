@@ -10,9 +10,7 @@ use std::{
 use url::{Host, Url};
 use yesko_auth::{
     admission::{McpAdmission, McpPermit},
-    session::{
-        Action, Approval, Capability, Effect, Principal, Scope, SessionGrant, SessionIdentity,
-    },
+    session::{Action, Capability, Principal, Scope, SessionGrant, SessionIdentity},
 };
 
 pub const MAX_BODY: usize = 65_536;
@@ -358,7 +356,6 @@ impl ToolRegistry {
         now: f64,
         name: &str,
         args: Option<Value>,
-        approval: Option<&Approval>,
         cancelled: &AtomicBool,
         verify: impl FnOnce(&str) -> Option<Claims>,
         allowed: impl FnOnce(&str) -> bool,
@@ -380,7 +377,7 @@ impl ToolRegistry {
         if cancelled.load(Ordering::Acquire)
             || !session.reauthorize(now, verify, allowed)
             || cancelled.load(Ordering::Acquire)
-            || grant.authorize(&identity, &action, now, approval).is_err()
+            || grant.authorize(&identity, &action, now).is_err()
             || cancelled.load(Ordering::Acquire)
         {
             return Ok(denied("Request cancelled or permission required."));

@@ -22,7 +22,7 @@ fn default_deny_identity_scope_effect_expiry_and_revocation() {
     let read = cap("file.read", Effect::Read);
     let grant = SessionGrant::new(id.clone(), workspace.clone(), [read.clone()], 200.0).unwrap();
     let action = Action::new(workspace.clone(), read.clone(), json!({"path":"a"})).unwrap();
-    assert_eq!(grant.authorize(&id, &action, 100.0, None), Ok(()));
+    assert_eq!(grant.authorize(&id, &action, 100.0), Ok(()));
     for other in [
         identity("client-b", "synthetic-token-a", "session-a"),
         identity("client-a", "synthetic-token-b", "session-a"),
@@ -30,7 +30,7 @@ fn default_deny_identity_scope_effect_expiry_and_revocation() {
         SessionIdentity::new(Principal::local("client-a").unwrap(), "session-a").unwrap(),
     ] {
         assert_eq!(
-            grant.authorize(&other, &action, 100.0, None),
+            grant.authorize(&other, &action, 100.0),
             Err(Denial::Identity)
         );
     }
@@ -46,66 +46,39 @@ fn default_deny_identity_scope_effect_expiry_and_revocation() {
         grant.permits(&id, &workspace, &cap("file.write", Effect::Write), 100.0),
         Err(Denial::Capability)
     );
+    assert_eq!(grant.authorize(&id, &action, 200.0), Err(Denial::Expired));
     assert_eq!(
-        grant.authorize(&id, &action, 200.0, None),
-        Err(Denial::Expired)
-    );
-    assert_eq!(
-        grant.authorize(&id, &action, f64::NAN, None),
+        grant.authorize(&id, &action, f64::NAN),
         Err(Denial::Expired)
     );
     grant.revoke();
-    assert_eq!(
-        grant.authorize(&id, &action, 100.0, None),
-        Err(Denial::Revoked)
-    );
+    assert_eq!(grant.authorize(&id, &action, 100.0), Err(Denial::Revoked));
 }
 
 #[test]
-fn exact_action_approval_is_single_use_and_grant_bound() {
+fn granted_write_capability_authorizes_without_per_tool_approval() {
     let id = identity("client-a", "synthetic-token-a", "session-a");
     let workspace = scope("/synthetic/a");
     let write = cap("file.write", Effect::Write);
     let grant = SessionGrant::new(id.clone(), workspace.clone(), [write.clone()], 200.0).unwrap();
-    let other_grant =
-        SessionGrant::new(id.clone(), workspace.clone(), [write.clone()], 200.0).unwrap();
     let action = Action::new(
         workspace.clone(),
         write.clone(),
         json!({"path":"a","content":"one"}),
     )
     .unwrap();
+    assert_eq!(grant.authorize(&id, &action, 100.0), Ok(()));
     let different = Action::new(workspace, write, json!({"path":"a","content":"two"})).unwrap();
+    assert_eq!(grant.authorize(&id, &different, 100.0), Ok(()));
+    let ungranted = Action::new(
+        scope("/synthetic/a"),
+        cap("file.write.other", Effect::Write),
+        json!({}),
+    )
+    .unwrap();
     assert_eq!(
-        grant.authorize(&id, &action, 100.0, None),
-        Err(Denial::ApprovalRequired)
-    );
-    assert!(matches!(
-        grant.approve_action(&id, &action, 100.0, 110.0, |_| false),
-        Err(Denial::ApprovalRequired)
-    ));
-    let approval = grant
-        .approve_action(&id, &action, 100.0, 110.0, |_| true)
-        .unwrap();
-    assert_eq!(
-        grant.authorize(&id, &different, 101.0, Some(&approval)),
-        Err(Denial::ApprovalRequired)
-    );
-    assert_eq!(
-        other_grant.authorize(&id, &action, 101.0, Some(&approval)),
-        Err(Denial::ApprovalRequired)
-    );
-    assert_eq!(
-        grant.authorize(&id, &action, 110.0, Some(&approval)),
-        Err(Denial::ApprovalRequired)
-    );
-    assert_eq!(
-        grant.authorize(&id, &action, 101.0, Some(&approval)),
-        Ok(())
-    );
-    assert_eq!(
-        grant.authorize(&id, &action, 101.0, Some(&approval)),
-        Err(Denial::ApprovalRequired)
+        grant.authorize(&id, &ungranted, 100.0),
+        Err(Denial::Capability)
     );
 }
 

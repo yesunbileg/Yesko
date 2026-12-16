@@ -1,6 +1,4 @@
 //! Opt-in standalone Rust MCP preview. Never starts or replaces a user service.
-//! Read-only by construction: writable desktop tools require a separate
-//! reviewed host authorization/approval integration.
 use std::{env, io, path::PathBuf, process::ExitCode};
 use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 
@@ -11,8 +9,8 @@ enum Action {
 
 fn usage() -> &'static str {
     "Usage: yesko-mcp --root ABSOLUTE_DIRECTORY [--help] (or YESKO_MCP_ROOT)\n\
-     Read-only Rust MCP stdio preview. No service install or mutations.\n\
-     The configured root is the only directory tree visible to file tools."
+     Rust MCP stdio. File and search tools use the configured workspace.\n\
+     YESKO_SEARCH_STATE_DIR may select a private state directory outside the workspace."
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Action, &'static str> {
@@ -39,10 +37,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Action::Serve(root)) => {
-            // Never enable read-write behavior until the host integrates
-            // an owner-approved authorization gate for every mutation.
-            let mut cfg = ServerConfig::new(&root, &root);
-            cfg.read_only = true;
+            let cfg = ServerConfig::local(root);
             match serve_stdio(cfg) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

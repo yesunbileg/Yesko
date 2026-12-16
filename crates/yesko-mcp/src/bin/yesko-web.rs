@@ -8,8 +8,8 @@ use std::{
     path::PathBuf,
     sync::{atomic::AtomicBool, Arc},
 };
-use yesko_auth::session::{Capability, Effect};
 use yesko_mcp::remote_http::{owner_decide, owner_pending, serve, Gateway, WebConfig};
+use yesko_mcp::server::shared_capability;
 
 fn main() {
     if let Err(e) = run() {
@@ -62,8 +62,8 @@ fn run() -> Result<(), String> {
                 clients.push((id.to_owned(), redirect.to_owned()));
             }
             ("serve", "--capability") => caps.push(
-                Capability::new(&args.next().ok_or_else(usage)?, Effect::Read)
-                    .map_err(|_| "invalid capability ID")?,
+                shared_capability(&args.next().ok_or_else(usage)?)
+                    .ok_or("invalid capability ID")?,
             ),
             ("serve", "--loopback-only") if !loopback => loopback = true,
             ("decide", "--request") if request.is_none() => {

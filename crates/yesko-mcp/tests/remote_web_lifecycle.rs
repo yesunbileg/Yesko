@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Cursor, Read, Write},
     net::{SocketAddr, TcpStream},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -143,6 +143,12 @@ fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Com
             "list_files",
             "--capability",
             "read_file",
+            "--capability",
+            "search_start",
+            "--capability",
+            "search_results",
+            "--capability",
+            "list_searches",
             "--loopback-only",
         ]);
     cmd
@@ -329,6 +335,77 @@ fn executable_full_oauth_lifecycle() {
     );
     assert_eq!(read.status, 200);
     assert!(read.body.contains("web lifecycle proof"));
+    let call = |id, name, args| {
+        mcp(
+            addr,
+            &at,
+            Some(sid),
+            rpc(id, "tools/call", json!({"name":name,"arguments":args})),
+        )
+    };
+    let payload = |reply: Response| -> Value {
+        assert_eq!(reply.status, 200);
+        serde_json::from_str(
+            reply.json()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        call(20, "search_stop", json!({"id":"ud-s-0000000000000000"})).json()["result"]["isError"],
+        true
+    );
+    let started = payload(call(
+        21,
+        "search_start",
+        json!({"directory":".","pattern":"lifecycle"}),
+    ));
+    let id = started["id"].as_str().unwrap();
+    assert!(id.starts_with("ud-s-"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut request_id = 22;
+    let results = loop {
+        let page = payload(call(request_id, "search_results", json!({"id":id})));
+        request_id += 1;
+        if page["running"] == false {
+            break page;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(results["results"][0]["text"], "web lifecycle proof");
+    assert_eq!(results["exitCode"], "0");
+    assert_eq!(
+        payload(call(request_id, "list_searches", json!({})))["searches"][0],
+        json!({"id":id,"state":"succeeded","resultCount":1})
+    );
+    // Local stdio can reopen the same private search store and gets the same page.
+    let packet = [
+        init(),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        rpc(
+            2,
+            "tools/call",
+            json!({"name":"search_results","arguments":{"id":id}}),
+        ),
+    ]
+    .map(|message| format!("{message}\n"))
+    .concat();
+    let mut local = Vec::new();
+    yesko_mcp::server::serve_rw(
+        Cursor::new(packet),
+        &mut local,
+        yesko_mcp::server::ServerConfig::new(&root, state.join("search")),
+    )
+    .unwrap();
+    let reply: Value =
+        serde_json::from_str(String::from_utf8(local).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap(),
+        results
+    );
     assert_eq!(
         request(
             addr,

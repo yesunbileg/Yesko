@@ -1,7 +1,7 @@
 //! Trusted local registry session. Remote ingress must authorize its own grant.
 use crate::{
     dispatch::ToolFailure,
-    read_capabilities::{read_capability, SHARED_READ_IDS},
+    read_capabilities::{shared_capability, SHARED_TOOL_IDS},
 };
 use serde_json::Value;
 use std::{
@@ -73,9 +73,9 @@ impl SessionBinding {
         let grant = SessionGrant::new(
             identity.clone(),
             scope.clone(),
-            SHARED_READ_IDS
+            SHARED_TOOL_IDS
                 .into_iter()
-                .map(|id| read_capability(id).expect("static capability")),
+                .map(|id| shared_capability(id).expect("static capability")),
             f64::MAX,
         )
         .map_err(|_| "invalid local grant")?;
@@ -86,7 +86,7 @@ impl SessionBinding {
         Ok(binding)
     }
     pub(crate) fn permits(&self, name: &str) -> bool {
-        let Some(capability) = read_capability(name) else {
+        let Some(capability) = shared_capability(name) else {
             return false;
         };
         self.root
@@ -99,7 +99,7 @@ impl SessionBinding {
             })
     }
     pub(crate) fn authorize(&self, name: &str, args: &Value) -> Result<(), ToolFailure> {
-        let capability = read_capability(name).ok_or(ToolFailure::PermissionRequired)?;
+        let capability = shared_capability(name).ok_or(ToolFailure::PermissionRequired)?;
         let root = self.scope.workspace();
         if !self.root.as_ref().is_some_and(|r| r.matches(root)) {
             return Err(ToolFailure::PermissionRequired);
@@ -107,7 +107,7 @@ impl SessionBinding {
         let action = Action::new(self.scope.clone(), capability, args.clone())
             .map_err(|_| ToolFailure::InvalidArguments)?;
         self.grant
-            .authorize(&self.identity, &action, now()?, None)
+            .authorize(&self.identity, &action, now()?)
             .map_err(|_| ToolFailure::PermissionRequired)
     }
 }

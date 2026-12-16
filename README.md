@@ -24,13 +24,14 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 
 `yesunbileg/Yesko` is **experimental / not production ready**. Building the workspace or installing a preview plugin does not replace the OmniMCP worker or Universal Developer tunnel.
 
-## Native Rust CLI and read-only MCP
+## Native Rust CLI and MCP
 
 - `Yesko` (no args): display help; `Yesko --version` displays version. Status/dashboard subcommands have been removed.
-- `Yesko mcp --root /absolute/allowed/folder`: start the native **read-only** MCP stdio transport.
-- `yesko-mcp --root /absolute/allowed/folder`: standalone read-only MCP stdio binary for Codex/OpenCode plugins.
-- The standalone MCP exposes `get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `search_text`, and `view_image`. ChatGPT-agent, status/usage and SQLite-backed database features were removed from source.
-- The standalone preview rejects write flags. The old SQLite-backed authorized host prototype has been removed.
+- `Yesko mcp --root /absolute/allowed/folder` and `yesko-mcp --root /absolute/allowed/folder` start the local stdio server.
+- File tools: `get_file_info`, `list_files`, `read_file`, `read_multiple_files`, and `view_image`.
+- Search tools: `search_text` for synchronous literal matching, and `search_start`, `search_results`, `search_stop`, and `list_searches` for UD background search. Background search uses `/usr/bin/rg` and the sibling `yesko-search-worker` executable.
+- Local search state defaults to `$XDG_STATE_HOME/yesko/search` (fallback: `~/.local/state/yesko/search`). Set `YESKO_SEARCH_STATE_DIR` to choose a private directory outside the workspace. `yesko-web` stores searches in `search/` under its private `--state-dir`; pass each desired search tool as a `--capability` when configuring Web OAuth.
+- Searches honor the existing UD `allowedDirectories` policy when `security-policy.json` is present in the search state directory or `UD_SHARED_POLICY_FILE` points to a shared policy. The configured workspace remains the upper bound.
 - Capitalization matters on Linux. `Yesko` is the new native Rust CLI; any existing lowercase `yesko` launcher may belong to an older unrelated dashboard.
 
 ## Codex and OpenCode plugin QA
@@ -38,7 +39,7 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 From the repository root, build the debug binary and set the environment **before starting Codex**. Replace the example root with an existing absolute directory you intend the file tools to read.
 
 ```sh
-python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-mcp -p yesko-platform --bin yesko-mcp --bin yesko-image-worker
+python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-mcp -p yesko-platform -p yesko-exec --bin yesko-mcp --bin yesko-image-worker --bin yesko-search-worker
 export YESKO_MCP_BIN="$PWD/target/debug/yesko-mcp"
 export YESKO_MCP_ROOT="/absolute/path/to/your/project"
 ```
@@ -47,7 +48,7 @@ Start or restart Codex from that shell. The [Codex launcher](packaging/codex/yes
 
 - [Codex](packaging/codex/yesko/README.md): `sh packaging/codex/install.sh` registers the local marketplace. Check `codex plugin list --json` for enabled `yesko@yesko-local` and `codex mcp list --json` for one enabled `yesko` server. These lists show registration, not a live connection.
 - [OpenCode v2](packaging/opencode/README.md): `sh packaging/opencode/install.sh` installs the auto-discovered plugin and records the binary path. Restart OpenCode after installation.
-- Isolated smoke tests require the built binary and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` invokes the registered launcher, checks the six read-only tools and reads a temporary file. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
+- Isolated smoke tests require the built binaries and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` checks the advertised tools, reads a temporary file and reopens a retained search through the registered launcher. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.
 
 ## One-slot Rust compilation
@@ -79,6 +80,6 @@ release commit, not just the latest workflow status.
 
 [candidate.py](packaging/release/candidate.py) writes an **uncompressed USTAR archive** (`.tar`) with `manifest.json` first. Both `check` and `readiness` require `--archive` and a pinned `--sha256`. They verify the archive digest, inventory, member metadata and regular-file hashes before evaluating the candidate.
 
-- For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate must include `Yesko`, `yesko-mcp` and `yesko-web`. The default debug package does not qualify.
+- For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate includes `Yesko`, `yesko-mcp`, `yesko-web`, `yesko-image-worker` and `yesko-search-worker`. The default debug package does not qualify.
 - Run `check --gate` separately for `codex`, `rollback`, `opencode`, `bun` and `warm_read`, writing each `--receipt` as `<gate>.json`. The rollback tests cover the Codex plugin installer, not a production cutover.
 - `readiness --receipts` also requires `web_e2e` and `security` receipts with matching `<gate>.evidence` files. All seven receipts must match the same candidate. `ready_for_review: true` only confirms receipt completeness. `production_approved` stays false. Independent review, user acceptance and a verified rollout and rollback plan are separate requirements.

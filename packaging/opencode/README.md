@@ -1,10 +1,10 @@
 # Yesko OpenCode v2 Native Plugin
 
-For OpenCode v2.4.6. The server plugin registers the Yesko Rust MCP read-only preview through `ctx.mcp.transform`, without replacing OmniMCP or UD services.
+For OpenCode v2.4.6. The server plugin registers the Yesko Rust MCP workspace and search tools through `ctx.mcp.transform`.
 
 ## Install
 
-1. Build `yesko-mcp`: `cargo build --locked -p yesko-mcp --bin yesko-mcp`.
+1. Build `yesko-mcp` and its image and search workers using the command in the [workspace README](../../README.md#codex-and-opencode-plugin-qa).
 2. Set `YESKO_MCP_BIN=/absolute/path/to/yesko-mcp` if the installer cannot find your build or an installed binary.
 3. Run `sh packaging/opencode/install.sh`.
 4. Restart/reload OpenCode if it is already running.

@@ -2,10 +2,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -19,6 +21,19 @@ use std::{
 pub const LOG_CAP: usize = 4 * 1024 * 1024;
 const META_CAP: usize = 16 * 1024;
 const PAGE_CAP: usize = 2 * LOG_CAP;
+
+#[derive(Debug)]
+pub struct SearchError(pub &'static str);
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for SearchError {}
+
+fn rejected(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, SearchError(message))
+}
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -54,7 +69,7 @@ fn now() -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
 }
-fn read_regular(path: &Path, cap: usize, strict: bool) -> io::Result<(Vec<u8>, bool)> {
+fn open_regular(path: &Path) -> io::Result<(File, u64)> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -63,17 +78,19 @@ fn read_regular(path: &Path, cap: usize, strict: bool) -> io::Result<(Vec<u8>, b
     if !m.is_file() || m.nlink() != 1 {
         return Err(invalid("Invalid state record"));
     }
-    if strict && m.len() > cap as u64 {
-        return Err(invalid("State record too large"));
+    Ok((f, m.len()))
+}
+fn read_regular(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
+    let (file, size) = open_regular(path)?;
+    if size > cap as u64 {
+        return Err(invalid("Invalid search record"));
     }
     let mut data = Vec::new();
-    f.take(cap as u64 + if strict { 1 } else { 0 })
-        .read_to_end(&mut data)?;
-    if strict && data.len() > cap {
-        return Err(invalid("State record too large"));
+    file.take(cap as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > cap {
+        return Err(invalid("Invalid search record"));
     }
-    let capped = m.len() >= cap as u64 || data.len() >= cap;
-    Ok((data, capped))
+    Ok(data)
 }
 fn create_private(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -98,7 +115,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
-    serde_json::from_slice(&read_regular(path, META_CAP, true)?.0).map_err(other)
+    serde_json::from_slice(&read_regular(path, META_CAP)?).map_err(other)
 }
 fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     atomic(path, &serde_json::to_vec(value).map_err(other)?)
@@ -152,8 +169,21 @@ struct Meta {
     #[serde(rename = "searchType")]
     search_type: SearchKind,
     created_at: f64,
-    #[serde(rename = "processIdentity", default)]
-    process_identity: Option<Identity>,
+    #[serde(
+        rename = "processIdentity",
+        default,
+        skip_serializing_if = "Value::is_null"
+    )]
+    process_identity: Value,
+}
+impl Meta {
+    fn worker_running(&self) -> bool {
+        let actual = self.process_identity["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .and_then(identity);
+        actual.is_some_and(|id| json!(id) == self.process_identity)
+    }
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -208,31 +238,93 @@ pub struct Stopped {
 fn short(s: &str, count: usize) -> String {
     s.chars().take(count).collect()
 }
-fn iter_matches(kind: SearchKind, data: &[u8]) -> impl Iterator<Item = Value> + '_ {
-    data.split_inclusive(|b| *b == b'\n').filter_map(move |line| {
-        if !line.ends_with(b"\n") { return None; }
-        let line = &line[..line.len()-1];
-        if kind == SearchKind::Files {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            return (!line.is_empty()).then(|| json!({"path": short(&String::from_utf8_lossy(line), 1200)}));
+fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    // Python str.splitlines treats CRLF as one separator and recognizes these
+    // additional line boundaries, including inside filenames.
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
         }
-        let item: Value = serde_json::from_slice(line).ok()?;
-        if item.get("type")?.as_str()? != "match" { return None; }
-        let d = item.get("data")?;
-        let path = d.get("path")?.as_object()?.get("text").and_then(Value::as_str);
-        let text = d.get("lines")?.as_object()?.get("text").and_then(Value::as_str).unwrap_or("");
-        Some(json!({"path": path, "line": d.get("line_number")?.as_u64()?, "text": short(text, 450)}))
+        let Some((index, separator)) = rest.char_indices().find(|(_, ch)| {
+            matches!(
+                ch,
+                '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'
+                    ..='\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
+        }) else {
+            return Some(std::mem::take(&mut rest));
+        };
+        let (line, tail) = rest.split_at(index);
+        rest = &tail[separator.len_utf8()..];
+        if separator == '\r' {
+            rest = rest.strip_prefix('\n').unwrap_or(rest);
+        }
+        Some(line)
     })
 }
+fn records(kind: SearchKind, text: &str) -> impl Iterator<Item = Value> + '_ {
+    let mut lines = split_lines(text).peekable();
+    std::iter::from_fn(move || loop {
+        let line = lines.next()?;
+        if !text.ends_with('\n') && lines.peek().is_none() {
+            return None;
+        }
+        if kind == SearchKind::Files {
+            if !line.is_empty() {
+                return Some(json!({"path": short(line, 1200)}));
+            }
+        } else if let Some(record) = content_record(line) {
+            return Some(record);
+        }
+    })
+}
+fn content_match(event: &Value) -> Option<(&Value, &Value, &Value)> {
+    if event["type"] != "match" {
+        return None;
+    }
+    let data = &event["data"];
+    let path = data.get("path").filter(|path| path.is_object())?;
+    let lines = data.get("lines").filter(|lines| lines.is_object())?;
+    Some((path, lines, data.get("line_number")?))
+}
+fn content_record(line: &str) -> Option<Value> {
+    let event = serde_json::from_str(line).ok()?;
+    let (path, lines, number) = content_match(&event)?;
+    let text = match lines.get("text") {
+        Some(text) => text.as_str()?,
+        None => "",
+    };
+    Some(json!({
+        "path": path["text"],
+        "line": number,
+        "text": short(text, 450)
+    }))
+}
+fn captured_matches(kind: SearchKind, data: &[u8]) -> usize {
+    data.split_inclusive(|b| *b == b'\n')
+        .filter(|line| {
+            let Some(line) = line.strip_suffix(b"\n") else {
+                return false;
+            };
+            if kind == SearchKind::Files {
+                return line.iter().any(|byte| *byte != b'\r');
+            }
+            line.windows(7).any(|word| word == b"\"match\"")
+                && serde_json::from_slice::<Value>(line)
+                    .is_ok_and(|event| content_match(&event).is_some())
+        })
+        .count()
+}
 pub fn parse_matches(kind: SearchKind, data: &[u8]) -> Vec<Value> {
-    iter_matches(kind, data).collect()
+    records(kind, &String::from_utf8_lossy(data)).collect()
 }
 
 // Count complete records without retaining records outside the requested page.
 fn match_page(kind: SearchKind, data: &[u8], offset: usize, limit: usize) -> (usize, Vec<Value>) {
     let mut total = 0;
     let mut page = Vec::new();
-    for record in iter_matches(kind, data) {
+    for record in records(kind, &String::from_utf8_lossy(data)) {
         if total >= offset && page.len() < limit {
             page.push(record);
         }
@@ -240,51 +332,40 @@ fn match_page(kind: SearchKind, data: &[u8], offset: usize, limit: usize) -> (us
     }
     (total, page)
 }
-fn args(q: &SearchRequest) -> io::Result<Vec<String>> {
-    if !valid_string(&q.pattern, 300) || q.file_glob.as_ref().is_some_and(|g| !valid_string(g, 128))
-    {
-        return Err(invalid("Invalid search"));
-    }
-    let mut a: Vec<String> = [
-        "--no-config",
-        "--hidden",
-        "--no-messages",
-        "--max-filesize",
-        "2M",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+fn args(q: &SearchRequest) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<_> = ["--hidden", "--no-messages", "--max-filesize", "2M"]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
     if q.ignore_case {
         a.push("-i".into());
     }
     if q.literal {
         a.push("-F".into());
     }
+    if let Some(glob) = &q.file_glob {
+        a.extend(["--glob".into(), glob.into()]);
+    }
     match q.search_type {
         SearchKind::Files => {
-            a.push("--files".into());
-            if !q.pattern.is_empty() {
-                a.extend(["--glob".into(), format!("*{}*", q.pattern)]);
-            } else if let Some(g) = &q.file_glob {
-                a.extend(["--glob".into(), g.clone()]);
-            }
+            a.extend([
+                "--files".into(),
+                "--glob".into(),
+                format!("*{}*", q.pattern).into(),
+            ]);
         }
         SearchKind::Content => {
-            if let Some(g) = &q.file_glob {
-                a.extend(["--glob".into(), g.clone()]);
-            }
             a.extend([
                 "--json".into(),
                 "--max-count".into(),
                 "1000".into(),
                 "--".into(),
-                q.pattern.clone(),
+                q.pattern.as_str().into(),
             ]);
         }
     }
-    a.push(path_str(&q.directory)?.into());
-    Ok(a)
+    a.push(q.directory.as_os_str().into());
+    a
 }
 /// Omni adapter argv only. Caller's command/artifact adapter must accept rg 0 and 1.
 pub fn omni_search_args(
@@ -323,7 +404,50 @@ pub struct SearchStore {
     state: PathBuf,
     worker: PathBuf,
     rg: PathBuf,
+    policy_file: Option<PathBuf>,
 }
+
+fn ensure_state(state: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(state) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let metadata = fs::symlink_metadata(state)?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o777 != 0o700
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || state.canonicalize()? != state
+    {
+        return Err(invalid("State must be a private owned directory"));
+    }
+    Ok(())
+}
+
+fn state_lock(state: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(state.join(".search-lock"))?;
+    let info = lock.metadata()?;
+    if !info.is_file() || info.nlink() != 1 {
+        return Err(invalid("Invalid search lock"));
+    }
+    // Kernel releases the advisory lock when this descriptor closes.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lock)
+}
+
+fn cancelled(path: &Path) -> bool {
+    read_regular(path, 4).is_ok_and(|marker| marker == b"1")
+}
+
 impl SearchStore {
     pub fn new(
         root: &Path,
@@ -333,80 +457,125 @@ impl SearchStore {
         rg: PathBuf,
     ) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        if allowed.is_empty() || allowed.len() > 8 || !worker.is_absolute() || !rg.is_absolute() {
+        if !state.is_absolute() || !worker.is_absolute() || !rg.is_absolute() {
             return Err(invalid("Invalid configuration"));
         }
-        let allowed = allowed
-            .into_iter()
-            .map(|p| {
-                if !p.is_absolute() {
-                    return Err(invalid("Invalid allowlist"));
-                }
-                p.canonicalize()
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        if !state.exists() {
-            fs::DirBuilder::new().mode(0o700).create(state)?;
-        }
-        let m = fs::symlink_metadata(state)?;
-        if !m.is_dir() || m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
-            return Err(invalid("State must be a private owned directory"));
+        if allowed.is_empty() || allowed.len() > 8 || allowed.iter().any(|p| !p.is_absolute()) {
+            return Err(rejected("Invalid remote policy"));
         }
         Ok(Self {
             root,
             allowed,
-            state: state.canonicalize()?,
+            state: state.to_path_buf(),
             worker,
             rg,
+            policy_file: None,
         })
     }
-    fn start_lock(&self) -> io::Result<File> {
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.state.join(".search-lock"))?;
-        let info = lock.metadata()?;
-        if !info.is_file() || info.nlink() != 1 {
-            return Err(invalid("Invalid search lock"));
-        }
-        // Kernel releases the advisory lock when this descriptor closes.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(lock)
+
+    pub fn with_policy_file(mut self, path: Option<PathBuf>) -> Self {
+        self.policy_file = path;
+        self
     }
+
+    fn allowed_directories(&self) -> io::Result<Cow<'_, [PathBuf]>> {
+        let default = self.state.join("security-policy.json");
+        let path = self.policy_file.as_deref().unwrap_or(&default);
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if self.policy_file.is_some() {
+                    return Err(rejected("Shared policy unavailable"));
+                }
+                return Ok(Cow::Borrowed(&self.allowed));
+            }
+            Err(error) => return Err(error),
+        };
+        let bad_policy = || rejected("Invalid remote policy");
+        const POLICY_CAP: u64 = 256 * 1024;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > POLICY_CAP {
+            return Err(bad_policy());
+        }
+        let mut bytes = Vec::new();
+        file.take(POLICY_CAP + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > POLICY_CAP {
+            return Err(bad_policy());
+        }
+        let policy: Value = serde_json::from_slice(&bytes).map_err(|_| bad_policy())?;
+        let allowed = policy["allowedDirectories"]
+            .as_array()
+            .filter(|items| (1..=8).contains(&items.len()) && policy["blockedCommands"].is_array())
+            .ok_or_else(bad_policy)?
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(bad_policy)
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Cow::Owned(allowed))
+    }
+
     fn file(&self, id: &str, suffix: &str) -> PathBuf {
         self.state.join(format!("{id}.{suffix}"))
     }
-    fn scoped(&self, p: &Path) -> bool {
-        p.starts_with(&self.root)
-            && self.allowed.iter().any(|a| p.starts_with(a))
-            && p.canonicalize().ok().as_deref() == Some(p)
+    fn scoped(&self, p: &Path, allowed: &[PathBuf]) -> bool {
+        if !p.starts_with(&self.root)
+            || !allowed.iter().any(|a| p.starts_with(a))
+            || p.components().any(|c| c == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        // Like Path.resolve(strict=False), a missing directory remains in
+        // scope if its closest existing ancestor is canonical.
+        for ancestor in p.ancestors() {
+            match ancestor.canonicalize() {
+                Ok(canonical) => return canonical == ancestor,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if !fs::symlink_metadata(ancestor)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                    {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        false
     }
     fn meta(&self, id: &str) -> io::Result<Meta> {
         if !valid_id(id) {
-            return Err(invalid("Invalid search ID"));
+            return Err(rejected("Invalid session ID"));
         }
-        let m: Meta = load_json(&self.file(id, "json"))?;
+        ensure_state(&self.state)?;
+        let m: Meta = load_json(&self.file(id, "json")).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                rejected("Unknown session ID")
+            } else {
+                e
+            }
+        })?;
         if m.id != id
             || m.kind != "search"
             || !m.created_at.is_finite()
-            || !self.scoped(&m.directory)
+            || !self.scoped(&m.directory, &self.allowed_directories()?)
         {
-            return Err(invalid("Invalid or out-of-scope search"));
+            return Err(rejected("Unknown session ID"));
         }
         Ok(m)
     }
-    fn all_metadata(&self) -> io::Result<Vec<Meta>> {
+    fn metadata(&self, inventory: Option<&[PathBuf]>) -> io::Result<Vec<Meta>> {
         let mut rows = Vec::new();
         let mut count = 0;
         for (index, entry) in fs::read_dir(&self.state)?.enumerate() {
-            if index >= 4096 {
-                return Err(invalid("Inventory scan limit reached"));
+            if inventory.is_some() && index >= 4096 {
+                return Err(rejected("Search inventory scan limit reached"));
             }
             let name = entry?.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -417,91 +586,94 @@ impl SearchStore {
                 continue;
             }
             count += 1;
-            if count > 1024 {
-                return Err(invalid("Inventory metadata limit reached"));
+            if inventory.is_some() && count > 1024 {
+                return Err(rejected("Search inventory metadata limit reached"));
             }
             if let Ok(m) = load_json::<Meta>(&self.file(id, "json")) {
-                if m.id == id && m.kind == "search" && m.created_at.is_finite() {
+                if m.id == id
+                    && m.kind == "search"
+                    && m.created_at.is_finite()
+                    && inventory.is_none_or(|allowed| self.scoped(&m.directory, allowed))
+                {
                     rows.push(m);
                 }
             }
         }
-        rows.sort_by(|a, b| {
-            b.created_at
-                .total_cmp(&a.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
         Ok(rows)
     }
-    fn inventory(&self) -> io::Result<Vec<Meta>> {
-        Ok(self
-            .all_metadata()?
-            .into_iter()
-            .filter(|m| self.scoped(&m.directory))
-            .collect())
-    }
     fn exit(&self, id: &str) -> Option<String> {
-        let bytes = read_regular(&self.file(id, "exit"), 8, true).ok()?.0;
-        let code = std::str::from_utf8(&bytes).ok()?.trim();
-        (code.len() <= 3 && !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| code.into())
+        String::from_utf8(read_regular(&self.file(id, "exit"), META_CAP).ok()?).ok()
     }
     fn state_of(&self, m: &Meta, capped: bool) -> State {
-        if let Some(code) = self.exit(&m.id) {
-            return match code.as_str() {
-                "0" | "1" => State::Succeeded,
-                "141" if capped => State::Truncated,
-                _ => State::Failed,
-            };
+        if let Ok(raw) = read_regular(&self.file(&m.id, "exit"), 8) {
+            let code = raw.trim_ascii();
+            if (1..=3).contains(&code.len()) && code.iter().all(u8::is_ascii_digit) {
+                return match code {
+                    b"0" | b"1" => State::Succeeded,
+                    b"141" if capped => State::Truncated,
+                    _ => State::Failed,
+                };
+            }
         }
-        if read_regular(&self.file(&m.id, "cancelled"), 4, true)
-            .ok()
-            .is_some_and(|x| x.0 == b"1")
-        {
+        if cancelled(&self.file(&m.id, "cancelled")) {
             return State::Cancelled;
         }
-        if m.process_identity
-            .as_ref()
-            .is_some_and(|i| identity(i.pid).as_ref() == Some(i))
-        {
+        if m.worker_running() {
             return State::Running;
         }
         State::Unknown
     }
     pub fn search_start(&self, mut q: SearchRequest) -> io::Result<Started> {
-        let _lock = self.start_lock()?;
+        if !valid_string(&q.pattern, 300) {
+            return Err(rejected("Invalid search"));
+        }
+        path_str(&q.directory).map_err(|_| rejected("Invalid path"))?;
         if !q.directory.is_absolute() {
             if q.directory
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
             {
-                return Err(invalid("Parent traversal prohibited"));
+                return Err(rejected("Parent traversal prohibited"));
             }
             q.directory = self.root.join(q.directory);
         }
         q.directory = q.directory.canonicalize()?;
-        if !q.directory.is_dir() || !self.scoped(&q.directory) {
-            return Err(invalid("Search path outside allowed directories"));
+        if !q.directory.starts_with(&self.root) {
+            return Err(rejected("Outside desktop root"));
         }
-        args(&q)?;
-        let rows = self.all_metadata()?;
-        if rows
+        if !self
+            .allowed_directories()?
             .iter()
-            .filter(|m| self.state_of(m, false) == State::Running)
-            .count()
-            >= 8
+            .any(|a| q.directory.starts_with(a))
         {
-            return Err(invalid("Search limit reached"));
+            return Err(rejected("Path outside configured allowedDirectories"));
         }
-        for old in rows {
-            if now() - old.created_at > 86400.0 && self.state_of(&old, false) != State::Running {
+        if !q.directory.is_dir() {
+            return Err(rejected("Search path must be a directory"));
+        }
+        if q.file_glob
+            .as_ref()
+            .is_some_and(|g| !(1..=128).contains(&g.chars().count()))
+        {
+            return Err(rejected("Invalid file glob"));
+        }
+        ensure_state(&self.state)?;
+        let _lock = state_lock(&self.state)?;
+        let mut running = 0;
+        for old in self.metadata(None)? {
+            if old.worker_running() {
+                running += 1;
+            } else if now() - old.created_at > 86400.0 {
                 // Remove metadata first so a concurrently reading client cannot discover a pruned record.
                 if fs::remove_file(self.file(&old.id, "json")).is_ok() {
-                    for suffix in ["log", "exit", "cancelled", "stop"] {
+                    for suffix in ["log", "exit", "activity", "cancelled"] {
                         let _ = fs::remove_file(self.file(&old.id, suffix));
                     }
                 }
             }
+        }
+        if running >= 8 {
+            return Err(rejected("Search limit reached"));
         }
         let id = format!("ud-s-{}", hex_id()?);
         let payload = serde_json::to_vec(&q).map_err(other)?;
@@ -514,43 +686,30 @@ impl SearchStore {
             directory: q.directory,
             search_type: q.search_type,
             created_at: now(),
-            process_identity: None,
+            process_identity: Value::Null,
         };
         create_private(&self.file(&id, "log"))?;
         save_json(&self.file(&id, "json"), &m)?;
-        let launched = Command::new(&self.worker)
+        let mut child = Command::new(&self.worker)
             .arg(&self.state)
             .arg(&id)
             .arg(&self.rg)
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
-        let mut child = match launched {
-            Ok(c) => c,
-            Err(e) => {
-                atomic(&self.file(&id, "exit"), b"2")?;
-                return Err(e);
-            }
-        };
-        m.process_identity = identity(child.id());
+            .spawn()?;
+        m.process_identity = json!(identity(child.id()));
+        // Publish identity before giving the worker its query. A fast search
+        // cannot exit before its identity has been recorded.
+        let _ = save_json(&self.file(&id, "json"), &m);
         // Query is transferred over a private pipe, not persisted in metadata.
         if let Some(mut input) = child.stdin.take() {
             let _ = input.write_all(&payload);
         }
-        // Reap the worker even if saving metadata fails; terminal receipt is independent.
-        let saved = save_json(&self.file(&id, "json"), &m);
         thread::spawn(move || {
             let _ = child.wait();
         });
-        // Do not lose an already launched search ID if metadata update fails.
-        if saved.is_err() {
-            return Ok(Started {
-                running: self.state_of(&m, false) == State::Running,
-                id,
-                offset: 0,
-            });
-        }
         Ok(Started {
             running: self.state_of(&m, false) == State::Running,
             id,
@@ -558,10 +717,13 @@ impl SearchStore {
         })
     }
     pub fn search_results(&self, id: &str, offset: usize, limit: usize) -> io::Result<Results> {
-        pagination(offset, limit)?;
         let m = self.meta(id)?;
+        pagination(offset, limit, "Invalid pagination")?;
         let running = self.state_of(&m, false) == State::Running;
-        let (data, capped) = read_regular(&self.file(id, "log"), LOG_CAP, false)?;
+        let exit_code = self.exit(id);
+        let (log, size) = open_regular(&self.file(id, "log"))?;
+        let mut data = Vec::new();
+        log.take(LOG_CAP as u64).read_to_end(&mut data)?;
         let (total, records) = match_page(m.search_type, &data, offset, limit);
         let next = (offset + limit < total).then_some(offset + limit);
         Ok(Results {
@@ -571,22 +733,16 @@ impl SearchStore {
             total_so_far: total,
             next_offset: next,
             has_more: next.is_some() || running,
-            output_truncated: capped,
+            output_truncated: size >= LOG_CAP as u64 || data.len() == LOG_CAP,
             results: records,
-            exit_code: self.exit(id),
+            exit_code,
         })
     }
     pub fn search_stop(&self, id: &str) -> io::Result<Stopped> {
         let m = self.meta(id)?;
+        let _lock = state_lock(&self.state)?;
         if self.state_of(&m, false) == State::Running {
-            atomic(&self.file(id, "stop"), b"1")?;
-            let start = std::time::Instant::now();
-            while self.state_of(&m, false) == State::Running {
-                if start.elapsed() > Duration::from_secs(5) {
-                    return Err(other("Stop requested; terminal outcome not yet observed"));
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
+            atomic(&self.file(id, "cancelled"), b"1")?;
         }
         Ok(Stopped {
             id: id.into(),
@@ -594,29 +750,32 @@ impl SearchStore {
         })
     }
     pub fn list_searches(&self, limit: usize, offset: usize) -> io::Result<Inventory> {
-        pagination(offset, limit)?;
-        let rows = self.inventory()?;
+        pagination(offset, limit, "Invalid search inventory pagination")?;
+        ensure_state(&self.state)?;
+        let allowed = self.allowed_directories()?;
+        let mut rows = self.metadata(Some(&allowed))?;
+        rows.sort_by(|a, b| {
+            b.created_at
+                .partial_cmp(&a.created_at)
+                .expect("finite creation times")
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut searches = Vec::new();
         let mut remaining = PAGE_CAP;
         for m in rows.iter().skip(offset).take(limit) {
-            let size = fs::symlink_metadata(self.file(&m.id, "log"))
-                .ok()
-                .map(|m| m.len().min(LOG_CAP as u64) as usize)
-                .unwrap_or(0);
-            if size > remaining && !searches.is_empty() {
-                break;
+            let (mut count, mut capped) = (None, false);
+            if let Ok((log, size)) = open_regular(&self.file(&m.id, "log")) {
+                let to_read = size.min(LOG_CAP as u64) as usize;
+                if to_read > remaining && !searches.is_empty() {
+                    break;
+                }
+                let mut data = Vec::new();
+                if log.take(to_read as u64).read_to_end(&mut data).is_ok() {
+                    remaining -= data.len();
+                    capped = size >= LOG_CAP as u64;
+                    count = Some(captured_matches(m.search_type, &data));
+                }
             }
-            let (count, capped) =
-                match read_regular(&self.file(&m.id, "log"), remaining.min(LOG_CAP), false) {
-                    Ok((data, capped)) => {
-                        if capped && remaining < LOG_CAP && !searches.is_empty() {
-                            break;
-                        }
-                        remaining -= data.len();
-                        (Some(iter_matches(m.search_type, &data).count()), capped)
-                    }
-                    Err(_) => (None, false),
-                };
             searches.push(InventoryItem {
                 id: m.id.clone(),
                 state: self.state_of(m, capped),
@@ -631,9 +790,9 @@ impl SearchStore {
         })
     }
 }
-fn pagination(offset: usize, limit: usize) -> io::Result<()> {
+fn pagination(offset: usize, limit: usize, message: &'static str) -> io::Result<()> {
     if offset > 100000 || !(1..=100).contains(&limit) {
-        Err(invalid("Invalid pagination"))
+        Err(rejected(message))
     } else {
         Ok(())
     }
@@ -645,8 +804,9 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
     if !valid_id(id) || !rg.is_absolute() {
         return Err(invalid("Invalid worker invocation"));
     }
+    ensure_state(state)?;
     let file = |suffix: &str| state.join(format!("{id}.{suffix}"));
-    let result = (|| {
+    let result = (|| -> io::Result<i32> {
         let m: Meta = load_json(&file("json"))?;
         if m.id != id || m.kind != "search" {
             return Err(invalid("Invalid worker metadata"));
@@ -673,17 +833,27 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
         if !info.is_file() || info.nlink() != 1 || info.len() != 0 {
             return Err(invalid("Invalid worker log"));
         }
-        let mut child = Command::new(rg)
-            .args(args(&q)?)
+        if cancelled(&file("cancelled")) {
+            return Ok(0);
+        }
+        let mut child = match Command::new(rg)
+            .args(args(&q))
             .current_dir(&m.directory)
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(127),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(126),
+            Err(error) => return Err(error),
+        };
         let mut stdout = child.stdout.take().ok_or_else(|| other("Missing stdout"))?;
-        let done = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&done);
-        let reader = thread::spawn(move || -> io::Result<usize> {
+        let read_failed = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&read_failed);
+        let reader = thread::spawn(move || -> io::Result<()> {
             let result = (|| {
                 let mut total = 0;
                 let mut buf = [0u8; 8192];
@@ -695,57 +865,41 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
                     log.write_all(&buf[..n])?;
                     total += n;
                 }
-                log.sync_all()?;
-                Ok(total)
+                drop(stdout);
+                log.sync_all()
             })();
-            if !matches!(&result, Ok(n) if *n < LOG_CAP) {
+            if result.is_err() {
                 signal.store(true, Ordering::Release);
             }
             result
         });
-        let mut cancelled = false;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            if read_regular(&file("stop"), 4, true)
-                .ok()
-                .is_some_and(|x| x.0 == b"1")
-            {
-                cancelled = true;
-                let _ = child.kill();
-                break child.wait()?;
-            }
-            if done.load(Ordering::Acquire) {
-                // Cap or write failure, not ordinary EOF.
-                // Allow rg to exit on the closed pipe before killing it.
-                thread::sleep(Duration::from_millis(20));
-                if let Some(status) = child.try_wait()? {
-                    break status;
-                }
-                let _ = child.kill();
+            if cancelled(&file("cancelled")) || read_failed.load(Ordering::Acquire) {
+                // The direct child is unreaped, so its process group ID cannot
+                // be reused while we signal it.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 break child.wait()?;
             }
             thread::sleep(Duration::from_millis(15));
         };
-        let total = reader
+        reader
             .join()
             .map_err(|_| other("Search reader panicked"))??;
-        if cancelled {
-            atomic(&file("cancelled"), b"1")
-        } else {
-            let code = if total >= LOG_CAP {
-                141
-            } else {
-                status.code().unwrap_or(2)
-            };
-            atomic(&file("exit"), code.to_string().as_bytes())
-        }
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
     })();
-    if result.is_err() {
-        let _ = atomic(&file("exit"), b"2");
+    // Serialize completion with stop. Whichever publishes first determines
+    // the terminal state, including when rg exits as stop is requested.
+    let _lock = state_lock(state)?;
+    if !cancelled(&file("cancelled")) {
+        let code = result.as_ref().copied().unwrap_or(2);
+        atomic(&file("exit"), code.to_string().as_bytes())?;
     }
-    result
+    result.map(|_| ())
 }
 
 #[cfg(test)]

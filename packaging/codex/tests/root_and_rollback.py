@@ -46,8 +46,10 @@ class ManifestContract(unittest.TestCase):
     def test_mcp_registry_names_and_launcher_are_consistent(self):
         legacy = json.loads((PLUGIN / "yesko/.mcp.json").read_text())["mcpServers"]["yesko"]
         modern = json.loads((PLUGIN / "yesko/mcp.json").read_text())["mcpServers"]["yesko"]
-        for key in ("type", "command", "env"):
+        for key in ("type", "command"):
             self.assertEqual(legacy[key], modern[key])
+        self.assertEqual(legacy.get("env", {}), modern.get("env", {}))
+        self.assertNotIn("YESKO_MCP_PROFILE", legacy.get("env", {}))
 
 
 @unittest.skipUnless(CODEX and RUNTIME.is_file(), "Codex and built yesko-mcp required")

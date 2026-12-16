@@ -44,14 +44,13 @@ describe("Yesko OpenCode native plugin", () => {
     expect(avail.error).toContain("not executable");
   });
 
-  test("loads via local stdio, discovers read-only tools, executes allowed calls, denies mutations", async () => {
+  test("loads via local stdio and forwards the server's tool catalog", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yesko-opencode-test-"));
     fs.writeFileSync(path.join(tmp, "hello.txt"), "hello opencode\n");
 
     const plugin = await createYeskoPlugin({
       binaryPath: YESKO_BIN,
       rootDir: tmp,
-      profile: "readonly",
     });
 
     try {
@@ -59,6 +58,8 @@ describe("Yesko OpenCode native plugin", () => {
       expect(plugin.skippedDuplicateRegistration).toBe(false);
       expect(Object.keys(plugin.tools)).toContain("yesko_read_file");
       expect(Object.keys(plugin.tools)).toContain("yesko_list_files");
+      expect(Object.keys(plugin.tools)).toContain("yesko_search_start");
+      expect(Object.keys(plugin.tools)).toContain("yesko_search_stop");
       expect(Object.keys(plugin.tools)).not.toContain("yesko_machine_status");
       expect(Object.keys(plugin.tools)).not.toContain("yesko_codex_usage");
       expect(Object.keys(plugin.tools)).not.toContain("yesko_write_file");
@@ -80,6 +81,7 @@ describe("Yesko OpenCode native plugin", () => {
         content: "hacked",
       });
       expect(writeRes.isError).toBe(true);
+      expect(writeRes.error).toMatchObject({ code: -32602, message: "Unknown tool" });
 
       const delegation = await plugin.client.handleOpenCodeAction({
         action: "run",

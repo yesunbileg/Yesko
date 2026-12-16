@@ -678,22 +678,8 @@ impl Gateway {
         }
         // Verify the selected policy before creating durable state.
         super::HttpPolicy::new(&cfg.resource, &cfg.scope, cfg.scope == "ud:tools")?;
-        if cfg.scope != "ud:tools"
-            || cfg.capabilities.is_empty()
-            || cfg.capabilities.len() > crate::read_capabilities::SHARED_READ_IDS.len()
-            || cfg.capabilities.iter().any(|c| {
-                c.effect() != yesko_auth::session::Effect::Read
-                    || !crate::read_capabilities::SHARED_READ_IDS.contains(&c.id())
-            })
-            || cfg
-                .capabilities
-                .iter()
-                .map(Capability::id)
-                .collect::<HashSet<_>>()
-                .len()
-                != cfg.capabilities.len()
-        {
-            return Err("invalid read capabilities");
+        if !super::valid_capabilities(&cfg.capabilities) {
+            return Err("invalid tool capabilities");
         }
         let pinned = crate::session_core::RootIdentity::pin(&cfg.root)?;
         let routes = OAuthRoutes::open(
@@ -756,6 +742,7 @@ impl Gateway {
         if !pinned.matches(g.scope.workspace()) {
             return Err("workspace identity changed during startup");
         }
+        g.server.state_dir = routes.dir.join("search");
         g.oauth_routes = Some(routes);
         Ok(g)
     }

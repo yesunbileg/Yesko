@@ -1,4 +1,4 @@
-//! Shared read capability catalog and implementations; ingress owns authorization.
+//! Shared tool catalog and workspace handlers; ingress owns authorization.
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -6,25 +6,39 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use yesko_auth::session::{Capability, Effect};
 use yesko_contract::mcp::{text_result, tools, validate_tool};
 use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_BYTES};
 
-use crate::dispatch::{CallContext, Registry, Tool, ToolFailure};
+use crate::{
+    async_search::{self, AsyncSearch},
+    dispatch::{CallContext, Registry, Tool, ToolFailure},
+};
 
-/// Stable read capability IDs equal the existing public tool names.
-pub(crate) const SHARED_READ_IDS: [&str; 6] = [
+/// Stable capability IDs equal the public tool names.
+pub(crate) const SHARED_TOOL_IDS: [&str; 10] = [
     "get_file_info",
     "list_files",
+    "list_searches",
     "read_file",
     "read_multiple_files",
+    "search_results",
+    "search_start",
+    "search_stop",
     "search_text",
     "view_image",
 ];
-pub(crate) fn read_capability(name: &str) -> Option<yesko_auth::session::Capability> {
-    use yesko_auth::session::{Capability, Effect};
-    SHARED_READ_IDS
-        .contains(&name)
-        .then(|| Capability::new(name, Effect::Read).expect("static capability ID"))
+pub fn shared_capability(name: &str) -> Option<Capability> {
+    if !SHARED_TOOL_IDS.contains(&name) {
+        return None;
+    }
+    let effect = match tools().get(name).map(|tool| &tool["annotations"]) {
+        None => Effect::Read, // Yesko's additional read tools.
+        Some(annotations) if annotations["readOnlyHint"] == true => Effect::Read,
+        Some(annotations) if annotations["destructiveHint"] == true => Effect::Destructive,
+        Some(_) => Effect::Write,
+    };
+    Some(Capability::new(name, effect).expect("static capability ID"))
 }
 
 pub(crate) fn is_secret_path(path: &Path) -> bool {
@@ -439,6 +453,12 @@ fn json_text(v: Value, legacy: bool) -> Value {
 }
 
 fn descriptor_for(name: &str, legacy: bool) -> Value {
+    if let Some((_, title, description)) = async_search::TOOLS.iter().find(|tool| tool.0 == name) {
+        let mut descriptor = tools()[name].clone();
+        descriptor["title"] = json!(title);
+        descriptor["description"] = json!(description);
+        return descriptor;
+    }
     // The UD schema is intentionally an exact tool set. These local read-only
     // additions need explicit contracts rather than an empty fallback schema.
     let schema = match name {
@@ -511,7 +531,10 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
 }
 
 fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), ToolFailure> {
-    if name == "view_image" || (legacy && name == "list_files") {
+    if name == "view_image"
+        || (legacy && name == "list_files")
+        || async_search::TOOLS.iter().any(|tool| tool.0 == name)
+    {
         return validate_tool(name, args)
             .map(|_| ())
             .map_err(|_| ToolFailure::InvalidArguments);
@@ -638,13 +661,15 @@ fn register_validated(
     reg.register(tool)
 }
 
-/// Both ingress profiles register the same six read-only workspace capabilities. The legacy flag
+/// Both ingresses register the same workspace capabilities. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
 /// it does not grant permission. The host-supplied gate is held throughout execution.
 pub(crate) fn register_shared<P, G>(
     reg: &mut Registry,
     root: PathBuf,
     image_worker: Option<PathBuf>,
+    search_state: PathBuf,
+    search_worker: PathBuf,
     legacy: bool,
     gate: G,
 ) -> Result<(), &'static str>
@@ -1000,6 +1025,20 @@ where
         })?;
     }
 
+    let search = Arc::new(AsyncSearch {
+        root: root.as_ref().clone(),
+        state: search_state,
+        worker: search_worker,
+    });
+    for (name, _, _) in async_search::TOOLS {
+        let search = Arc::clone(&search);
+        let gate = Arc::clone(&gate);
+        register_validated(reg, name, legacy, move |args, ctx| {
+            let _permit = gate()?;
+            search.call(name, &args, ctx)
+        })?;
+    }
+
     Ok(())
 }
 
@@ -1038,14 +1077,14 @@ mod paging_r3_tests {
         fs::write(temp.path().join("hello.txt"), b"hello").unwrap();
         let reg = registry(temp.path());
         assert!(reg
-            .invoke_read_only(
+            .invoke_tool(
                 "read_file",
                 json!({"path":".netrc"}),
                 Arc::new(AtomicBool::new(false)),
             )
             .is_err());
         assert!(reg
-            .invoke_read_only(
+            .invoke_tool(
                 "read_file",
                 json!({"path":"hello.txt"}),
                 Arc::new(AtomicBool::new(false)),
@@ -1060,8 +1099,7 @@ mod paging_r3_tests {
     }
 
     fn call(registry: &Registry, args: Value) -> Result<Value, ToolFailure> {
-        let result =
-            registry.invoke_read_only("list_files", args, Arc::new(AtomicBool::new(false)))?;
+        let result = registry.invoke_tool("list_files", args, Arc::new(AtomicBool::new(false)))?;
         Ok(serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap())
     }
 

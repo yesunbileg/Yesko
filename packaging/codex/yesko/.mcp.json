@@ -3,12 +3,12 @@
     "yesko": {
       "type": "stdio",
       "command": "./bin/yesko-mcp",
-      "env": {
-        "YESKO_MCP_PROFILE": "readonly"
-      },
       "env_vars": [
         "YESKO_MCP_BIN",
         "YESKO_MCP_ROOT",
+        "YESKO_SEARCH_STATE_DIR",
+        "UD_SHARED_POLICY_FILE",
+        "XDG_STATE_HOME",
         "WAYLAND_DISPLAY",
         "HYPRLAND_INSTANCE_SIGNATURE",
         "XDG_RUNTIME_DIR",

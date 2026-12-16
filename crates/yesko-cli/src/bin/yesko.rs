@@ -1,15 +1,16 @@
-//! Minimal Yesko CLI: explicit read-only MCP and help/version only.
+//! Minimal Yesko CLI: explicit local MCP and help/version.
 //! Removed status/dashboard/agent entrypoints never select a backend.
 use std::{env, path::PathBuf, process::ExitCode};
 use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 
-const HELP: &str = "Yesko Rust read-only MCP
+const HELP: &str = "Yesko Rust MCP
 Usage:
   Yesko mcp --root ABSOLUTE_DIRECTORY
   Yesko serve --root ABSOLUTE_DIRECTORY
   Yesko --help | --version
 
 YESKO_MCP_ROOT may supply the root instead of --root.
+YESKO_SEARCH_STATE_DIR may select a private state directory outside the workspace.
 This binary does not expose agent, database, or status tools.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,7 +67,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Action::Serve(root)) => {
-            let cfg = ServerConfig::new(&root, &root);
+            let cfg = ServerConfig::local(root);
             match serve_stdio(cfg) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => {

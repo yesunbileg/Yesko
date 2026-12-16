@@ -14,7 +14,7 @@ import tempfile
 import time
 
 REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_read", "web_e2e", "security")
-BINS = ("Yesko", "yesko-mcp", "yesko-image-worker")
+BINS = ("Yesko", "yesko-mcp", "yesko-image-worker", "yesko-search-worker")
 WEB_BIN = "yesko-web"
 PROFILES = ("debug", "release")
 SOURCE_FILES = frozenset({
@@ -80,7 +80,7 @@ def info(name, size, mode):
 def build_executables(repo, target, profile, include_web):
     """Require Cargo artifact receipts for every requested bin, not stale files."""
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2")
-    packages = {"yesko-cli", "yesko-mcp", "yesko-platform"}
+    packages = {"yesko-cli", "yesko-exec", "yesko-mcp", "yesko-platform"}
     names = BINS + ((WEB_BIN,) if include_web else ())
     if include_web:
         meta = json.loads(command(["/usr/bin/cargo", "metadata", "--offline", "--locked",
@@ -303,7 +303,8 @@ LOCAL_COMMANDS = {
     "bun": ["bun", "test", "packaging/opencode/tests/plugin.test.ts"],
 }
 LOCAL_MARKERS = {
-    "codex": ["CODEX_CANDIDATE_EXACT_ROOT_READ_PASS", "CODEX_CANDIDATE_VERIFIED_IMAGE_PASS", "CODEX_UNINSTALL_PASS"],
+    "codex": ["CODEX_CANDIDATE_EXACT_ROOT_READ_PASS", "CODEX_CANDIDATE_VERIFIED_IMAGE_PASS",
+              "CODEX_CANDIDATE_UD_SEARCH_PASS", "CODEX_UNINSTALL_PASS"],
     "rollback": ["Ran 6 tests", "OK"],
     "opencode": ["OPENCODE_V2_PLUGIN_ACTIVE_AND_MCP_CONNECTED_PASS", "OPENCODE_UNINSTALL_PASS"],
     "bun": ["5 pass", "0 fail"],

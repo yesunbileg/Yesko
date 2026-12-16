@@ -1,7 +1,8 @@
-//! In-process authenticated read-only MCP request handler.
+//! In-process authenticated MCP request handler.
 //! The outer HTTP adapter owns bounded parsing, session routing, headers,
 //! real OAuth verification, clocks and transport cancellation. No listener.
 use super::*;
+use crate::server::{shared_capability, ServerConfig};
 use std::sync::{Arc, Mutex};
 
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -13,12 +14,12 @@ pub enum Reply {
     NoContent,
 }
 
-/// Implement using the trusted shared read registry and its argument validator.
+/// Implement using the trusted shared registry and its argument validator.
 /// Never derive capability effects from caller-controlled tool annotations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendFailure;
 
-pub trait ReadBackend {
+pub trait ToolBackend {
     fn validate(&self, name: &str, action: &Action) -> bool;
     fn invoke(
         &self,
@@ -65,7 +66,6 @@ fn result(id: Value, value: Value) -> Reply {
 
 impl RemoteHost {
     /// Host creates the grant from verified admission and owner-approved scope.
-    /// Non-read capabilities are never registered, even if the grant allows them.
     pub fn new(
         policy: HttpPolicy,
         session_id: &str,
@@ -80,19 +80,15 @@ impl RemoteHost {
         {
             return Err("invalid host session binding");
         }
-        let read_only = descriptors
-            .into_iter()
-            .filter(|(_, cap)| cap.effect() == Effect::Read)
-            .collect::<Vec<_>>();
-        if read_only.iter().any(|(d, _)| {
+        if descriptors.iter().any(|(d, _)| {
             d.get("inputSchema")
                 .and_then(|s| s.get("type"))
                 .and_then(Value::as_str)
                 != Some("object")
         }) {
-            return Err("invalid read tool schema");
+            return Err("invalid tool schema");
         }
-        let registry = ToolRegistry::new_scoped(read_only)?;
+        let registry = ToolRegistry::new_scoped(descriptors)?;
         Ok(Self {
             policy,
             session_id: session_id.into(),
@@ -121,7 +117,7 @@ impl RemoteHost {
         verify: impl Fn(&str) -> Option<Claims>,
         allowed: impl Fn(&str) -> bool,
         cancelled: &Arc<AtomicBool>,
-        backend: &impl ReadBackend,
+        backend: &impl ToolBackend,
     ) -> Result<Reply, Rejection> {
         let now = clock();
         let Admission::Mcp(session) = self.policy.admit(request, now, &verify, &allowed)? else {
@@ -194,7 +190,7 @@ impl RemoteHost {
                     state.phase = Phase::Initializing;
                     Ok(result(
                         id,
-                        json!({"protocolVersion":protocol,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"Yesko remote read-only","version":"0.3.0"}}),
+                        json!({"protocolVersion":protocol,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"Yesko Web","version":"0.3.0"},"instructions":crate::dispatch::INSTRUCTIONS}),
                     ))
                 }
                 "initialize" => Ok(error(id, -32600, "Already initialized")),
@@ -230,23 +226,16 @@ impl RemoteHost {
                         now,
                         name,
                         args,
-                        None,
                         cancelled,
                         &verify,
                         &allowed,
                         |name, action, timeout, cancel| {
-                            if action.capability().effect() != Effect::Read
-                                || !backend.validate(name, action)
-                                || cancel.load(Ordering::Acquire)
-                            {
+                            if !backend.validate(name, action) || cancel.load(Ordering::Acquire) {
                                 return Ok(denied("Invalid arguments or permission required."));
                             }
                             // Revalidate grant and live bearer after backend validation.
                             if !session.reauthorize(clock(), &verify, &allowed)
-                                || self
-                                    .grant
-                                    .authorize(&identity, action, clock(), None)
-                                    .is_err()
+                                || self.grant.authorize(&identity, action, clock()).is_err()
                                 || cancel.load(Ordering::Acquire)
                             {
                                 return Ok(denied("Request cancelled or permission required."));
@@ -275,20 +264,19 @@ impl RemoteHost {
     }
 }
 
-/// Concrete backend for the same native read handlers used by stdio.
-struct SharedReadBackend {
+/// Concrete backend for the same native tool handlers used by stdio.
+struct SharedBackend {
     scope: Scope,
     registry: crate::dispatch::Registry,
 }
-impl SharedReadBackend {
-    fn new(scope: Scope, image_worker: Option<std::path::PathBuf>) -> Result<Self, &'static str> {
+impl SharedBackend {
+    fn new(scope: Scope, config: ServerConfig) -> Result<Self, &'static str> {
         let root = scope.workspace();
-        if root.canonicalize().ok().as_deref() != Some(root) || !root.is_dir() {
+        if config.root != root
+            || root.canonicalize().ok().as_deref() != Some(root)
+            || !root.is_dir()
+        {
             return Err("remote workspace must be a canonical existing directory");
-        }
-        let mut config = crate::server::ServerConfig::new(root, root);
-        if image_worker.is_some() {
-            config.image_worker = image_worker;
         }
         let registry = crate::server::build_registry(config)?;
         Ok(Self { scope, registry })
@@ -301,17 +289,16 @@ impl SharedReadBackend {
                 let name = descriptor["name"]
                     .as_str()
                     .ok_or("invalid shared descriptor")?;
-                let capability = crate::read_capabilities::read_capability(name)
-                    .ok_or("missing shared read capability")?;
+                let capability = shared_capability(name).ok_or("missing shared capability")?;
                 Ok((descriptor, capability))
             })
             .collect()
     }
 }
-impl ReadBackend for SharedReadBackend {
+impl ToolBackend for SharedBackend {
     fn validate(&self, name: &str, action: &Action) -> bool {
         action.scope() == &self.scope
-            && crate::read_capabilities::read_capability(name).as_ref() == Some(action.capability())
+            && shared_capability(name).as_ref() == Some(action.capability())
             && self.scope.workspace().canonicalize().ok().as_deref() == Some(self.scope.workspace())
     }
     fn invoke(
@@ -339,19 +326,19 @@ impl ReadBackend for SharedReadBackend {
             });
             let result =
                 self.registry
-                    .invoke_read_only(name, action.args().clone(), Arc::clone(cancelled));
+                    .invoke_tool(name, action.args().clone(), Arc::clone(cancelled));
             drop(done);
             result
         });
         Ok(value.unwrap_or_else(crate::dispatch::ToolFailure::result))
     }
 }
-/// Authenticated remote request boundary backed by the actual local read core.
+/// Authenticated remote request boundary backed by the shared tool registry.
 /// The trusted transport host still owns authentication, grant issuance and
 /// session routing. This type does not start a listener.
 pub struct SharedRemoteHost {
     host: RemoteHost,
-    backend: SharedReadBackend,
+    backend: SharedBackend,
 }
 impl SharedRemoteHost {
     pub fn new(
@@ -360,16 +347,17 @@ impl SharedRemoteHost {
         scope: Scope,
         grant: SessionGrant,
     ) -> Result<Self, &'static str> {
-        Self::with_image_worker(policy, session_id, scope, grant, None)
+        let config = ServerConfig::local(scope.workspace());
+        Self::with_config(policy, session_id, scope, grant, config)
     }
-    pub(crate) fn with_image_worker(
+    pub(crate) fn with_config(
         policy: HttpPolicy,
         session_id: &str,
         scope: Scope,
         grant: SessionGrant,
-        image_worker: Option<std::path::PathBuf>,
+        config: ServerConfig,
     ) -> Result<Self, &'static str> {
-        let backend = SharedReadBackend::new(scope.clone(), image_worker)?;
+        let backend = SharedBackend::new(scope.clone(), config)?;
         let host = RemoteHost::new(policy, session_id, scope, grant, backend.descriptors()?)?;
         Ok(Self { host, backend })
     }

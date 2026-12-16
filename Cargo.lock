@@ -1049,6 +1049,7 @@ dependencies = [
  "url",
  "yesko-auth",
  "yesko-contract",
+ "yesko-exec",
  "yesko-platform",
 ]
 

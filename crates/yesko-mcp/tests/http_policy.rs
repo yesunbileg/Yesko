@@ -283,42 +283,42 @@ fn scoped_calls_discovery_and_live_auth_match() {
             .collect::<Vec<_>>(),
         ["read_file", "write_file"]
     );
-    let result = registry
-        .call_scoped(
-            &session,
-            "session-a",
-            &grant,
-            &scope,
-            101.0,
-            "read_file",
-            Some(json!({"path":"a"})),
-            None,
-            &cancel,
-            verify,
-            allow,
-            |name, action, _, _| {
-                assert_eq!(name, "read_file");
-                assert_eq!(
-                    action.scope().workspace(),
-                    std::path::Path::new("/synthetic/workspace")
-                );
-                assert_eq!(action.args(), &json!({"path":"a"}));
-                Ok::<_, ()>(json!({"content":[]}))
-            },
-        )
-        .unwrap();
-    assert_eq!(result, json!({"content":[]}));
+    for (tool, effect) in [("read_file", Effect::Read), ("write_file", Effect::Write)] {
+        let result = registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                tool,
+                Some(json!({"path":"a"})),
+                &cancel,
+                verify,
+                allow,
+                |name, action, _, _| {
+                    assert_eq!(name, tool);
+                    assert_eq!(action.capability().effect(), effect);
+                    assert_eq!(
+                        action.scope().workspace(),
+                        std::path::Path::new("/synthetic/workspace")
+                    );
+                    assert_eq!(action.args(), &json!({"path":"a"}));
+                    Ok::<_, ()>(json!({"content":[]}))
+                },
+            )
+            .unwrap();
+        assert_eq!(result, json!({"content":[]}));
+    }
     for (name, sid, now) in [
         ("ungranted_read", "session-a", 101.0),
         ("read_file", "session-b", 101.0),
         ("read_file", "session-a", 150.0),
-        ("write_file", "session-a", 101.0),
     ] {
         assert_eq!(
             registry
                 .call_scoped(
-                    &session, sid, &grant, &scope, now, name, None, None, &cancel, verify, allow,
-                    never
+                    &session, sid, &grant, &scope, now, name, None, &cancel, verify, allow, never
                 )
                 .unwrap()["isError"],
             true
@@ -333,7 +333,6 @@ fn scoped_calls_discovery_and_live_auth_match() {
                 &scope,
                 101.0,
                 "read_file",
-                None,
                 None,
                 &cancel,
                 |_| None,
@@ -359,7 +358,6 @@ fn scoped_calls_discovery_and_live_auth_match() {
                 &scope,
                 101.0,
                 "read_file",
-                None,
                 None,
                 &cancel,
                 verify,
@@ -395,56 +393,12 @@ fn scoped_calls_discovery_and_live_auth_match() {
                 101.0,
                 "read_file",
                 None,
-                None,
                 &cancel,
                 |_| Some(Claims {
                     client_id: "other".into(),
                     ..claims()
                 }),
                 |_| true,
-                never
-            )
-            .unwrap()["isError"],
-        true
-    );
-    let args = json!({"path":"a","content":"synthetic"});
-    let action = Action::new(scope.clone(), write, args.clone()).unwrap();
-    let approval = grant
-        .approve_action(&identity, &action, 101.0, 110.0, |_| true)
-        .unwrap();
-    assert_eq!(
-        registry
-            .call_scoped(
-                &session,
-                "session-a",
-                &grant,
-                &scope,
-                102.0,
-                "write_file",
-                Some(args.clone()),
-                Some(&approval),
-                &cancel,
-                verify,
-                allow,
-                |_, _, _, _| Ok::<_, ()>(json!({"content":[]}))
-            )
-            .unwrap(),
-        json!({"content":[]})
-    );
-    assert_eq!(
-        registry
-            .call_scoped(
-                &session,
-                "session-a",
-                &grant,
-                &scope,
-                102.0,
-                "write_file",
-                Some(args),
-                Some(&approval),
-                &cancel,
-                verify,
-                allow,
                 never
             )
             .unwrap()["isError"],
@@ -462,8 +416,7 @@ fn scoped_calls_discovery_and_live_auth_match() {
                 &grant,
                 &scope,
                 103.0,
-                "read_file",
-                None,
+                "write_file",
                 None,
                 &cancel,
                 verify,

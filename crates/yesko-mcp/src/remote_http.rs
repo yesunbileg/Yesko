@@ -6,6 +6,7 @@ use crate::http_policy::{
     Admission, Claims, HttpPolicy, Rejection, Request as PilotRequest, HEADER_TIMEOUT, MAX_BODY,
     MAX_HEADER, REQUEST_TIMEOUT, TOOL_TIMEOUT,
 };
+use crate::server::{shared_capability, ServerConfig};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
@@ -32,7 +33,7 @@ use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 use yesko_auth::{
     admission::McpAdmission,
     grants::OAuth,
-    session::{Capability, Effect, Scope, SessionGrant},
+    session::{Capability, Scope, SessionGrant},
 };
 
 #[path = "remote_oauth.rs"]
@@ -70,7 +71,7 @@ struct Entry {
 
 pub struct Gateway {
     resource: String,
-    image_worker: Option<PathBuf>,
+    server: ServerConfig,
     oauth_scope: String,
     scope: Scope,
     root_identity: crate::session_core::RootIdentity,
@@ -81,6 +82,20 @@ pub struct Gateway {
     admission: McpAdmission,
     workers: Arc<Semaphore>,
     sessions: Mutex<HashMap<String, Entry>>,
+}
+
+fn valid_capabilities(capabilities: &[Capability]) -> bool {
+    !capabilities.is_empty()
+        && capabilities.len() <= crate::read_capabilities::SHARED_TOOL_IDS.len()
+        && capabilities
+            .iter()
+            .all(|cap| shared_capability(cap.id()).as_ref() == Some(cap))
+        && capabilities
+            .iter()
+            .map(Capability::id)
+            .collect::<HashSet<_>>()
+            .len()
+            == capabilities.len()
 }
 
 impl Gateway {
@@ -100,24 +115,17 @@ impl Gateway {
             || allowed.is_empty()
             || allowed.len() > 128
             || allowed.iter().any(|s| s.is_empty() || s.len() > 256)
-            || capabilities.is_empty()
-            || capabilities.len() > crate::read_capabilities::SHARED_READ_IDS.len()
-            || capabilities.iter().any(|c| c.effect() != Effect::Read)
-            || capabilities
-                .iter()
-                .map(Capability::id)
-                .collect::<HashSet<_>>()
-                .len()
-                != capabilities.len()
+            || !valid_capabilities(&capabilities)
         {
             return Err("invalid owner gateway configuration");
         }
         HttpPolicy::new(resource, oauth_scope, oauth_scope == "ud:tools")?;
         let root_identity = crate::session_core::RootIdentity::pin(&root)?;
+        let server = ServerConfig::local(&root);
         let scope = Scope::new(root, resource).map_err(|_| "invalid workspace scope")?;
         Ok(Self {
             resource: resource.into(),
-            image_worker: None,
+            server,
             oauth_scope: oauth_scope.into(),
             scope,
             root_identity,
@@ -132,7 +140,7 @@ impl Gateway {
     }
     /// Trusted host configuration only; no MCP argument can select a worker.
     pub fn with_image_worker(mut self, path: PathBuf) -> Self {
-        self.image_worker = Some(path);
+        self.server.image_worker = Some(path);
         self
     }
     fn policy(&self) -> Result<HttpPolicy, &'static str> {
@@ -272,14 +280,10 @@ impl Gateway {
         let Ok(p) = self.policy() else {
             return failure(500, "policy_unavailable");
         };
-        let Ok(host) = SharedRemoteHost::with_image_worker(
-            p,
-            &sid,
-            self.scope.clone(),
-            grant,
-            self.image_worker.clone(),
-        ) else {
-            return failure(503, "read_core_unavailable");
+        let Ok(host) =
+            SharedRemoteHost::with_config(p, &sid, self.scope.clone(), grant, self.server.clone())
+        else {
+            return failure(503, "tool_core_unavailable");
         };
         let response = match host.handle(req, clock, verify, allowed, cancel) {
             Ok(r) => r,

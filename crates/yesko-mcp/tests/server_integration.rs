@@ -5,6 +5,10 @@ use std::{fs, io::Cursor, path::Path};
 use yesko_mcp::server::{serve_rw, ServerConfig};
 
 fn exchange(root: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
+    exchange_with_config(ServerConfig::new(root, root), calls)
+}
+
+fn exchange_with_config(mut config: ServerConfig, calls: &[(&str, Value)]) -> Vec<Value> {
     let init = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
@@ -27,9 +31,9 @@ fn exchange(root: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
         input.push_str(&format!("{msg}\n"));
     }
     let mut output = Vec::new();
-    let mut config = ServerConfig::new(root, root);
-    config.image_worker =
-        Some(Path::new(env!("CARGO_BIN_EXE_yesko-mcp")).with_file_name("yesko-image-worker"));
+    let binary = Path::new(env!("CARGO_BIN_EXE_yesko-mcp"));
+    config.image_worker = Some(binary.with_file_name("yesko-image-worker"));
+    config.search_worker = binary.with_file_name("yesko-search-worker");
     serve_rw(Cursor::new(input.into_bytes()), &mut output, config).expect("valid stdio exchange");
     let text = String::from_utf8(output).expect("JSON-RPC output is UTF-8");
     text.lines()
@@ -51,7 +55,7 @@ fn text_payload(row: &Value) -> Value {
 }
 
 #[test]
-fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
+fn discovery_advertises_implemented_tools_and_ud_search_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let replies = exchange(dir.path(), &[("tools/list", json!({}))]);
     let listing = &result(&replies, 2)["result"]["tools"];
@@ -66,8 +70,12 @@ fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
         [
             "get_file_info",
             "list_files",
+            "list_searches",
             "read_file",
             "read_multiple_files",
+            "search_results",
+            "search_start",
+            "search_stop",
             "search_text",
             "view_image"
         ]
@@ -80,6 +88,23 @@ fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
         "memory_ask",
     ] {
         assert!(!names.contains(&prohibited), "unexpected {prohibited}");
+    }
+    for name in [
+        "search_start",
+        "search_results",
+        "search_stop",
+        "list_searches",
+    ] {
+        let descriptor = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        let contract = &yesko_contract::mcp::tools()[name];
+        assert_eq!(descriptor["inputSchema"], contract["inputSchema"]);
+        assert_eq!(descriptor["annotations"], contract["annotations"]);
+        assert!(descriptor["title"].is_string());
     }
 }
 
@@ -540,6 +565,77 @@ fn shared_search_is_confined_strict_utf8_and_bounded() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[test]
+fn ud_background_search_retains_pages_across_stdio_launches() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("workspace");
+    let state = fixture.path().join("private/search");
+    let config = ServerConfig::new(&root, &state);
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fixture.txt"), "needle one\nNeedle two\n").unwrap();
+    let call = |name, args| {
+        let rows = exchange_with_config(config.clone(), &[(name, args)]);
+        result(&rows, 2).clone()
+    };
+    let started = text_payload(&call(
+        "search_start",
+        json!({"directory":".","pattern":"needle"}),
+    ));
+    let id = started["id"].as_str().unwrap();
+    assert!(id.starts_with("ud-s-"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        let page = text_payload(&call("search_results", json!({"id":id,"limit":1})));
+        if page["running"] == false {
+            break page;
+        }
+        assert!(Instant::now() < deadline, "{page}");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(first["totalSoFar"], 2);
+    assert_eq!(first["nextOffset"], 1);
+    assert_eq!(first["results"][0]["text"], "needle one\n");
+    assert_eq!(first["exitCode"], "0");
+    let next = text_payload(&call("search_results", json!({"id":id,"offset":1.0})));
+    assert_eq!(next["results"][0]["text"], "Needle two\n");
+    assert_eq!(next["nextOffset"], Value::Null);
+    assert_eq!(
+        text_payload(&call("search_stop", json!({"id":id}))),
+        json!({"id":id,"stopped":true})
+    );
+    let inventory = text_payload(&call("list_searches", json!({})));
+    assert_eq!(
+        inventory["searches"],
+        json!([{"id":id,"state":"succeeded","resultCount":2}])
+    );
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let outside = call(
+        "search_start",
+        json!({"directory":fixture.path(),"pattern":"needle"}),
+    );
+    assert_eq!(
+        outside["result"]["content"][0]["text"],
+        "Outside desktop root"
+    );
+    let incorrect_prefix = call("search_stop", json!({"id":"ud-p-0000000000000000"}));
+    assert_eq!(
+        incorrect_prefix["result"]["content"][0]["text"],
+        "Invalid session ID"
+    );
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    let unsafe_state = call("list_searches", json!({}));
+    assert_eq!(unsafe_state["result"]["isError"], true);
+    assert_eq!(
+        unsafe_state["result"]["content"][0]["text"],
+        "local tool operation failed"
     );
 }
 

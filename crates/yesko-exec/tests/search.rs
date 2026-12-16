@@ -119,9 +119,26 @@ fn invalid_scope_and_offsets() {
     let s = store(&t);
     let mut q = request(&t, "x");
     q.directory = PathBuf::from("/");
-    assert!(s.search_start(q).is_err());
-    assert!(s.search_results("../../escape", 0, 1).is_err());
-    assert!(s.list_searches(0, 0).is_err());
+    assert_eq!(
+        s.search_start(q).unwrap_err().to_string(),
+        "Outside desktop root"
+    );
+    assert_eq!(
+        s.search_results("ud-p-0000000000000000", 0, 0)
+            .unwrap_err()
+            .to_string(),
+        "Invalid session ID"
+    );
+    assert_eq!(
+        s.search_results("ud-s-0000000000000000", 0, 0)
+            .unwrap_err()
+            .to_string(),
+        "Unknown session ID"
+    );
+    assert_eq!(
+        s.list_searches(0, 0).unwrap_err().to_string(),
+        "Invalid search inventory pagination"
+    );
 }
 #[test]
 fn filenames_and_unknown_legacy() {
@@ -132,6 +149,7 @@ fn filenames_and_unknown_legacy() {
     let s = store(&t);
     let mut q = request(&t, "needle");
     q.search_type = SearchKind::Files;
+    q.file_glob = Some("!*.txt".into());
     let a = s.search_start(q).unwrap();
     let r = wait(&s, &a.id);
     assert_eq!(r.total_so_far, 1);
@@ -157,6 +175,7 @@ fn rejects_symlink_log_and_metadata() {
     let t = Temp::new();
     fs::create_dir(t.0.join("data")).unwrap();
     let s = store(&t);
+    assert!(s.list_searches(25, 0).unwrap().searches.is_empty());
     let id = "ud-s-0000000000000002";
     let meta = serde_json::json!({"id":id,"kind":"search","searchType":"files","directory":t.0.join("data"),"created_at":0});
     fs::write(
@@ -200,4 +219,117 @@ fn cancellation_preserves_observed_state() {
         State::Cancelled
     );
     assert!(!s.search_results(&a.id, 0, 50).unwrap().running);
+}
+
+#[test]
+fn retained_logs_respect_inventory_budget_and_live_policy() {
+    use serde_json::json;
+    let t = Temp::new();
+    let data = t.0.join("data");
+    let other = t.0.join("other");
+    let state = t.0.join("state");
+    let policy = state.join("security-policy.json");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&other).unwrap();
+    let s = store(&t);
+    assert!(!state.exists());
+    s.list_searches(25, 0).unwrap();
+    let record = |number, created, folder| {
+        let id = format!("ud-s-{number:016x}");
+        let meta = json!({"id":id,"kind":"search","searchType":"files","directory":folder,"created_at":created});
+        let log = state.join(format!("{id}.log"));
+        fs::write(state.join(format!("{id}.json")), meta.to_string()).unwrap();
+        fs::write(&log, b"complete\r\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(log)
+            .unwrap()
+            .set_len(LOG_CAP as u64)
+            .unwrap();
+        fs::write(state.join(format!("{id}.exit")), b"141\n").unwrap();
+        id
+    };
+    let first = record(1u32, 4, &data);
+    let second = record(2, 3, &data);
+    let third = record(3, 2, &data);
+    let hidden = record(4, 1, &other);
+    let restrict_to = |folder| {
+        fs::write(
+            &policy,
+            json!({"allowedDirectories":[folder],"blockedCommands":[]}).to_string(),
+        )
+        .unwrap();
+    };
+    restrict_to(&data);
+    let page = s.list_searches(100, 0).unwrap();
+    assert_eq!(page.next_offset, Some(2));
+    assert_eq!(
+        page.searches
+            .iter()
+            .map(|item| &item.id)
+            .collect::<Vec<_>>(),
+        [&first, &second]
+    );
+    assert!(page
+        .searches
+        .iter()
+        .all(|item| item.state == State::Truncated && item.result_count == Some(1)));
+    let last = s.list_searches(100, page.next_offset.unwrap()).unwrap();
+    assert_eq!(last.searches[0].id, third);
+    assert_eq!(last.next_offset, None);
+    let results = s.search_results(&first, 0, 1).unwrap();
+    assert!(results.output_truncated);
+    assert_eq!(results.exit_code.as_deref(), Some("141\n"));
+    assert_eq!(results.results, [json!({"path":"complete"})]);
+    restrict_to(&other);
+    assert_eq!(s.list_searches(100, 0).unwrap().searches[0].id, hidden);
+    assert_eq!(
+        s.search_results(&first, 0, 1).unwrap_err().to_string(),
+        "Unknown session ID"
+    );
+    assert_eq!(
+        s.search_start(request(&t, "needle"))
+            .unwrap_err()
+            .to_string(),
+        "Path outside configured allowedDirectories"
+    );
+    fs::write(
+        &policy,
+        r#"{"allowedDirectories":["relative"],"blockedCommands":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        s.list_searches(100, 0).unwrap_err().to_string(),
+        "Invalid remote policy"
+    );
+}
+
+#[test]
+fn worker_records_the_actual_exit_at_or_beyond_the_output_cap() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new();
+    fs::create_dir(t.0.join("data")).unwrap();
+    let fake = t.0.join("fake-rg");
+    let s = SearchStore::new(
+        &t.0,
+        vec![t.0.clone()],
+        &t.0.join("state"),
+        PathBuf::from(env!("CARGO_BIN_EXE_yesko-search-worker")),
+        fake.clone(),
+    )
+    .unwrap();
+    for (script, expected) in [
+        (
+            format!("#!/bin/sh\nexec head -c {LOG_CAP} /dev/zero\n"),
+            "0",
+        ),
+        ("#!/bin/sh\nexec yes hit\n".to_owned(), "141"),
+    ] {
+        fs::write(&fake, script).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let started = s.search_start(request(&t, "x")).unwrap();
+        let result = wait(&s, &started.id);
+        assert!(result.output_truncated);
+        assert_eq!(result.exit_code.as_deref(), Some(expected));
+    }
 }

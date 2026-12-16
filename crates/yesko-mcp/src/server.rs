@@ -1,4 +1,4 @@
-//! Read-only Rust MCP preview; mutations require a separate authorized host.
+//! Shared Rust MCP registry and local stdio entry point.
 #[cfg(test)]
 use serde_json::Value;
 #[cfg(test)]
@@ -7,25 +7,45 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::dispatch::{serve, Registry};
+pub use crate::read_capabilities::shared_capability;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub root: PathBuf,
     pub state_dir: PathBuf,
-    pub read_only: bool,
     pub image_worker: Option<PathBuf>,
+    pub search_worker: PathBuf,
 }
 
 impl ServerConfig {
     pub fn new(root: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Self {
+        let bin_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
         Self {
             root: root.into(),
             state_dir: state_dir.into(),
-            image_worker: std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("yesko-image-worker"))),
-            read_only: true, // Fail closed: writable mode requires an explicit trusted host.
+            image_worker: bin_dir.as_ref().map(|dir| dir.join("yesko-image-worker")),
+            search_worker: bin_dir.map_or_else(PathBuf::new, |dir| dir.join("yesko-search-worker")),
         }
+    }
+
+    pub fn local(root: impl Into<PathBuf>) -> Self {
+        let state = std::env::var_os("YESKO_SEARCH_STATE_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_STATE_HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| PathBuf::from(home).join(".local/state"))
+                    })
+                    .map(|path| path.join("yesko/search"))
+            })
+            .unwrap_or_default();
+        Self::new(root, state)
     }
 }
 
@@ -52,7 +72,15 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let root = admit_mcp_root(&cfg.root)?;
     let session = crate::session_core::SessionBinding::local(&root)?;
     let mut reg = Registry::new();
-    crate::read_capabilities::register_shared(&mut reg, root, cfg.image_worker, false, || Ok(()))?;
+    crate::read_capabilities::register_shared(
+        &mut reg,
+        root,
+        cfg.image_worker,
+        cfg.state_dir,
+        cfg.search_worker,
+        false,
+        || Ok(()),
+    )?;
     reg.bind_session(session)?;
     Ok(reg)
 }
@@ -121,17 +149,7 @@ mod tests {
             .iter()
             .filter_map(|v| v["name"].as_str())
             .collect();
-        assert_eq!(
-            names,
-            [
-                "get_file_info",
-                "list_files",
-                "read_file",
-                "read_multiple_files",
-                "search_text",
-                "view_image"
-            ]
-        );
+        assert_eq!(names, crate::read_capabilities::SHARED_TOOL_IDS);
         for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {
             assert!(
                 !names.contains(&removed),
@@ -147,7 +165,7 @@ mod tests {
         ] {
             assert!(
                 !names.contains(&denied),
-                "read-only server advertised {denied}"
+                "server advertised an unmigrated tool: {denied}"
             );
         }
         let _ = fs::remove_dir_all(&root);
@@ -174,56 +192,19 @@ mod tests {
     }
 
     #[test]
-    fn mutation_remains_disabled_even_with_config_override() {
-        let root = temp_dir("mutation_override");
-        fs::write(root.join("keep.txt"), b"original").unwrap();
-        let mut cfg = ServerConfig::new(&root, &root);
-        cfg.read_only = false;
-
-        let mut reqs = String::from(INIT);
-        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n");
-        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"write_file\",\"arguments\":{\"path\":\"keep.txt\",\"content\":\"changed\"}}}\n");
-        let mut out = Vec::new();
-        serve_rw(Cursor::new(reqs.as_bytes()), &mut out, cfg).unwrap();
-        let replies: Vec<Value> = String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let listing = replies.iter().find(|v| v["id"] == 2).unwrap();
-        let names: Vec<_> = listing["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v["name"].as_str())
-            .collect();
-        assert!(!names.contains(&"write_file"));
-        assert!(!names.contains(&"edit_block"));
-        assert!(!names.contains(&"run_command"));
-        let denied = replies.iter().find(|v| v["id"] == 3).unwrap();
-        assert_eq!(denied["error"]["code"], -32602);
-        assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"original");
-        let _ = fs::remove_dir_all(root);
-    }
-}
-
-#[cfg(test)]
-mod session_regression {
-    use super::*;
-    use std::sync::{atomic::AtomicBool, Arc};
-    #[test]
     fn invalid_root_cannot_create_local_session() {
         let dir = tempfile::tempdir().unwrap();
         assert!(build_registry(ServerConfig::new(dir.path().join("absent"), dir.path())).is_err());
     }
     #[test]
-    fn local_core_returns_same_content_and_denies_writes() {
+    fn local_read_does_not_create_search_state() {
+        use std::sync::{atomic::AtomicBool, Arc};
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::write(dir.path().join("doc.txt"), b"hello").unwrap();
         let registry = build_registry(ServerConfig::new(dir.path(), &state)).unwrap();
         let result = registry
-            .invoke_read_only(
+            .invoke_tool(
                 "read_file",
                 serde_json::json!({"path":"doc.txt"}),
                 Arc::new(AtomicBool::new(false)),
@@ -232,13 +213,6 @@ mod session_regression {
         let payload: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["content"], "hello");
-        assert!(registry
-            .invoke_read_only(
-                "write_file",
-                serde_json::json!({}),
-                Arc::new(AtomicBool::new(false))
-            )
-            .is_err());
         assert!(!state.exists());
     }
 }
@@ -264,7 +238,7 @@ mod root_session_regression {
         std::fs::write(root.join("doc.txt"), b"replacement").unwrap();
         assert!(registry.descriptors().is_empty());
         assert_eq!(
-            registry.invoke_read_only(
+            registry.invoke_tool(
                 "read_file",
                 json!({"path":"doc.txt"}),
                 Arc::new(AtomicBool::new(false))
@@ -286,7 +260,7 @@ mod root_session_regression {
         std::fs::rename(&root, dir.path().join("old-root")).unwrap();
         symlink(&outside, &root).unwrap();
         assert_eq!(
-            registry.invoke_read_only(
+            registry.invoke_tool(
                 "read_file",
                 json!({"path":"doc.txt"}),
                 Arc::new(AtomicBool::new(false))

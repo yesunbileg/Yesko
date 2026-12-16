@@ -6,6 +6,7 @@ pub mod http_policy;
 pub mod remote_http;
 pub mod server;
 
+mod async_search;
 mod read_capabilities;
 mod search_capability;
 mod session_core;
