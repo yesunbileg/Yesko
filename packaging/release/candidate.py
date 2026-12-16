@@ -14,7 +14,7 @@ import tempfile
 import time
 
 REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_read", "web_e2e", "security")
-BINS = ("Yesko", "yesko-mcp")
+BINS = ("Yesko", "yesko-mcp", "yesko-image-worker")
 WEB_BIN = "yesko-web"
 PROFILES = ("debug", "release")
 SOURCE_FILES = frozenset({
@@ -80,7 +80,7 @@ def info(name, size, mode):
 def build_executables(repo, target, profile, include_web):
     """Require Cargo artifact receipts for every requested bin, not stale files."""
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2")
-    packages = {"yesko-cli", "yesko-mcp"}
+    packages = {"yesko-cli", "yesko-mcp", "yesko-platform"}
     names = BINS + ((WEB_BIN,) if include_web else ())
     if include_web:
         meta = json.loads(command(["/usr/bin/cargo", "metadata", "--offline", "--locked",
