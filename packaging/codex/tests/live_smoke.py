@@ -55,6 +55,8 @@ def main() -> None:
             marker.write_text("YESKO_CANDIDATE_READ_PROOF", encoding="utf-8")
             packet.append({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                            "params": {"name": "read_file", "arguments": {"path": marker.name}}})
+            packet.append({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                           "params": {"name": "search_text", "arguments": {"pattern": "CANDIDATE_READ_PROOF"}}})
             reply = subprocess.run(
                 [transport["command"], *transport.get("args", [])],
                 input="\n".join(json.dumps(p) for p in packet) + "\n",
@@ -64,15 +66,20 @@ def main() -> None:
         responses = [json.loads(line) for line in reply.splitlines() if line.strip()]
         tool_list = next(row["result"]["tools"] for row in responses if row.get("id") == 2)
         names = {item["name"] for item in tool_list}
-        assert names == {"get_file_info", "list_files", "read_file", "read_multiple_files"}, names
-        assert len(tool_list) == 3, "Duplicate tool descriptors"
+        assert names == {"get_file_info", "list_files", "read_file", "read_multiple_files", "search_text"}, names
+        assert len(tool_list) == len(names), "Duplicate tool descriptors"
         read = next(row["result"] for row in responses if row.get("id") == 3)
         assert not read.get("isError"), read
         payload = json.loads(read["content"][0]["text"])
         assert Path(payload["path"]) == Path(root) / marker.name
         assert payload["content"] == "YESKO_CANDIDATE_READ_PROOF"
-        print("CODEX_PLUGIN_MCP_HANDSHAKE_4_TOOLS_PASS")
+        print("CODEX_PLUGIN_MCP_HANDSHAKE_5_TOOLS_PASS")
         print("CODEX_CANDIDATE_EXACT_ROOT_READ_PASS")
+        search = next(row["result"] for row in responses if row.get("id") == 4)
+        assert not search.get("isError"), search
+        found = json.loads(search["content"][0]["text"])
+        assert found["matches"] == [{"path": marker.name, "line": 1, "text": "YESKO_CANDIDATE_READ_PROOF"}]
+        print("CODEX_CANDIDATE_SHARED_SEARCH_PASS")
 
         cmd(["sh", str(PLUGIN / "uninstall.sh")], env)
         removed = json.loads(cmd(["codex", "plugin", "list", "--json"], env))

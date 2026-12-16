@@ -69,7 +69,8 @@ fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
             "get_file_info",
             "list_files",
             "read_file",
-            "read_multiple_files"
+            "read_multiple_files",
+            "search_text"
         ]
     );
     for prohibited in [
@@ -498,4 +499,47 @@ fn revision_cursor_stale_result_over_live_stdio() {
     client.shutdown(Shutdown::Write).unwrap();
     worker.join().unwrap();
     assert!(!dir.path().join("unused-state").exists());
+}
+
+#[test]
+fn shared_search_is_confined_strict_utf8_and_bounded() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("nested/a.txt"), "first\nNeedle next\n").unwrap();
+    fs::write(root.join(".env"), "Needle secret").unwrap();
+    fs::write(root.join("binary"), b"Needle\0").unwrap();
+    fs::write(root.join("large"), vec![b'x'; 32769]).unwrap();
+    fs::write(tmp.path().join("outside"), "Needle outside").unwrap();
+    symlink(tmp.path(), root.join("alias")).unwrap();
+    let rows = exchange(
+        &root,
+        &[
+            (
+                "search_text",
+                json!({"pattern":"needle","ignore_case":true}),
+            ),
+            ("search_text", json!({"pattern":"Needle","path":".."})),
+            ("search_text", json!({"pattern":"Needle","limit":0})),
+            ("search_text", json!({"pattern":"Needle","limit":1})),
+        ],
+    );
+    let value = text_payload(result(&rows, 2));
+    assert_eq!(
+        value["matches"],
+        json!([{"path":"nested/a.txt","line":2,"text":"Needle next"}])
+    );
+    assert_eq!(value["truncated"], true);
+    assert_eq!(value["skippedFiles"], 2);
+    for id in [3, 4] {
+        assert_eq!(result(&rows, id)["result"]["isError"], true);
+    }
+    assert_eq!(
+        text_payload(result(&rows, 5))["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

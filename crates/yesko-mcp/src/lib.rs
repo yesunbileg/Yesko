@@ -7,4 +7,5 @@ pub mod remote_http;
 pub mod server;
 
 mod read_capabilities;
+mod search_capability;
 mod session_core;

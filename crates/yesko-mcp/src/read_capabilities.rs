@@ -12,11 +12,12 @@ use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_B
 use crate::dispatch::{CallContext, Registry, Tool, ToolFailure};
 
 /// Stable read capability IDs equal the existing public tool names.
-pub(crate) const SHARED_READ_IDS: [&str; 4] = [
+pub(crate) const SHARED_READ_IDS: [&str; 5] = [
     "get_file_info",
     "list_files",
     "read_file",
     "read_multiple_files",
+    "search_text",
 ];
 pub(crate) fn read_capability(name: &str) -> Option<yesko_auth::session::Capability> {
     use yesko_auth::session::{Capability, Effect};
@@ -466,6 +467,17 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
             }},
             "required": ["paths"], "additionalProperties": false
         }),
+        "search_text" => json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "maxLength": 2048, "default": "."},
+                "pattern": {"type": "string", "minLength": 1, "maxLength": 256},
+                "ignore_case": {"type": "boolean", "default": false},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        }),
         "read_file" if legacy => json!({
             "type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":2048}},
             "required":["path"],"additionalProperties":false
@@ -559,6 +571,24 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
+        "search_text"
+            if args.as_object().is_some_and(|v| {
+                v.keys()
+                    .all(|k| matches!(k.as_str(), "path" | "pattern" | "ignore_case" | "limit"))
+                    && v.get("path").is_none_or(|path| {
+                        path.as_str()
+                            .is_some_and(|p| p.len() <= 2048 && !p.contains('\0'))
+                    })
+                    && v.get("pattern")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| !p.is_empty() && p.len() <= 256 && !p.contains('\0'))
+                    && v.get("ignore_case").is_none_or(Value::is_boolean)
+                    && v.get("limit")
+                        .is_none_or(|l| l.as_u64().is_some_and(|n| (1..=100).contains(&n)))
+            }) =>
+        {
+            Ok(())
+        }
         "read_file"
             if args.as_object().is_some_and(|v| {
                 v.keys().all(|k| {
@@ -584,7 +614,7 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
-        "get_file_info" | "list_files" | "read_file" | "read_multiple_files" => {
+        "get_file_info" | "list_files" | "read_file" | "read_multiple_files" | "search_text" => {
             Err(ToolFailure::InvalidArguments)
         }
         _ => Err(ToolFailure::InvalidArguments),
@@ -606,7 +636,7 @@ fn register_validated(
     reg.register(tool)
 }
 
-/// Both ingress profiles register the same four read-only file capabilities. The legacy flag
+/// Both ingress profiles register the same five read-only workspace capabilities. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
 /// it does not grant permission. The host-supplied gate is held throughout execution.
 pub(crate) fn register_shared<P, G>(
@@ -922,6 +952,20 @@ where
                 }),
                 legacy,
             ))
+        })?;
+    }
+
+    // 4. search_text — bounded, synchronous, verified workspace-only search.
+    {
+        let root = Arc::clone(&root);
+        let gate = Arc::clone(&gate);
+        register_validated(reg, "search_text", legacy, move |args, ctx| {
+            let _permit = gate()?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let found = crate::search_capability::search_text(&root, &args, ctx)?;
+            Ok(json_text(found, legacy))
         })?;
     }
 

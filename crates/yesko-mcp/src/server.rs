@@ -123,7 +123,8 @@ mod tests {
                 "get_file_info",
                 "list_files",
                 "read_file",
-                "read_multiple_files"
+                "read_multiple_files",
+                "search_text"
             ]
         );
         for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {

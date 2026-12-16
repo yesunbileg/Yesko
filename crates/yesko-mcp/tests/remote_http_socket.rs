@@ -126,6 +126,7 @@ fn real_loopback_oauth_session_read_and_revoke() {
         "list_files",
         "read_file",
         "read_multiple_files",
+        "search_text",
     ]
     .map(|id| Capability::new(id, Effect::Read).unwrap())
     .to_vec();
@@ -212,7 +213,8 @@ fn real_loopback_oauth_session_read_and_revoke() {
             "get_file_info",
             "list_files",
             "read_file",
-            "read_multiple_files"
+            "read_multiple_files",
+            "search_text"
         ]
     );
     let read = raw(
@@ -269,6 +271,38 @@ fn real_loopback_oauth_session_read_and_revoke() {
     assert_eq!(parsed["results"][0]["text"], "socket proof");
     assert_eq!(parsed["results"][1]["ok"], false);
     assert_eq!(parsed["results"][2]["ok"], false);
+    let search = raw(
+        addr,
+        &a,
+        Some(&sid),
+        &rpc(
+            35,
+            "tools/call",
+            json!({"name":"search_text","arguments":{"pattern":"socket"}}),
+        ),
+        "",
+    );
+    assert_eq!(search.status, 200);
+    let response = search.json();
+    let value: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        value["matches"],
+        json!([{"path":"fixture.txt","line":1,"text":"socket proof"}])
+    );
+    assert_eq!(value["truncated"], false);
+    let outside = raw(
+        addr,
+        &a,
+        Some(&sid),
+        &rpc(
+            36,
+            "tools/call",
+            json!({"name":"search_text","arguments":{"pattern":"socket","path":".."}}),
+        ),
+        "",
+    );
+    assert_eq!(outside.json()["result"]["isError"], true);
     let denied = raw(
         addr,
         &a,
