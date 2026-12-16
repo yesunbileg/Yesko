@@ -27,12 +27,10 @@ fn exchange(root: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
         input.push_str(&format!("{msg}\n"));
     }
     let mut output = Vec::new();
-    serve_rw(
-        Cursor::new(input.into_bytes()),
-        &mut output,
-        ServerConfig::new(root, root),
-    )
-    .expect("valid stdio exchange");
+    let mut config = ServerConfig::new(root, root);
+    config.image_worker =
+        Some(Path::new(env!("CARGO_BIN_EXE_yesko-mcp")).with_file_name("yesko-image-worker"));
+    serve_rw(Cursor::new(input.into_bytes()), &mut output, config).expect("valid stdio exchange");
     let text = String::from_utf8(output).expect("JSON-RPC output is UTF-8");
     text.lines()
         .map(|line| serde_json::from_str(line).expect("JSON-RPC line"))
@@ -70,7 +68,8 @@ fn read_only_discovery_never_advertises_mutation_or_legacy_memory() {
             "list_files",
             "read_file",
             "read_multiple_files",
-            "search_text"
+            "search_text",
+            "view_image"
         ]
     );
     for prohibited in [
@@ -542,4 +541,46 @@ fn shared_search_is_confined_strict_utf8_and_bounded() {
             .len(),
         1
     );
+}
+
+#[test]
+fn view_image_returns_verified_png_and_rejects_unsafe_inputs() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let png = include_bytes!("../../yesko-platform/tests/fixtures/png");
+    fs::write(root.join("valid.png"), png).unwrap();
+    fs::write(root.join("invalid.png"), b"not an image").unwrap();
+    fs::write(root.join(".env.png"), png).unwrap();
+    fs::write(tmp.path().join("outside.png"), png).unwrap();
+    symlink(tmp.path().join("outside.png"), root.join("link.png")).unwrap();
+    fs::write(root.join("oversize.png"), vec![0; 2 * 1024 * 1024 + 1]).unwrap();
+    let replies = exchange(
+        &root,
+        &[
+            ("view_image", json!({"path":"valid.png"})),
+            ("view_image", json!({"path":"invalid.png"})),
+            ("view_image", json!({"path":"../outside.png"})),
+            ("view_image", json!({"path":"link.png"})),
+            ("view_image", json!({"path":".env.png"})),
+            ("view_image", json!({"path":"oversize.png"})),
+            ("view_image", json!({"path":"valid.png","extra":1})),
+        ],
+    );
+    let image = &result(&replies, 2)["result"]["content"][0];
+    assert_eq!(image["type"], "image");
+    assert_eq!(image["mimeType"], "image/png");
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    assert_eq!(
+        STANDARD.decode(image["data"].as_str().unwrap()).unwrap(),
+        png
+    );
+    for id in 3..=8 {
+        assert_eq!(
+            result(&replies, id)["result"]["isError"],
+            true,
+            "request {id}"
+        );
+    }
 }

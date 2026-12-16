@@ -303,7 +303,7 @@ LOCAL_COMMANDS = {
     "bun": ["bun", "test", "packaging/opencode/tests/plugin.test.ts"],
 }
 LOCAL_MARKERS = {
-    "codex": ["CODEX_CANDIDATE_EXACT_ROOT_READ_PASS", "CODEX_UNINSTALL_PASS"],
+    "codex": ["CODEX_CANDIDATE_EXACT_ROOT_READ_PASS", "CODEX_CANDIDATE_VERIFIED_IMAGE_PASS", "CODEX_UNINSTALL_PASS"],
     "rollback": ["Ran 6 tests", "OK"],
     "opencode": ["OPENCODE_V2_PLUGIN_ACTIVE_AND_MCP_CONNECTED_PASS", "OPENCODE_UNINSTALL_PASS"],
     "bun": ["5 pass", "0 fail"],

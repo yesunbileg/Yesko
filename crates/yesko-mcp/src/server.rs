@@ -13,6 +13,7 @@ pub struct ServerConfig {
     pub root: PathBuf,
     pub state_dir: PathBuf,
     pub read_only: bool,
+    pub image_worker: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -20,6 +21,9 @@ impl ServerConfig {
         Self {
             root: root.into(),
             state_dir: state_dir.into(),
+            image_worker: std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("yesko-image-worker"))),
             read_only: true, // Fail closed: writable mode requires an explicit trusted host.
         }
     }
@@ -48,7 +52,7 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let root = admit_mcp_root(&cfg.root)?;
     let session = crate::session_core::SessionBinding::local(&root)?;
     let mut reg = Registry::new();
-    crate::read_capabilities::register_shared(&mut reg, root, false, || Ok(()))?;
+    crate::read_capabilities::register_shared(&mut reg, root, cfg.image_worker, false, || Ok(()))?;
     reg.bind_session(session)?;
     Ok(reg)
 }
@@ -124,7 +128,8 @@ mod tests {
                 "list_files",
                 "read_file",
                 "read_multiple_files",
-                "search_text"
+                "search_text",
+                "view_image"
             ]
         );
         for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {

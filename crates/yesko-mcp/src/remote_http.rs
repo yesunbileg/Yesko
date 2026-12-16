@@ -70,6 +70,7 @@ struct Entry {
 
 pub struct Gateway {
     resource: String,
+    image_worker: Option<PathBuf>,
     oauth_scope: String,
     scope: Scope,
     root_identity: crate::session_core::RootIdentity,
@@ -116,6 +117,7 @@ impl Gateway {
         let scope = Scope::new(root, resource).map_err(|_| "invalid workspace scope")?;
         Ok(Self {
             resource: resource.into(),
+            image_worker: None,
             oauth_scope: oauth_scope.into(),
             scope,
             root_identity,
@@ -127,6 +129,11 @@ impl Gateway {
             workers: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             sessions: Mutex::new(HashMap::new()),
         })
+    }
+    /// Trusted host configuration only; no MCP argument can select a worker.
+    pub fn with_image_worker(mut self, path: PathBuf) -> Self {
+        self.image_worker = Some(path);
+        self
     }
     fn policy(&self) -> Result<HttpPolicy, &'static str> {
         HttpPolicy::with_admission(
@@ -265,7 +272,13 @@ impl Gateway {
         let Ok(p) = self.policy() else {
             return failure(500, "policy_unavailable");
         };
-        let Ok(host) = SharedRemoteHost::new(p, &sid, self.scope.clone(), grant) else {
+        let Ok(host) = SharedRemoteHost::with_image_worker(
+            p,
+            &sid,
+            self.scope.clone(),
+            grant,
+            self.image_worker.clone(),
+        ) else {
             return failure(503, "read_core_unavailable");
         };
         let response = match host.handle(req, clock, verify, allowed, cancel) {

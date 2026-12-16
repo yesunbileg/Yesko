@@ -275,18 +275,22 @@ impl RemoteHost {
     }
 }
 
-/// Concrete backend for the same four native read handlers used by stdio.
+/// Concrete backend for the same native read handlers used by stdio.
 struct SharedReadBackend {
     scope: Scope,
     registry: crate::dispatch::Registry,
 }
 impl SharedReadBackend {
-    fn new(scope: Scope) -> Result<Self, &'static str> {
+    fn new(scope: Scope, image_worker: Option<std::path::PathBuf>) -> Result<Self, &'static str> {
         let root = scope.workspace();
         if root.canonicalize().ok().as_deref() != Some(root) || !root.is_dir() {
             return Err("remote workspace must be a canonical existing directory");
         }
-        let registry = crate::server::build_registry(crate::server::ServerConfig::new(root, root))?;
+        let mut config = crate::server::ServerConfig::new(root, root);
+        if image_worker.is_some() {
+            config.image_worker = image_worker;
+        }
+        let registry = crate::server::build_registry(config)?;
         Ok(Self { scope, registry })
     }
     fn descriptors(&self) -> Result<Vec<(Value, Capability)>, &'static str> {
@@ -356,7 +360,16 @@ impl SharedRemoteHost {
         scope: Scope,
         grant: SessionGrant,
     ) -> Result<Self, &'static str> {
-        let backend = SharedReadBackend::new(scope.clone())?;
+        Self::with_image_worker(policy, session_id, scope, grant, None)
+    }
+    pub(crate) fn with_image_worker(
+        policy: HttpPolicy,
+        session_id: &str,
+        scope: Scope,
+        grant: SessionGrant,
+        image_worker: Option<std::path::PathBuf>,
+    ) -> Result<Self, &'static str> {
+        let backend = SharedReadBackend::new(scope.clone(), image_worker)?;
         let host = RemoteHost::new(policy, session_id, scope, grant, backend.descriptors()?)?;
         Ok(Self { host, backend })
     }

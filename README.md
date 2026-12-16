@@ -29,7 +29,7 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 - `Yesko` (no args): display help; `Yesko --version` displays version. Status/dashboard subcommands have been removed.
 - `Yesko mcp --root /absolute/allowed/folder`: start the native **read-only** MCP stdio transport.
 - `yesko-mcp --root /absolute/allowed/folder`: standalone read-only MCP stdio binary for Codex/OpenCode plugins.
-- The standalone MCP exposes `get_file_info`, `list_files`, `read_file`, `read_multiple_files`, and `search_text`. ChatGPT-agent, status/usage and SQLite-backed database features were removed from source.
+- The standalone MCP exposes `get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `search_text`, and `view_image`. ChatGPT-agent, status/usage and SQLite-backed database features were removed from source.
 - The standalone preview rejects write flags. The old SQLite-backed authorized host prototype has been removed.
 - Capitalization matters on Linux. `Yesko` is the new native Rust CLI; any existing lowercase `yesko` launcher may belong to an older unrelated dashboard.
 
@@ -38,7 +38,7 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 From the repository root, build the debug binary and set the environment **before starting Codex**. Replace the example root with an existing absolute directory you intend the file tools to read.
 
 ```sh
-python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-mcp --bin yesko-mcp
+python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-mcp -p yesko-platform --bin yesko-mcp --bin yesko-image-worker
 export YESKO_MCP_BIN="$PWD/target/debug/yesko-mcp"
 export YESKO_MCP_ROOT="/absolute/path/to/your/project"
 ```
@@ -47,7 +47,7 @@ Start or restart Codex from that shell. The [Codex launcher](packaging/codex/yes
 
 - [Codex](packaging/codex/yesko/README.md): `sh packaging/codex/install.sh` registers the local marketplace. Check `codex plugin list --json` for enabled `yesko@yesko-local` and `codex mcp list --json` for one enabled `yesko` server. These lists show registration, not a live connection.
 - [OpenCode v2](packaging/opencode/README.md): `sh packaging/opencode/install.sh` installs the auto-discovered plugin and records the binary path. Restart OpenCode after installation.
-- Isolated smoke tests require the built binary and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` invokes the registered launcher, checks the five read-only tools and reads a temporary file. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
+- Isolated smoke tests require the built binary and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` invokes the registered launcher, checks the six read-only tools and reads a temporary file. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.
 
 ## One-slot Rust compilation

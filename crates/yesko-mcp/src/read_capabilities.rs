@@ -12,12 +12,13 @@ use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_B
 use crate::dispatch::{CallContext, Registry, Tool, ToolFailure};
 
 /// Stable read capability IDs equal the existing public tool names.
-pub(crate) const SHARED_READ_IDS: [&str; 5] = [
+pub(crate) const SHARED_READ_IDS: [&str; 6] = [
     "get_file_info",
     "list_files",
     "read_file",
     "read_multiple_files",
     "search_text",
+    "view_image",
 ];
 pub(crate) fn read_capability(name: &str) -> Option<yesko_auth::session::Capability> {
     use yesko_auth::session::{Capability, Effect};
@@ -441,6 +442,7 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
     // The UD schema is intentionally an exact tool set. These local read-only
     // additions need explicit contracts rather than an empty fallback schema.
     let schema = match name {
+        "view_image" => tools()["view_image"]["inputSchema"].clone(),
         "get_file_info" => json!({
             "type": "object",
             "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 2048}},
@@ -509,7 +511,7 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
 }
 
 fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), ToolFailure> {
-    if legacy && name == "list_files" {
+    if name == "view_image" || (legacy && name == "list_files") {
         return validate_tool(name, args)
             .map(|_| ())
             .map_err(|_| ToolFailure::InvalidArguments);
@@ -636,12 +638,13 @@ fn register_validated(
     reg.register(tool)
 }
 
-/// Both ingress profiles register the same five read-only workspace capabilities. The legacy flag
+/// Both ingress profiles register the same six read-only workspace capabilities. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
 /// it does not grant permission. The host-supplied gate is held throughout execution.
 pub(crate) fn register_shared<P, G>(
     reg: &mut Registry,
     root: PathBuf,
+    image_worker: Option<PathBuf>,
     legacy: bool,
     gate: G,
 ) -> Result<(), &'static str>
@@ -966,6 +969,34 @@ where
             }
             let found = crate::search_capability::search_text(&root, &args, ctx)?;
             Ok(json_text(found, legacy))
+        })?;
+    }
+
+    {
+        let root = Arc::clone(&root);
+        let gate = Arc::clone(&gate);
+        register_validated(reg, "view_image", legacy, move |args, ctx| {
+            use yesko_platform::image_preview::{Decoder, MAX_IMAGE_BYTES};
+            let _permit = gate()?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let raw = args["path"].as_str().ok_or(ToolFailure::InvalidArguments)?;
+            let confined = resolve_read_target(&root, raw, false)?;
+            let worker = image_worker
+                .as_ref()
+                .filter(|p| p.is_absolute())
+                .ok_or(ToolFailure::Backend)?;
+            let bytes = verified_read_files(root.as_ref().clone())
+                .read_bounded_file(&confined, MAX_IMAGE_BYTES)
+                .map_err(map_file_error)?;
+            let block = Decoder::new(worker).image_content(&bytes).map_err(|_| {
+                ToolFailure::InvalidParams("Image could not be decoded by the trusted worker.")
+            })?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            Ok(json!({"content":[block]}))
         })?;
     }
 

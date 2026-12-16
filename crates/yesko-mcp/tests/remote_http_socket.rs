@@ -109,6 +109,8 @@ fn real_loopback_oauth_session_read_and_revoke() {
     let root = tmp.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("fixture.txt"), "socket proof").unwrap();
+    let png = include_bytes!("../../yesko-platform/tests/fixtures/png");
+    std::fs::write(root.join("fixture.png"), png).unwrap();
     let mut o = OAuth::open(
         Config::new(RESOURCE, "ud:tools", vec![REDIRECT.into()], None).unwrap(),
         None,
@@ -127,6 +129,7 @@ fn real_loopback_oauth_session_read_and_revoke() {
         "read_file",
         "read_multiple_files",
         "search_text",
+        "view_image",
     ]
     .map(|id| Capability::new(id, Effect::Read).unwrap())
     .to_vec();
@@ -158,7 +161,11 @@ fn real_loopback_oauth_session_read_and_revoke() {
             caps,
             oauth.clone(),
         )
-        .unwrap(),
+        .unwrap()
+        .with_image_worker(
+            std::path::Path::new(env!("CARGO_BIN_EXE_yesko-mcp"))
+                .with_file_name("yesko-image-worker"),
+        ),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -214,7 +221,8 @@ fn real_loopback_oauth_session_read_and_revoke() {
             "list_files",
             "read_file",
             "read_multiple_files",
-            "search_text"
+            "search_text",
+            "view_image"
         ]
     );
     let read = raw(
@@ -303,6 +311,54 @@ fn real_loopback_oauth_session_read_and_revoke() {
         "",
     );
     assert_eq!(outside.json()["result"]["isError"], true);
+    let image = raw(
+        addr,
+        &a,
+        Some(&sid),
+        &rpc(
+            37,
+            "tools/call",
+            json!({"name":"view_image","arguments":{"path":"fixture.png"}}),
+        ),
+        "",
+    );
+    assert_eq!(image.status, 200);
+    let response = image.json();
+    let block = &response["result"]["content"][0];
+    assert_eq!(block["type"], "image");
+    assert_eq!(block["mimeType"], "image/png");
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    assert_eq!(
+        STANDARD.decode(block["data"].as_str().unwrap()).unwrap(),
+        png
+    );
+    let blocked = raw(
+        addr,
+        &a,
+        Some(&sid),
+        &rpc(
+            38,
+            "tools/call",
+            json!({"name":"view_image","arguments":{"path":"../fixture.png"}}),
+        ),
+        "",
+    );
+    assert_eq!(blocked.json()["result"]["isError"], true);
+    assert_eq!(
+        raw(
+            addr,
+            &b,
+            Some(&sid),
+            &rpc(
+                39,
+                "tools/call",
+                json!({"name":"view_image","arguments":{"path":"fixture.png"}})
+            ),
+            ""
+        )
+        .status,
+        403
+    );
     let denied = raw(
         addr,
         &a,
