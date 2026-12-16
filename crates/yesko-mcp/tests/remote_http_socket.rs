@@ -129,6 +129,25 @@ fn real_loopback_oauth_session_read_and_revoke() {
     ]
     .map(|id| Capability::new(id, Effect::Read).unwrap())
     .to_vec();
+    // Owner explicitly removed status tools: legacy scope may not start an HTTP gateway.
+    assert!(Gateway::new(
+        RESOURCE,
+        "ud:status",
+        root.canonicalize().unwrap(),
+        vec!["a".into()],
+        caps.clone(),
+        oauth.clone()
+    )
+    .is_err());
+    assert!(Gateway::new_web(WebConfig {
+        resource: RESOURCE.into(),
+        scope: "ud:status".into(),
+        root: root.canonicalize().unwrap(),
+        state_dir: tmp.path().join("status-state"),
+        clients: vec![("a".into(), REDIRECT.into())],
+        capabilities: caps.clone(),
+    })
+    .is_err());
     let g = Arc::new(
         Gateway::new(
             RESOURCE,

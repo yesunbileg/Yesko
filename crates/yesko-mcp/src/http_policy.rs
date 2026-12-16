@@ -139,7 +139,7 @@ impl HttpPolicy {
         {
             return Err("expected exact HTTPS MCP resource");
         }
-        if scope.is_empty() || (full && scope != "ud:tools") {
+        if scope != "ud:tools" {
             return Err("invalid scope");
         }
         let host = match url.host().ok_or("missing resource host")? {

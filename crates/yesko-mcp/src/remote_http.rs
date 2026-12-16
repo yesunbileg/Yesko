@@ -93,7 +93,7 @@ impl Gateway {
         capabilities: Vec<Capability>,
         issuer: Arc<Mutex<OAuth>>,
     ) -> Result<Self, &'static str> {
-        if !matches!(oauth_scope, "ud:tools" | "ud:status")
+        if oauth_scope != "ud:tools"
             || !root.is_dir()
             || root.canonicalize().ok().as_ref() != Some(&root)
             || allowed.is_empty()

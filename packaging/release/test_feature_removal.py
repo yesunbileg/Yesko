@@ -33,5 +33,36 @@ class RemovedFeatures(unittest.TestCase):
             self.assertFalse((ROOT / path).exists(), path)
 
 
+class SharedBuildCoordinator(unittest.TestCase):
+    """Static acceptance for build coordination, not a GitHub queue proof."""
+
+    def test_rust_and_android_workflows_share_one_non_cancelling_group(self):
+        workflows = [
+            ROOT / ".github/workflows/rust.yml",
+            ROOT / ".github/workflows/android-mcp.yml",
+        ]
+        for path in workflows:
+            contents = path.read_text(encoding="utf-8")
+            self.assertEqual(contents.count("group: yesko-rust-build-global"), 1, path)
+            self.assertEqual(contents.count("cancel-in-progress: false"), 1, path)
+            self.assertNotIn("cancel-in-progress: true", contents, path)
+
+    def test_android_release_build_waits_for_protocol_tests(self):
+        contents = (ROOT / ".github/workflows/android-mcp.yml").read_text(
+            encoding="utf-8"
+        )
+        release = contents.split("  android-aarch64:", 1)[1]
+        self.assertIn("    needs: [linux-tests]", release.split("    steps:", 1)[0])
+
+    def test_deleted_status_scope_cannot_create_a_web_gateway(self):
+        for path in [
+            "crates/yesko-mcp/src/remote_http.rs",
+            "crates/yesko-mcp/src/remote_oauth.rs",
+            "crates/yesko-mcp/src/http_policy.rs",
+        ]:
+            source = (ROOT / path).read_text(encoding="utf-8")
+            self.assertNotIn('"ud:status"', source, path)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,11 @@ on:
 permissions:
   contents: read
 
+# Shared coordinator; no simultaneous heavy Rust workflows.
+concurrency:
+  group: yesko-rust-build-global
+  cancel-in-progress: false
+
 jobs:
   linux-tests:
     name: Standalone MCP protocol tests (cloud)
@@ -38,6 +43,7 @@ jobs:
         run: cargo +1.100.0 build --locked --release
 
   android-aarch64:
+    needs: [linux-tests]
     name: Cross-build Android ARM64 binary (not on-device test)
     runs-on: ubuntu-24.04
     timeout-minutes: 20

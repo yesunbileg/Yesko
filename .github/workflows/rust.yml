@@ -7,9 +7,10 @@ on:
 permissions:
   contents: read
 
+# Shared across Yesko Rust and Android workflows.
 concurrency:
-  group: rust-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: yesko-rust-build-global
+  cancel-in-progress: false
 
 jobs:
   packaging:

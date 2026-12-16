@@ -476,70 +476,14 @@ fn scoped_calls_discovery_and_live_auth_match() {
 }
 
 #[test]
-fn status_scope_and_shared_admission_are_enforced() {
-    use yesko_auth::{
-        admission::McpAdmission,
-        session::{Capability, Effect, Scope, SessionGrant},
-    };
+fn removed_status_scope_is_rejected_before_admission() {
+    use yesko_auth::admission::McpAdmission;
     let admission = McpAdmission::default();
-    let p = HttpPolicy::with_admission(RESOURCE, "ud:status", false, admission.clone()).unwrap();
-    let held: Vec<_> = (0..8).map(|_| admission.try_acquire().unwrap()).collect();
-    let status_claims = |_: &str| {
-        Some(Claims {
-            scopes: vec!["ud:status".into()],
-            ..claims()
-        })
-    };
-    assert_eq!(
-        p.admit(&req(), 100.0, status_claims, allow)
-            .err()
-            .unwrap()
-            .status,
-        429
-    );
-    drop(held);
-    let Admission::Mcp(session) = p.admit(&req(), 100.0, status_claims, allow).unwrap() else {
-        panic!()
-    };
-    let read = Capability::new("file.read", Effect::Read).unwrap();
-    let scope = Scope::new("/synthetic/workspace", RESOURCE).unwrap();
-    let grant = SessionGrant::new(
-        session.identity("session-a").unwrap(),
-        scope.clone(),
-        [read.clone()],
-        150.0,
-    )
-    .unwrap();
-    let registry = ToolRegistry::new_scoped(vec![(json!({"name":"read_file"}), read)]).unwrap();
-    assert_eq!(
-        registry.tools_scoped(
-            &session,
-            "session-a",
-            &grant,
-            &scope,
-            101.0,
-            status_claims,
-            allow
-        ),
-        Vec::<serde_json::Value>::new()
-    );
-    assert_eq!(
-        registry
-            .call_scoped(
-                &session,
-                "session-a",
-                &grant,
-                &scope,
-                101.0,
-                "read_file",
-                None,
-                None,
-                &AtomicBool::new(false),
-                status_claims,
-                allow,
-                |_, _, _, _| -> Result<_, ()> { panic!("status scope read workspace") }
-            )
-            .unwrap()["isError"],
-        true
-    );
+    assert!(HttpPolicy::with_admission(RESOURCE, "ud:status", false, admission.clone()).is_err());
+    assert!(HttpPolicy::new(RESOURCE, "ud:status", true).is_err());
+    assert!(HttpPolicy::new(RESOURCE, "ud:status", false).is_err());
+    assert!(HttpPolicy::new(RESOURCE, "ud:tools", true).is_ok());
+    assert!(HttpPolicy::new(RESOURCE, "ud:tools", false).is_ok());
+    // An attempted status policy may not acquire the shared request budget.
+    assert!(admission.try_acquire().is_ok());
 }

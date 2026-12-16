@@ -38,7 +38,7 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 From the repository root, build the debug binary and set the environment **before starting Codex**. Replace the example root with an existing absolute directory you intend the file tools to read.
 
 ```sh
-cargo build --locked -p yesko-mcp --bin yesko-mcp
+python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-mcp --bin yesko-mcp
 export YESKO_MCP_BIN="$PWD/target/debug/yesko-mcp"
 export YESKO_MCP_ROOT="/absolute/path/to/your/project"
 ```
@@ -49,6 +49,29 @@ Start or restart Codex from that shell. The [Codex launcher](packaging/codex/yes
 - [OpenCode v2](packaging/opencode/README.md): `sh packaging/opencode/install.sh` installs the auto-discovered plugin and records the binary path. Restart OpenCode after installation.
 - Isolated smoke tests require the built binary and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` invokes the registered launcher, checks the four file tools and reads a temporary file. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP on a loopback server. Neither test runs a model conversation.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.
+
+## One-slot Rust compilation
+
+When running builds on the owner's shared Arch workstation, use the
+[local build coordinator](packaging/build_coordinator.py) rather than launching
+independent Cargo builds from parallel agents:
+
+```sh
+python3 -B packaging/build_coordinator.py -- cargo test --locked --workspace --all-targets
+```
+
+The coordinator takes the existing shared Yesko lock and returns **75 (BUSY)**
+if another cooperating Yesko job owns it or an unrelated Cargo/rustc/Clippy
+process is detected. It does not stop that process or start a background retry.
+It cannot prevent a different, non-cooperating build from starting **after**
+admission. All Yesko agents must use the same coordinator; source-only audits
+and independent edits can proceed without compilation.
+
+The Rust and Android GitHub Actions workflows share the same concurrency
+group. Android cross-build depends on its Linux test job. GitHub concurrency
+admits only one running and one pending workflow in a group; newer pending
+runs can replace older pending runs. Verify the CI outcome for the exact
+release commit, not just the latest workflow status.
 
 ## Cloud CI and release review
 

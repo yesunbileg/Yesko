@@ -678,7 +678,7 @@ impl Gateway {
         }
         // Verify the selected policy before creating durable state.
         super::HttpPolicy::new(&cfg.resource, &cfg.scope, cfg.scope == "ud:tools")?;
-        if !matches!(cfg.scope.as_str(), "ud:tools" | "ud:status")
+        if cfg.scope != "ud:tools"
             || cfg.capabilities.is_empty()
             || cfg.capabilities.len() > crate::read_capabilities::SHARED_READ_IDS.len()
             || cfg.capabilities.iter().any(|c| {
