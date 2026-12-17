@@ -6,6 +6,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const PRIVATE_WEB_STATE: &str = ".yesko-web-private";
+
+pub fn is_private_web_state(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == PRIVATE_WEB_STATE)
+}
+
+pub fn state_can_be_inside_root(root: &Path, state: &Path) -> bool {
+    root == Path::new("/") && is_private_web_state(state)
+}
+
 pub struct WorkspacePolicy {
     pub allowed_directories: Vec<PathBuf>,
     pub blocked_commands: Vec<String>,

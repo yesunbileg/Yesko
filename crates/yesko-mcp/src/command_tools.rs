@@ -80,7 +80,11 @@ impl CommandTools {
         if guard.is_none() {
             if !self.job_dir.is_absolute()
                 || self.job_dir.components().any(|c| c == Component::ParentDir)
-                || self.job_dir.starts_with(&self.root)
+                || (self.job_dir.starts_with(&self.root)
+                    && !yesko_exec::workspace_policy::state_can_be_inside_root(
+                        &self.root,
+                        &self.job_dir,
+                    ))
                 || self.root.starts_with(&self.job_dir)
                 || self.job_dir.starts_with(&self.search_state)
                     && !self.search_state.as_os_str().is_empty()

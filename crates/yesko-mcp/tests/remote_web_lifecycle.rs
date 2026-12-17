@@ -67,20 +67,139 @@ fn authorize(state: &str, client: &str) -> String {
     )
 }
 fn token(addr: SocketAddr, code: &str, client: &str, verifier: &str) -> Response {
+    token_with_secret(addr, code, client, verifier, None)
+}
+fn token_with_secret(
+    addr: SocketAddr,
+    code: &str,
+    client: &str,
+    verifier: &str,
+    secret: Option<&str>,
+) -> Response {
+    let mut fields = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("redirect_uri", REDIRECT),
+        ("resource", RESOURCE),
+    ];
+    fields.extend(secret.map(|secret| ("client_secret", secret)));
     request(
         addr,
         "POST",
         "/token",
         "Content-Type: application/x-www-form-urlencoded\r\n",
-        &form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", client),
-            ("code", code),
-            ("code_verifier", verifier),
-            ("redirect_uri", REDIRECT),
-            ("resource", RESOURCE),
-        ]),
+        &form(&fields),
     )
+}
+
+#[test]
+fn filesystem_root_keeps_private_state_out_of_workspace_tools() {
+    use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().join(".yesko-web-private");
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    yesko_auth::private_paths::atomic_write_private(
+        &state.join("web-client-secrets.json"),
+        br#"{"a":{"secret":"fixture-client-secret","expires_at":0}}"#,
+    )
+    .unwrap();
+    fs::write(state.join("internal.txt"), "visible-test-marker").unwrap();
+    fs::write(fixture.path().join("public.txt"), "visible-test-marker").unwrap();
+
+    let (_running, addr) = start(Path::new("/"), &state);
+    let issued_code = code(&approve(addr, &state, &authorize("root", "a"), "--allow"));
+    assert_eq!(token(addr, &issued_code, "a", VERIFIER).status, 400);
+    assert_eq!(
+        token_with_secret(addr, &issued_code, "a", VERIFIER, Some("incorrect")).status,
+        400
+    );
+    let token = token_with_secret(
+        addr,
+        &issued_code,
+        "a",
+        VERIFIER,
+        Some("fixture-client-secret"),
+    );
+    assert_eq!(token.status, 200);
+    let token = token.json();
+    let access = token["access_token"].as_str().unwrap();
+    let initialized = mcp(addr, access, None, init());
+    let sid = initialized.header("mcp-session-id").unwrap();
+    assert_eq!(
+        mcp(
+            addr,
+            access,
+            Some(sid),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .status,
+        202
+    );
+    let call = |id, name, args| {
+        mcp(
+            addr,
+            access,
+            Some(sid),
+            rpc(id, "tools/call", json!({"name": name, "arguments": args})),
+        )
+        .json()["result"]
+            .clone()
+    };
+    let payload = |result: Value| -> Value {
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(
+        call(2, "read_file", json!({"path": state.join("internal.txt")}))["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            3,
+            "search_start",
+            json!({"directory": state, "pattern":"visible-test-marker"})
+        )["isError"],
+        true
+    );
+    assert_ne!(
+        call(
+            4,
+            "write_file",
+            json!({"path": fixture.path().join("written.txt"), "content":"test"})
+        )["isError"],
+        true
+    );
+    assert_eq!(
+        payload(call(
+            5,
+            "read_file",
+            json!({"path": fixture.path().join("written.txt")})
+        ))["content"],
+        "test"
+    );
+    assert!(state.join("backups").is_dir());
+    let started = payload(call(
+        6,
+        "search_start",
+        json!({"directory":fixture.path(),"pattern":"visible-test-marker","fileGlob":"**/*"}),
+    ));
+    let limit = Instant::now() + Duration::from_secs(3);
+    for index in 7.. {
+        let found = payload(call(index, "search_results", json!({"id":started["id"]})));
+        if found["running"] == false {
+            let matches = found["results"].as_array().unwrap();
+            assert_eq!(matches.len(), 1, "{found}");
+            assert!(matches[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/public.txt"));
+            break;
+        }
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 fn mcp(addr: SocketAddr, token: &str, sid: Option<&str>, body: Value) -> Response {
     let headers=format!("Authorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{}",sid.map(|v|format!("Mcp-Session-Id: {v}\r\nMCP-Protocol-Version: 2025-03-26\r\n")).unwrap_or_default());

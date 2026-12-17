@@ -57,6 +57,9 @@ pub(crate) fn capability(name: &str) -> Option<Capability> {
 
 pub(crate) fn is_secret_path(path: &Path) -> bool {
     // Sensitive names are denied in workspace tools, including listings.
+    if yesko_exec::workspace_policy::is_private_web_state(path) {
+        return true;
+    }
     let mut previous = String::new();
     let mut previous2 = String::new();
     for component in path.components() {
@@ -80,6 +83,7 @@ pub(crate) fn is_secret_path(path: &Path) -> bool {
                 | ".env"
                 | ".envrc"
                 | "auth.json"
+                | "oauth-state.json"
                 | "token.txt"
                 | "id_rsa"
                 | "id_ecdsa"

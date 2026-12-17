@@ -97,7 +97,13 @@ pub fn admit_mcp_root(root: &Path) -> Result<PathBuf, &'static str> {
 }
 
 pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
-    let root = admit_mcp_root(&cfg.root)?;
+    if !cfg.root.is_absolute()
+        || !cfg.root.is_dir()
+        || cfg.root.canonicalize().ok().as_ref() != Some(&cfg.root)
+    {
+        return Err("Web root must be an existing canonical absolute directory");
+    }
+    let root = cfg.root.clone();
     let session = SessionBinding::local(&root, &WEB_TOOL_IDS)?;
     let mut reg = Registry::new();
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;

@@ -1,4 +1,4 @@
-//! Durable, bounded backups outside the workspace and search state.
+//! Durable, bounded backups in private state, separate from search state.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -54,7 +54,11 @@ impl BackupStore {
     fn lock(&self) -> io::Result<(File, File)> {
         if !self.dir.is_absolute()
             || self.dir.components().any(|c| c == Component::ParentDir)
-            || overlaps(&self.dir, &self.workspace)
+            || (overlaps(&self.dir, &self.workspace)
+                && !yesko_exec::workspace_policy::state_can_be_inside_root(
+                    &self.workspace,
+                    &self.dir,
+                ))
             || (!self.search_state.as_os_str().is_empty()
                 && overlaps(&self.dir, &self.search_state))
             || self

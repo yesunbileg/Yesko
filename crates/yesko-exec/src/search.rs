@@ -337,10 +337,17 @@ fn match_page(kind: SearchKind, data: &[u8], offset: usize, limit: usize) -> (us
     (total, page)
 }
 fn args(q: &SearchRequest) -> Vec<std::ffi::OsString> {
-    let mut a: Vec<_> = ["--hidden", "--no-messages", "--max-filesize", "2M"]
-        .into_iter()
-        .map(std::ffi::OsString::from)
-        .collect();
+    use crate::workspace_policy::PRIVATE_WEB_STATE;
+    let mut a: Vec<_> = [
+        "--no-config",
+        "--hidden",
+        "--no-messages",
+        "--max-filesize",
+        "2M",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
     if q.ignore_case {
         a.push("-i".into());
     }
@@ -350,23 +357,28 @@ fn args(q: &SearchRequest) -> Vec<std::ffi::OsString> {
     if let Some(glob) = &q.file_glob {
         a.extend(["--glob".into(), glob.into()]);
     }
-    match q.search_type {
-        SearchKind::Files => {
-            a.extend([
-                "--files".into(),
-                "--glob".into(),
-                format!("*{}*", q.pattern).into(),
-            ]);
-        }
-        SearchKind::Content => {
-            a.extend([
-                "--json".into(),
-                "--max-count".into(),
-                "1000".into(),
-                "--".into(),
-                q.pattern.as_str().into(),
-            ]);
-        }
+    if q.search_type == SearchKind::Files {
+        a.extend([
+            "--files".into(),
+            "--glob".into(),
+            format!("*{}*", q.pattern).into(),
+        ]);
+    } else {
+        a.extend(["--json".into(), "--max-count".into(), "1000".into()]);
+    }
+    // Keep exclusions after caller-supplied globs so a broad include cannot
+    // reintroduce the issuer's files.
+    a.extend([
+        "--glob".into(),
+        format!("!{PRIVATE_WEB_STATE}").into(),
+        "--glob".into(),
+        format!("!**/{PRIVATE_WEB_STATE}/**").into(),
+        "--glob".into(),
+        "!oauth-state.json".into(),
+        "--".into(),
+    ]);
+    if q.search_type == SearchKind::Content {
+        a.push(q.pattern.as_str().into());
     }
     a.push(q.directory.as_os_str().into());
     a
@@ -501,6 +513,7 @@ impl SearchStore {
     }
     fn scoped(&self, p: &Path, allowed: &[PathBuf]) -> bool {
         if !p.starts_with(&self.root)
+            || crate::workspace_policy::is_private_web_state(p)
             || !allowed.iter().any(|a| p.starts_with(a))
             || p.components().any(|c| c == std::path::Component::ParentDir)
         {
@@ -612,7 +625,9 @@ impl SearchStore {
             q.directory = self.root.join(q.directory);
         }
         q.directory = q.directory.canonicalize()?;
-        if !q.directory.starts_with(&self.root) {
+        if !q.directory.starts_with(&self.root)
+            || crate::workspace_policy::is_private_web_state(&q.directory)
+        {
             return Err(rejected("Outside desktop root"));
         }
         if !self
@@ -796,6 +811,7 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
         if q.directory != m.directory
             || q.search_type != m.search_type
             || q.directory.canonicalize()? != q.directory
+            || crate::workspace_policy::is_private_web_state(&q.directory)
         {
             return Err(invalid("Worker request differs from metadata"));
         }

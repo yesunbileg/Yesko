@@ -74,7 +74,8 @@ impl AsyncSearch {
                 .state
                 .components()
                 .any(|part| part == Component::ParentDir)
-            || self.state.starts_with(&self.root)
+            || (self.state.starts_with(&self.root)
+                && !yesko_exec::workspace_policy::state_can_be_inside_root(&self.root, &self.state))
             || self.root.starts_with(&self.state)
         {
             return Err(io::Error::other(

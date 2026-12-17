@@ -1,6 +1,6 @@
 //! Explicitly opt-in loopback-only web host. External HTTPS transport and
 //! client interoperability require separate acceptance; this binary never
-//! starts or configures a tunnel or reads a production credential.
+//! starts or configures a tunnel.
 use std::{
     env,
     io::{self, Write},
@@ -136,5 +136,5 @@ fn run() -> Result<(), String> {
     }
 }
 fn usage() -> String {
-    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope yesko:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nStatic public PKCE clients only; no refresh or dynamic registration. External TLS/tunnel routing is not configured by this binary.".into()
+    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope yesko:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nStatic PKCE clients only. When using --root /, name the private state directory .yesko-web-private. External TLS/tunnel routing is configured separately.".into()
 }

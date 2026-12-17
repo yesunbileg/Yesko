@@ -1,4 +1,4 @@
-//! Static public PKCE clients; local owner approval only. No network endpoint
+//! Static PKCE clients; local owner approval only. No network endpoint
 //! can make a consent decision. The owner reviews the exact request in a
 //! private state directory and explicitly permits or denies its random ID.
 use super::{clock, failure, response, Gateway, HttpResponse, OAuthRequest};
@@ -29,6 +29,14 @@ const MAX_PRIVATE: usize = 65536;
 const MAX_FORM: usize = 8192;
 const PENDING_FILE: &str = "web-pending.json";
 const DECISION_FILE: &str = "web-decision.json";
+const CLIENT_SECRETS_FILE: &str = "web-client-secrets.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientSecret {
+    secret: String,
+    expires_at: u64,
+}
 fn consent_lock(dir: &Path) -> io::Result<File> {
     let f = open_private_file(
         &dir.join("web-consent.lock"),
@@ -175,6 +183,7 @@ pub(super) struct OAuthRoutes {
     dir: PathBuf,
     _lock: File,
     issuer_url: String,
+    client_expirations: BTreeMap<String, u64>,
     pending: Mutex<Vec<Pending>>,
     limiter: OAuthAdmission,
 }
@@ -186,10 +195,16 @@ impl OAuthRoutes {
         scope: &str,
         clients: &[(String, String)],
         caps: &[Capability],
+        client_expirations: BTreeMap<String, u64>,
     ) -> Result<Self, &'static str> {
-        safe_dir(&dir)
-            .map_err(|_| "state directory must be existing canonical private directory")?;
-        if dir.starts_with(root) || root.starts_with(&dir) {
+        if root.starts_with(&dir)
+            || (dir.starts_with(root)
+                && !(yesko_exec::workspace_policy::state_can_be_inside_root(root, &dir)
+                    && dir.file_name()
+                        == Some(std::ffi::OsStr::new(
+                            yesko_exec::workspace_policy::PRIVATE_WEB_STATE,
+                        ))))
+        {
             return Err("issuer state and workspace must be disjoint");
         }
         let lock = open_private_file(
@@ -218,7 +233,10 @@ impl OAuthRoutes {
         let m = fs::metadata(root).map_err(|_| "workspace unavailable")?;
         // Persistent tokens must not silently acquire a different workspace,
         // capability set, client allowlist or redirect after a restart.
-        let binding = json!({"version":1,"resource":resource,"scope":scope,"root":root,"root_dev":m.dev(),"root_ino":m.ino(),"clients":clients,"capabilities":caps.iter().map(Capability::id).collect::<Vec<_>>()});
+        let mut binding = json!({"version":1,"resource":resource,"scope":scope,"root":root,"root_dev":m.dev(),"root_ino":m.ino(),"clients":clients,"capabilities":caps.iter().map(Capability::id).collect::<Vec<_>>()});
+        if !client_expirations.is_empty() {
+            binding["client_expirations"] = json!(client_expirations);
+        }
         match read::<Value>(&dir, "web-binding.json").map_err(|_| "invalid issuer binding")? {
             Some(old) if old != binding => {
                 return Err("issuer binding changed; choose new private state")
@@ -250,9 +268,15 @@ impl OAuthRoutes {
             dir,
             _lock: lock,
             issuer_url,
+            client_expirations,
             pending: Mutex::new(Vec::new()),
             limiter: OAuthAdmission::new(limit(1), limit(40), limit(40), limit(40)),
         })
+    }
+    fn client_is_current(&self, client: &str, now: u64) -> bool {
+        self.client_expirations
+            .get(client)
+            .is_none_or(|&expires| expires == 0 || now < expires)
     }
     fn sync_pending(&self, p: &[Pending]) -> io::Result<()> {
         write(
@@ -397,9 +421,14 @@ impl OAuthRoutes {
             ("GET", "/.well-known/oauth-authorization-server")
                 if query.is_none() && data.is_empty() =>
             {
+                let methods = if self.client_expirations.is_empty() {
+                    &["none"][..]
+                } else {
+                    &["none", "client_secret_post"][..]
+                };
                 json_response(
                     200,
-                    json!({"issuer":self.issuer_url,"authorization_endpoint":format!("{}/authorize",self.issuer_url),"token_endpoint":format!("{}/token",self.issuer_url),"revocation_endpoint":format!("{}/revoke",self.issuer_url),"response_types_supported":["code"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["none"],"revocation_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"],"scopes_supported":[g.oauth_scope],"authorization_response_iss_parameter_supported":true}),
+                    json!({"issuer":self.issuer_url,"authorization_endpoint":format!("{}/authorize",self.issuer_url),"token_endpoint":format!("{}/token",self.issuer_url),"revocation_endpoint":format!("{}/revoke",self.issuer_url),"response_types_supported":["code"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":methods,"revocation_endpoint_auth_methods_supported":methods,"code_challenge_methods_supported":["S256"],"scopes_supported":[g.oauth_scope],"authorization_response_iss_parameter_supported":true}),
                 )
             }
             ("GET", "/authorize") if data.is_empty() => {
@@ -437,6 +466,7 @@ impl OAuthRoutes {
                     return failure(400, "invalid_request");
                 };
                 if !g.allowed(client)
+                    || !self.client_is_current(client, t)
                     || state.len() > 512
                     || challenge.len() != 43
                     || !challenge
@@ -485,20 +515,26 @@ impl OAuthRoutes {
                 let Some(f) = form(data) else {
                     return failure(400, "invalid_request");
                 };
-                let Some(client) = field(&f, "client_id").filter(|s| g.allowed(s)) else {
+                let Some(client) =
+                    field(&f, "client_id").filter(|s| g.allowed(s) && self.client_is_current(s, t))
+                else {
                     return failure(400, "invalid_client");
                 };
+                let secret = field(&f, "client_secret");
                 let Ok(mut o) = g.issuer.lock() else {
                     return failure(503, "temporarily_unavailable");
                 };
                 if path == "/revoke" {
-                    if !only(&f, &["client_id", "token", "token_type_hint"]) {
+                    if !only(
+                        &f,
+                        &["client_id", "client_secret", "token", "token_type_hint"],
+                    ) {
                         return failure(400, "invalid_request");
                     }
                     let Some(token) = field(&f, "token") else {
                         return failure(400, "invalid_request");
                     };
-                    return match o.revoke(client, None, token, t) {
+                    return match o.revoke(client, secret, token, t) {
                         Ok(()) => harden(response(200, Bytes::new())),
                         Err(e) => oauth_error(e),
                     };
@@ -511,6 +547,7 @@ impl OAuthRoutes {
                     &[
                         "grant_type",
                         "client_id",
+                        "client_secret",
                         "code",
                         "code_verifier",
                         "redirect_uri",
@@ -529,7 +566,7 @@ impl OAuthRoutes {
                 };
                 match o.exchange_code_access_only(
                     client,
-                    None,
+                    secret,
                     code,
                     verifier,
                     redirect,
@@ -635,7 +672,7 @@ fn only(f: &HashMap<String, String>, keys: &[&str]) -> bool {
     f.keys().all(|k| keys.contains(&k.as_str()))
 }
 
-/// Explicit owner-selected static public clients. No dynamic registration,
+/// Explicit owner-selected static clients. No dynamic registration,
 /// refresh grants, or implicit consent. The same OAuth instance serves every route.
 pub struct WebConfig {
     pub resource: String,
@@ -681,6 +718,20 @@ impl Gateway {
         if !super::valid_capabilities(&cfg.capabilities) {
             return Err("invalid tool capabilities");
         }
+        safe_dir(&cfg.state_dir)
+            .map_err(|_| "state directory must be existing canonical private directory")?;
+        let mut secrets =
+            read::<BTreeMap<String, ClientSecret>>(&cfg.state_dir, CLIENT_SECRETS_FILE)
+                .map_err(|_| "invalid private OAuth client secrets")?
+                .unwrap_or_default();
+        if secrets.iter().any(|(id, client)| {
+            !ids.contains(id)
+                || client.secret.is_empty()
+                || client.secret.len() > 1024
+                || client.secret.chars().any(char::is_control)
+        }) {
+            return Err("invalid private OAuth client secrets");
+        }
         let pinned = crate::session_core::RootIdentity::pin(&cfg.root)?;
         let routes = OAuthRoutes::open(
             cfg.state_dir,
@@ -689,6 +740,10 @@ impl Gateway {
             &cfg.scope,
             &cfg.clients,
             &cfg.capabilities,
+            secrets
+                .iter()
+                .map(|(id, client)| (id.clone(), client.expires_at))
+                .collect(),
         )?;
         let oauth_cfg = Config::new(
             &cfg.resource,
@@ -706,11 +761,16 @@ impl Gateway {
         )
         .map_err(|_| "cannot open private issuer")?;
         for (id, redirect) in &cfg.clients {
+            let secret = secrets.remove(id).map(|client| client.secret);
             let client = Client {
                 client_id: id.clone(),
-                client_secret: None,
                 redirect_uris: vec![redirect.clone()],
-                token_endpoint_auth_method: AuthMethod::None,
+                token_endpoint_auth_method: if secret.is_some() {
+                    AuthMethod::ClientSecretPost
+                } else {
+                    AuthMethod::None
+                },
+                client_secret: secret,
                 grant_types: vec!["authorization_code".into()],
                 extra: BTreeMap::new(),
             };
