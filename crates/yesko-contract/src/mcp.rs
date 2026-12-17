@@ -1,4 +1,4 @@
-//! UD tool argument contracts and bounded JSON-RPC stdio line helpers.
+//! Web tool argument contracts and bounded JSON-RPC stdio line helpers.
 use crate::{invalid, normalize, unsupported, Fault};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 pub fn tools() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
     TOOLS.get_or_init(|| {
-        serde_json::from_str(include_str!("../schemas/ud.json")).expect("embedded UD schema")
+        serde_json::from_str(include_str!("../schemas/web.json")).expect("embedded Web schema")
     })
 }
 

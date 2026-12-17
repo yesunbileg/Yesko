@@ -3,7 +3,7 @@ use crate::privileged::{Denial, Policy, Seat};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-pub const OWNED_TAG: &str = "omnimcp-owned";
+pub const OWNED_TAG: &str = "yesko-owned";
 pub const MARK_COLOR: &str = "rgb(ff5555)";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,7 +54,7 @@ impl TrustState {
         marking.then(|| Marking::Window {
             address: address.into(),
             tag: OWNED_TAG,
-            notice: format!("OmniMCP opened {label}").trim_end().into(),
+            notice: format!("Yesko opened {label}").trim_end().into(),
         })
     }
     pub fn init_marking(marking: bool) -> Option<Marking> {
@@ -82,7 +82,7 @@ impl TrustState {
         }
         self.notify_ts = Some(now);
         Some(Marking::Capture {
-            notice: "OmniMCP: agent captured the screen",
+            notice: "Yesko: agent captured the screen",
         })
     }
 }

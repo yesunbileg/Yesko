@@ -16,6 +16,7 @@ import time
 REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_catalog", "web_e2e", "security")
 BINS = ("Yesko", "yesko-mcp", "yesko-image-worker", "yesko-search-worker")
 WEB_BIN = "yesko-web"
+WEB_BINS = (WEB_BIN, "yesko-native-worker")
 PROFILES = ("debug", "release")
 SOURCE_FILES = frozenset({
     "Cargo.toml", "Cargo.lock", "README.md", "AUDIT.md", ".gitignore",
@@ -81,7 +82,7 @@ def build_executables(repo, target, profile, include_web):
     """Require Cargo artifact receipts for every requested bin, not stale files."""
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2")
     packages = {"yesko-cli", "yesko-exec", "yesko-mcp", "yesko-platform"}
-    names = BINS + ((WEB_BIN,) if include_web else ())
+    names = BINS + (WEB_BINS if include_web else ())
     if include_web:
         meta = json.loads(command(["/usr/bin/cargo", "metadata", "--offline", "--locked",
                                    "--no-deps", "--format-version", "1"], repo, env, 15))
@@ -176,7 +177,7 @@ def unpack(archive, dest):
         sources = {k: v for k, v in files.items() if k.startswith("source/")}
         bins = set(files) - set(sources)
         base = {"bin/" + n for n in BINS}
-        if not sources or bins not in (base, base | {"bin/" + WEB_BIN}):
+        if not sources or bins not in (base, base | {"bin/" + n for n in WEB_BINS}):
             raise ValueError("invalid inventory")
         if manifest.get("build_profile") not in PROFILES:
             raise ValueError("invalid build profile")
@@ -372,7 +373,7 @@ def readiness(manifest, expected, directory):
     blockers = []
     if manifest.get("build_profile") != "release":
         blockers.append("release_profile")
-    if "bin/" + WEB_BIN not in manifest["files"]:
+    if any("bin/" + name not in manifest["files"] for name in WEB_BINS):
         blockers.append("web_executable")
     for gate in REQUIRED:
         try:

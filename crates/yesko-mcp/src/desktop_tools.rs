@@ -7,7 +7,7 @@ use yesko_contract::mcp::text_result;
 use yesko_platform::{
     hyprland::{process_birth, CommandRunner, Hyprland, WindowAction, WindowRefs},
     image_preview::Decoder,
-    screenshot::{linux::Grim, Error as CaptureError, Rect, UdCapture, UdTarget},
+    screenshot::{linux::Grim, Error as CaptureError, Rect, ScreenshotCapture, ScreenshotTarget},
 };
 
 pub(crate) const LOCAL_TOOL_IDS: [&str; 3] =
@@ -33,17 +33,17 @@ enum CaptureTarget {
     },
 }
 
-fn capture_target(args: &Value) -> Result<UdTarget, ToolFailure> {
+fn capture_target(args: &Value) -> Result<ScreenshotTarget, ToolFailure> {
     let args: CaptureArgs = parse(args)?;
     match args.target {
-        CaptureTarget::Output { name } => Ok(UdTarget::Output(name)),
+        CaptureTarget::Output { name } => Ok(ScreenshotTarget::Output(name)),
         CaptureTarget::Region {
             x,
             y,
             width,
             height,
         } => Rect::new(x, y, width, height)
-            .map(UdTarget::Region)
+            .map(ScreenshotTarget::Region)
             .map_err(|_| ToolFailure::InvalidArguments),
     }
 }
@@ -65,7 +65,7 @@ pub(crate) fn register_screenshot(
     reg: &mut Registry,
     worker: Option<PathBuf>,
 ) -> Result<(), &'static str> {
-    let capture = UdCapture::new(Grim::ud());
+    let capture = ScreenshotCapture::new(Grim::screenshot());
     let decoder = worker.as_deref().map(Decoder::new);
     reg.register(Tool::new(
         json!({

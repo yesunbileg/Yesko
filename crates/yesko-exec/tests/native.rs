@@ -495,10 +495,10 @@ fn ledger_v1_long_and_v2_interactive_coexist_without_dedup() {
     assert_ne!(a, long);
     assert!(fs::read_to_string(t.0.join(format!("{a}.job")))
         .unwrap()
-        .starts_with("ud-job-v2\n"));
+        .starts_with("yesko-job-v2\n"));
     assert!(fs::read_to_string(t.0.join(format!("{long}.job")))
         .unwrap()
-        .starts_with("ud-job-v1\n"));
+        .starts_with("yesko-job-v1\n"));
     assert_eq!(s.reserve(&"0".repeat(64), None).unwrap().job.id, long);
     drop(s);
     let mut s = reopen_supervisor(&t.0);

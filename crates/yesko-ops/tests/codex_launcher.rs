@@ -16,7 +16,7 @@ impl Fixture {
     fn new() -> Self {
         loop {
             let dir = std::env::temp_dir().join(format!(
-                "ud-codex-launcher-{}-{}",
+                "yesko-codex-launcher-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
@@ -55,7 +55,7 @@ impl Drop for Fixture {
 fn assert_missing(output: Output) {
     assert_eq!(output.status.code(), Some(127));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("OmniMCP plugin:"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Yesko Local plugin:"));
 }
 
 #[test]
@@ -63,12 +63,12 @@ fn explicit_override_preserves_argv_environment_stdio_and_exit() {
     let f = Fixture::new();
     let runtime = f.script(
         "runtime with spaces",
-        "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\" \"$OMNIMCP_PROFILE\" \"$WAYLAND_DISPLAY\" \"$HYPRLAND_INSTANCE_SIGNATURE\" \"$XDG_RUNTIME_DIR\" \"$DBUS_SESSION_BUS_ADDRESS\"\nIFS= read -r line\nprintf '%s\\n' \"$line\"\nprintf 'fixture stderr\\n' >&2\nexit 23\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\" \"$YESKO_PROFILE\" \"$WAYLAND_DISPLAY\" \"$HYPRLAND_INSTANCE_SIGNATURE\" \"$XDG_RUNTIME_DIR\" \"$DBUS_SESSION_BUS_ADDRESS\"\nIFS= read -r line\nprintf '%s\\n' \"$line\"\nprintf 'fixture stderr\\n' >&2\nexit 23\n",
     );
     let mut child = f
         .command()
-        .env("OMNIMCP_BIN", runtime)
-        .env("OMNIMCP_PROFILE", "legacy")
+        .env("YESKO_MCP_BIN", runtime)
+        .env("YESKO_PROFILE", "legacy")
         .env("WAYLAND_DISPLAY", "wayland-test")
         .env("HYPRLAND_INSTANCE_SIGNATURE", "test-signature")
         .env("XDG_RUNTIME_DIR", "/synthetic/runtime")
@@ -92,21 +92,22 @@ fn explicit_override_preserves_argv_environment_stdio_and_exit() {
 }
 
 #[test]
-fn uppercase_runtime_has_priority_over_lowercase() {
+fn selects_only_the_mcp_runtime_on_path() {
     let f = Fixture::new();
-    f.script("OmniMCP", "#!/bin/sh\nprintf 'upper'\n");
-    f.script("omnimcp", "#!/bin/sh\nprintf 'lower'\n");
+    f.script("Yesko", "#!/bin/sh\nprintf 'cli'\n");
+    assert_missing(f.command().output().unwrap());
+    f.script("yesko-mcp", "#!/bin/sh\nprintf 'mcp'\n");
     let output = f.command().output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"upper");
+    assert_eq!(output.stdout, b"mcp");
 }
 
 #[test]
 fn skips_self_symlink_and_finds_later_same_name() {
     let f = Fixture::new();
-    symlink(LAUNCHER, f.path("OmniMCP")).unwrap();
+    symlink(LAUNCHER, f.path("yesko-mcp")).unwrap();
     fs::create_dir(f.path("next")).unwrap();
-    f.script("next/OmniMCP", "#!/bin/sh\nprintf 'later'\n");
+    f.script("next/yesko-mcp", "#!/bin/sh\nprintf 'later'\n");
     let path = std::env::join_paths([&f.0, &f.path("next")]).unwrap();
     let output = f.command().env("PATH", path).output().unwrap();
     assert!(output.status.success());
@@ -114,39 +115,40 @@ fn skips_self_symlink_and_finds_later_same_name() {
 }
 
 #[test]
-fn skips_non_executable_and_directory_then_uses_lowercase() {
+fn skips_non_executable_and_directory_then_uses_next_mcp_binary() {
     let f = Fixture::new();
-    fs::create_dir(f.path("OmniMCP")).unwrap();
+    fs::create_dir(f.path("yesko-mcp")).unwrap();
     fs::create_dir(f.path("next")).unwrap();
-    fs::write(f.path("next/OmniMCP"), "not executable").unwrap();
-    f.script("omnimcp", "#!/bin/sh\nprintf 'lower'\n");
-    let path = std::env::join_paths([&f.0, &f.path("next")]).unwrap();
+    fs::write(f.path("next/yesko-mcp"), "not executable").unwrap();
+    fs::create_dir(f.path("last")).unwrap();
+    f.script("last/yesko-mcp", "#!/bin/sh\nprintf 'last'\n");
+    let path = std::env::join_paths([&f.0, &f.path("next"), &f.path("last")]).unwrap();
     let output = f.command().env("PATH", path).output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"lower");
+    assert_eq!(output.stdout, b"last");
 }
 
 #[test]
 fn invalid_explicit_override_does_not_fall_back() {
     let f = Fixture::new();
-    f.script("OmniMCP", "#!/bin/sh\nprintf 'unexpected'\n");
+    f.script("yesko-mcp", "#!/bin/sh\nprintf 'unexpected'\n");
     assert_missing(
         f.command()
-            .env("OMNIMCP_BIN", f.path("missing"))
+            .env("YESKO_MCP_BIN", f.path("missing"))
             .output()
             .unwrap(),
     );
-    assert_missing(f.command().env("OMNIMCP_BIN", LAUNCHER).output().unwrap());
+    assert_missing(f.command().env("YESKO_MCP_BIN", LAUNCHER).output().unwrap());
 }
 
 #[test]
 fn empty_override_falls_back_but_empty_path_without_runtime_fails() {
     let f = Fixture::new();
     assert_missing(f.command().output().unwrap());
-    f.script("omnimcp", "#!/bin/sh\nprintf 'lower'\n");
-    let output = f.command().env("OMNIMCP_BIN", "").output().unwrap();
+    f.script("yesko-mcp", "#!/bin/sh\nprintf 'mcp'\n");
+    let output = f.command().env("YESKO_MCP_BIN", "").output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"lower");
+    assert_eq!(output.stdout, b"mcp");
 }
 
 #[test]
@@ -155,7 +157,7 @@ fn relative_override_is_resolved_from_working_directory() {
     f.script("runtime", "#!/bin/sh\nprintf 'relative'\n");
     let output = f
         .command()
-        .env("OMNIMCP_BIN", Path::new("runtime"))
+        .env("YESKO_MCP_BIN", Path::new("runtime"))
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -165,18 +167,19 @@ fn relative_override_is_resolved_from_working_directory() {
 #[test]
 fn skips_hardlink_and_byte_identical_copy_in_path() {
     let f = Fixture::new();
-    fs::hard_link(LAUNCHER, f.path("OmniMCP")).unwrap_or_else(|_| {
+    fs::hard_link(LAUNCHER, f.path("yesko-mcp")).unwrap_or_else(|_| {
         // The fixture and Cargo target may be on different filesystems.
         // A symlink still exercises the inode path in that environment.
-        symlink(LAUNCHER, f.path("OmniMCP")).unwrap();
+        symlink(LAUNCHER, f.path("yesko-mcp")).unwrap();
     });
     fs::create_dir(f.path("next")).unwrap();
-    fs::copy(LAUNCHER, f.path("next/OmniMCP")).unwrap();
-    f.script("omnimcp", "#!/bin/sh\nprintf 'lower'\n");
-    let path = std::env::join_paths([&f.0, &f.path("next")]).unwrap();
+    fs::copy(LAUNCHER, f.path("next/yesko-mcp")).unwrap();
+    fs::create_dir(f.path("last")).unwrap();
+    f.script("last/yesko-mcp", "#!/bin/sh\nprintf 'last'\n");
+    let path = std::env::join_paths([&f.0, &f.path("next"), &f.path("last")]).unwrap();
     let output = f.command().env("PATH", path).output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"lower");
+    assert_eq!(output.stdout, b"last");
 }
 
 #[test]
@@ -184,6 +187,6 @@ fn rejects_explicit_byte_identical_copy_without_fallback() {
     let f = Fixture::new();
     let copy = f.path("copy");
     fs::copy(LAUNCHER, &copy).unwrap();
-    f.script("OmniMCP", "#!/bin/sh\nprintf 'unexpected'\n");
-    assert_missing(f.command().env("OMNIMCP_BIN", copy).output().unwrap());
+    f.script("yesko-mcp", "#!/bin/sh\nprintf 'unexpected'\n");
+    assert_missing(f.command().env("YESKO_MCP_BIN", copy).output().unwrap());
 }

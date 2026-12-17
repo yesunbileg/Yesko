@@ -541,6 +541,8 @@ fn launch_job(
         .arg(command)
         .args(args)
         .current_dir(cwd)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| crate::command::allowed_env(key)))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe; no locks or allocation before exec.

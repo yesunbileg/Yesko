@@ -1,4 +1,4 @@
-//! Rust candidate for UD image preview and OmniMCP screenshot dimensions.
+//! Verified image previews and screenshot dimensions.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use std::{

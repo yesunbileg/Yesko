@@ -193,7 +193,7 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
         return frame;
     }
     let body = h.saturating_sub(2);
-    line(&mut frame, "UNIVERSAL DEVELOPER / LOCAL CONTROL ROOM", w, h);
+    line(&mut frame, "YESKO LOCAL", w, h);
     line(
         &mut frame,
         &format!(

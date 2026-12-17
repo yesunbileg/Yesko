@@ -14,7 +14,7 @@ impl Mode {
             "" | "auto" | "automatic" => Ok(Self::Automatic),
             "0" | "off" | "false" | "no" => Ok(Self::Off),
             "1" | "on" | "true" | "yes" | "always" => Ok(Self::Guarantee),
-            _ => Err(PolicyError("malformed OMNIMCP_BACKGROUND")),
+            _ => Err(PolicyError("malformed YESKO_BACKGROUND")),
         }
     }
     pub fn decide(self, active: bool, explicit: Option<bool>) -> Result<bool, PolicyError> {
@@ -40,7 +40,7 @@ fn positive_id(raw: &str) -> Option<i32> {
     raw.parse::<i32>().ok().filter(|n| *n > 0)
 }
 pub fn selectors(raw: &str) -> Result<Vec<String>, PolicyError> {
-    let invalid = PolicyError("malformed OMNIMCP_AGENT_WORKSPACES");
+    let invalid = PolicyError("malformed YESKO_AGENT_WORKSPACES");
     let mut out = Vec::new();
     for part in raw.split(',').map(str::trim) {
         if let Some(name) = part.strip_prefix("name:") {
@@ -79,12 +79,12 @@ pub fn selectors(raw: &str) -> Result<Vec<String>, PolicyError> {
 pub fn fill(raw: &str) -> Result<usize, PolicyError> {
     let raw = raw.trim();
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(PolicyError("invalid OMNIMCP_AGENT_FILL"));
+        return Err(PolicyError("invalid YESKO_AGENT_FILL"));
     }
     raw.parse::<usize>()
         .ok()
         .filter(|n| *n > 0)
-        .ok_or(PolicyError("invalid OMNIMCP_AGENT_FILL"))
+        .ok_or(PolicyError("invalid YESKO_AGENT_FILL"))
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
@@ -128,7 +128,7 @@ pub fn next_workspace(
                 && !c
                     .tags
                     .iter()
-                    .any(|t| t.trim_end_matches('*') == "omnimcp-owned")
+                    .any(|t| t.trim_end_matches('*') == "yesko-owned")
         }) {
             continue;
         }

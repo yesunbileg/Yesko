@@ -1,4 +1,4 @@
-//! Shared UD background search for local stdio and authenticated Web MCP.
+//! Background search for authenticated Yesko Web clients.
 use crate::dispatch::{CallContext, ToolFailure};
 use serde::Serialize;
 use serde_json::Value;
@@ -105,10 +105,7 @@ impl AsyncSearch {
             self.worker.clone(),
             Path::new("/usr/bin/rg").into(),
         )?;
-        let policy = std::env::var_os("UD_SHARED_POLICY_FILE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        Ok(store.with_policy_file(policy))
+        Ok(store.with_policy_file(yesko_exec::workspace_policy::configured_path()))
     }
 }
 

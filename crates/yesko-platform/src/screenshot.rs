@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-pub const UD_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const SCREENSHOT_MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,14 +260,14 @@ pub trait Backend {
     ) -> Result<Vec<u8>, Error>;
 }
 #[derive(Clone, Debug)]
-pub enum UdTarget {
+pub enum ScreenshotTarget {
     Output(String),
     Region(Rect),
 }
-/// UD legacy explicit target contract. Returned bytes need shared codec validation.
-pub fn capture_ud(
+/// Capture an explicit output or region. Returned bytes need codec validation.
+pub fn capture_screenshot(
     backend: &mut impl Backend,
-    target: &UdTarget,
+    target: &ScreenshotTarget,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, Error> {
     check_cancel(cancel)?;
@@ -275,12 +275,12 @@ pub fn capture_ud(
         .map(String::from)
         .to_vec();
     let expected = match target {
-        UdTarget::Output(name) => {
+        ScreenshotTarget::Output(name) => {
             selector(name)?;
             args.extend(["-o".into(), name.clone()]);
             None
         }
-        UdTarget::Region(r) => {
+        ScreenshotTarget::Region(r) => {
             if !(-32768..=32768).contains(&r.x)
                 || !(-32768..=32768).contains(&r.y)
                 || r.width > 8192
@@ -294,9 +294,9 @@ pub fn capture_ud(
         }
     };
     args.push("-".into());
-    let data = backend.grab(&args, UD_MAX_BYTES, cancel)?;
+    let data = backend.grab(&args, SCREENSHOT_MAX_BYTES, cancel)?;
     check_cancel(cancel)?;
-    if data.len() > UD_MAX_BYTES {
+    if data.len() > SCREENSHOT_MAX_BYTES {
         return Err(Error::Budget);
     }
     let (fmt, w, h) = image_size(&data)?;
@@ -620,16 +620,16 @@ pub fn capture_stable(
     Ok(last)
 }
 
-/// Shared single-capture gate for the UD endpoint. The caller supplies its existing
+/// Shared single-capture gate. The caller supplies its existing
 /// bounded codec validator; raw headers alone are not sufficient for MCP delivery.
-pub struct UdCapture<B>(std::sync::Mutex<B>);
-impl<B: Backend> UdCapture<B> {
+pub struct ScreenshotCapture<B>(std::sync::Mutex<B>);
+impl<B: Backend> ScreenshotCapture<B> {
     pub fn new(backend: B) -> Self {
         Self(std::sync::Mutex::new(backend))
     }
     pub fn capture<T>(
         &self,
-        target: &UdTarget,
+        target: &ScreenshotTarget,
         cancel: &AtomicBool,
         validate: impl FnOnce(Vec<u8>) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -638,7 +638,7 @@ impl<B: Backend> UdCapture<B> {
             std::sync::TryLockError::WouldBlock => Error::Busy,
             std::sync::TryLockError::Poisoned(_) => Error::Io,
         })?;
-        let bytes = capture_ud(&mut *backend, target, cancel)?;
+        let bytes = capture_screenshot(&mut *backend, target, cancel)?;
         let value = validate(bytes)?;
         check_cancel(cancel)?;
         Ok(value)
@@ -663,7 +663,7 @@ pub mod linux {
         timeout: Duration,
     }
     impl Grim {
-        pub fn ud() -> Self {
+        pub fn screenshot() -> Self {
             Self {
                 timeout: Duration::from_secs(5),
             }

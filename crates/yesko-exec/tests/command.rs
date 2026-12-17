@@ -3,7 +3,7 @@ use std::time::Duration;
 use yesko_exec::{run, Capture, CommandSpec, Outcome, OutputBudget, Profile};
 
 fn spec(args: &[&str]) -> CommandSpec {
-    let mut s = CommandSpec::new("/bin/sh", Profile::Ud);
+    let mut s = CommandSpec::new("/bin/sh", Profile::Workspace);
     s.args = args.iter().map(|x| (*x).into()).collect();
     s.timeout = Duration::from_secs(2);
     s
@@ -31,7 +31,7 @@ fn line_limit_drops_fragment_and_stays_truncated() {
 
 #[test]
 fn direct_arguments_and_separate_streams() {
-    let mut s = CommandSpec::new("/usr/bin/printf", Profile::Ud);
+    let mut s = CommandSpec::new("/usr/bin/printf", Profile::Workspace);
     s.args = vec!["%s".into(), "$(echo unsafe); *".into()];
     let r = run(&s, &AtomicBool::new(false)).unwrap();
     assert_eq!(r.stdout, b"$(echo unsafe); *");
@@ -109,10 +109,10 @@ fn live_cancel_and_root_escape() {
 
 #[test]
 fn capture_profiles() {
-    assert_eq!(Profile::Ud.capture(), Capture::Separate);
+    assert_eq!(Profile::Workspace.capture(), Capture::Separate);
     assert_eq!(Profile::Omni.capture(), Capture::Merged);
     assert!(run(
-        &CommandSpec::new("/no-such-t1-06-executable", Profile::Ud),
+        &CommandSpec::new("/no-such-t1-06-executable", Profile::Workspace),
         &AtomicBool::new(false)
     )
     .is_err());

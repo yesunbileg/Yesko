@@ -151,6 +151,20 @@ fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Com
             "list_searches",
             "--capability",
             "write_file",
+            "--capability",
+            "run_command",
+            "--capability",
+            "run_long_command",
+            "--capability",
+            "process_output",
+            "--capability",
+            "process_start",
+            "--capability",
+            "process_input",
+            "--capability",
+            "process_sessions",
+            "--capability",
+            "process_stop",
             "--loopback-only",
         ]);
     cmd
@@ -347,10 +361,11 @@ fn executable_full_oauth_lifecycle() {
     };
     let payload = |reply: Response| -> Value {
         assert_eq!(reply.status, 200);
+        let json = reply.json();
         serde_json::from_str(
-            reply.json()["result"]["content"][0]["text"]
+            json["result"]["content"][0]["text"]
                 .as_str()
-                .unwrap(),
+                .unwrap_or_else(|| panic!("missing tool payload: {json}")),
         )
         .unwrap()
     };
@@ -384,6 +399,88 @@ fn executable_full_oauth_lifecycle() {
         true
     );
     assert!(root.join("large.fixture").exists());
+    let ran = payload(call(
+        6,
+        "run_command",
+        json!({
+            "command": "/usr/bin/printf", "args": ["%s", "literal $HOME"]
+        }),
+    ));
+    assert_eq!(ran, json!({"code":0, "stdout":"literal $HOME"}));
+    assert_eq!(
+        call(
+            14,
+            "run_command",
+            json!({"command":"/usr/bin/printf","cwd":".."})
+        )
+        .json()["result"]["isError"],
+        true
+    );
+    let job_args = json!({
+        "command": "/usr/bin/printf", "args": ["%s", "job result"], "requestId": "lifecycle-job"
+    });
+    let job = payload(call(7, "run_long_command", job_args.clone()));
+    assert!(job["id"].as_str().unwrap().starts_with("yesko-p-"));
+    let job_replayed = payload(call(8, "run_long_command", job_args));
+    assert_eq!(job_replayed["id"], job["id"]);
+    assert_eq!(job_replayed["reused"], true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut job_request_id = 1000;
+    loop {
+        let output = payload(call(
+            job_request_id,
+            "process_output",
+            json!({"id":job["id"]}),
+        ));
+        job_request_id += 1;
+        if output["state"] == "completed" {
+            assert_eq!(output["output"], "job result");
+            assert_eq!(output["exitCode"], 0);
+            break;
+        }
+        assert!(Instant::now() < deadline, "job did not finish: {output}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let interactive = payload(call(10, "process_start", json!({"command":"/usr/bin/cat"})));
+    let process_args = json!({"id":interactive["id"]});
+    assert_eq!(interactive["running"], true);
+    assert_eq!(
+        payload(call(
+            11,
+            "process_input",
+            json!({
+                "id":interactive["id"], "input":"yesko interactive fixture"
+            })
+        ))["accepted"],
+        true
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let output = payload(call(job_request_id, "process_output", process_args.clone()));
+        job_request_id += 1;
+        if output["output"]
+            .as_str()
+            .unwrap()
+            .contains("yesko interactive fixture")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "process output did not arrive: {output}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sessions = payload(call(12, "process_sessions", json!({})));
+    assert!(sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == interactive["id"] && row["running"] == true));
+    assert_eq!(
+        payload(call(13, "process_stop", process_args))["stopped"],
+        true
+    );
     assert_eq!(
         call(20, "search_stop", json!({"id":"ud-s-0000000000000000"})).json()["result"]["isError"],
         true
@@ -394,7 +491,7 @@ fn executable_full_oauth_lifecycle() {
         json!({"directory":".","pattern":"lifecycle"}),
     ));
     let id = started["id"].as_str().unwrap();
-    assert!(id.starts_with("ud-s-"));
+    assert!(id.starts_with("yesko-s-"));
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut request_id = 22;
     let results = loop {
@@ -408,6 +505,20 @@ fn executable_full_oauth_lifecycle() {
     };
     assert_eq!(results["results"][0]["text"], "web lifecycle proof");
     assert_eq!(results["exitCode"], "0");
+    std::fs::write(
+        state.join("search/security-policy.json"),
+        json!({"allowedDirectories": [&root], "blockedCommands":["printf"]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            15,
+            "run_command",
+            json!({"command":"/usr/bin/printf", "args":["blocked"]})
+        )
+        .json()["result"]["isError"],
+        true
+    );
     assert_eq!(
         payload(call(request_id, "list_searches", json!({})))["searches"][0],
         json!({"id":id,"state":"succeeded","resultCount":1})

@@ -80,8 +80,15 @@ fn discovery_advertises_implemented_tools_and_search_contracts() {
             "list_files",
             "list_searches",
             "move_file",
+            "process_input",
+            "process_output",
+            "process_sessions",
+            "process_start",
+            "process_stop",
             "read_file",
             "read_multiple_files",
+            "run_command",
+            "run_long_command",
             "search_results",
             "search_start",
             "search_stop",
@@ -90,7 +97,7 @@ fn discovery_advertises_implemented_tools_and_search_contracts() {
             "write_file",
         ]
     );
-    for prohibited in ["run_command", "memory_status", "memory_ask"] {
+    for prohibited in ["machine_status", "memory_status", "memory_ask"] {
         assert!(!names.contains(&prohibited), "unexpected {prohibited}");
     }
     for name in [
@@ -709,7 +716,7 @@ fn background_search_retains_pages_across_registry_reopens() {
         json!({"directory":".","pattern":"needle"}),
     ));
     let id = started["id"].as_str().unwrap();
-    assert!(id.starts_with("ud-s-"));
+    assert!(id.starts_with("yesko-s-"));
     let deadline = Instant::now() + Duration::from_secs(5);
     let first = loop {
         let page = text_payload(&call("search_results", json!({"id":id,"limit":1})));
@@ -750,7 +757,7 @@ fn background_search_retains_pages_across_registry_reopens() {
     let incorrect_prefix = call("search_stop", json!({"id":"ud-p-0000000000000000"}));
     assert_eq!(
         incorrect_prefix["result"]["content"][0]["text"],
-        "Invalid session ID"
+        "Invalid tool arguments."
     );
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
     let unsafe_state = call("list_searches", json!({}));

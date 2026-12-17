@@ -11,7 +11,7 @@ pub fn token_path(home: &Path, node_env: Option<&str>, test_root: Option<&Path>)
         None
     };
     base.map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".local/state/universal-developer"))
+        .unwrap_or_else(|| home.join(".local/state/yesko"))
         .join("local-api-token")
 }
 fn valid(s: &str) -> bool {

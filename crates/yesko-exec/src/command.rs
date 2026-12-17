@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const UD_MAX_BYTES: usize = 32 * 1024;
+pub const WORKSPACE_MAX_BYTES: usize = 32 * 1024;
 pub const OMNI_MAX_BYTES: usize = 100_000;
 pub const OMNI_MAX_LINES: usize = 1_000;
 const GRACE: Duration = Duration::from_millis(1500);
@@ -100,19 +100,19 @@ pub enum Capture {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    Ud,
+    Workspace,
     Omni,
 }
 impl Profile {
     pub fn capture(self) -> Capture {
         match self {
-            Self::Ud => Capture::Separate,
+            Self::Workspace => Capture::Separate,
             Self::Omni => Capture::Merged,
         }
     }
     fn budget(self) -> OutputBudget {
         match self {
-            Self::Ud => OutputBudget::new(UD_MAX_BYTES, None),
+            Self::Workspace => OutputBudget::new(WORKSPACE_MAX_BYTES, None),
             Self::Omni => OutputBudget::new(OMNI_MAX_BYTES, Some(OMNI_MAX_LINES)),
         }
     }
@@ -136,7 +136,11 @@ impl CommandSpec {
             args: Vec::new(),
             cwd: None,
             root: None,
-            timeout: Duration::from_secs(if profile == Profile::Ud { 20 } else { 60 }),
+            timeout: Duration::from_secs(if profile == Profile::Workspace {
+                20
+            } else {
+                60
+            }),
             deadline: None,
             profile,
             accepted: vec![0],
@@ -239,7 +243,7 @@ fn cwd(spec: &CommandSpec) -> io::Result<PathBuf> {
     }
     Ok(resolved)
 }
-fn allowed_env(key: &OsStr) -> bool {
+pub(crate) fn allowed_env(key: &OsStr) -> bool {
     let Some(key) = key.to_str() else {
         return false;
     };

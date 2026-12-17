@@ -11,8 +11,8 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_PENDING: usize = 16;
 const WORKERS: usize = 4;
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-pub(crate) const WEB_INSTRUCTIONS: &str = "Use revision_cursor for stable directory pages and search_results for background matches. Use list_searches to recover retained IDs.";
-const LOCAL_INSTRUCTIONS: &str = "Use your client's built-in file, search and shell tools. Use desktop_snapshot for Hyprland window references.";
+pub(crate) const WEB_INSTRUCTIONS: &str = "Yesko Web. Use revision_cursor for stable directory pages, search_results for background matches, and process_output for background job output.";
+const LOCAL_INSTRUCTIONS: &str = "Yesko Local. Use your client's built-in file, search and shell tools. Use desktop_snapshot for Hyprland window references.";
 
 /// External workflow messages come from static backend errors, never raw input or exceptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +76,9 @@ impl CallContext {
     }
     pub(crate) fn cancel_flag(&self) -> &AtomicBool {
         &self.cancelled
+    }
+    pub(crate) fn shared_cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 }
 

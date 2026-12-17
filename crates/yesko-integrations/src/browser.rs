@@ -193,7 +193,7 @@ fn locate(command: &str) -> Option<PathBuf> {
 /// It must authorize a dedicated automation profile, not a personal browser session.
 pub fn availability(argv: &[String]) -> Value {
     if argv.first().and_then(|p| locate(p)).is_none() {
-        return json!({"status":"missing_dependency","dependencies":["playwright-mcp"],"reason":"Configure browser.command or OMNIMCP_BROWSER_COMMAND as argv."});
+        return json!({"status":"missing_dependency","dependencies":["playwright-mcp"],"reason":"Configure browser.command or YESKO_BROWSER_COMMAND as argv."});
     }
     // A launcher can forward arguments after `--` to another executable.
     // Attachment options are therefore rejected throughout the configured argv.

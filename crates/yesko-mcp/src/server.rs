@@ -5,8 +5,10 @@ use serde_json::Value;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::{
+    command_tools,
     desktop_tools::{self, LOCAL_TOOL_IDS},
     dispatch::{serve, Registry},
     file_backups::BackupStore,
@@ -15,6 +17,7 @@ use crate::{
     session_core::SessionBinding,
 };
 use yesko_auth::session::Capability;
+use yesko_exec::jobs::native_runtime::Runtime;
 
 pub fn web_capability(name: &str) -> Option<Capability> {
     WEB_TOOL_IDS
@@ -28,21 +31,31 @@ pub struct ServerConfig {
     pub root: PathBuf,
     pub state_dir: PathBuf,
     pub backup_dir: PathBuf,
+    pub job_dir: PathBuf,
+    pub job_worker: PathBuf,
     pub image_worker: Option<PathBuf>,
     pub search_worker: PathBuf,
+    pub(crate) jobs: Arc<Mutex<Option<Runtime>>>,
 }
 
 impl ServerConfig {
     pub fn new(root: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let key = yesko_platform::file_ops::revision(root.as_os_str().as_encoded_bytes());
         let bin_dir = std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         Self {
-            root: root.into(),
+            root,
             state_dir: state_dir.into(),
             backup_dir: default_state_base().join("backups"),
+            job_dir: default_state_base().join("jobs").join(key),
+            job_worker: bin_dir
+                .as_ref()
+                .map_or_else(PathBuf::new, |dir| dir.join("yesko-native-worker")),
             image_worker: bin_dir.as_ref().map(|dir| dir.join("yesko-image-worker")),
             search_worker: bin_dir.map_or_else(PathBuf::new, |dir| dir.join("yesko-search-worker")),
+            jobs: Arc::default(),
         }
     }
 
@@ -88,6 +101,7 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let session = SessionBinding::local(&root, &WEB_TOOL_IDS)?;
     let mut reg = Registry::new();
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
+    command_tools::register(&mut reg, &root, &cfg)?;
     let backups = BackupStore::new(cfg.backup_dir, root.clone(), cfg.state_dir.clone());
     file_mutations::register(&mut reg, &root, backups)?;
     read_capabilities::register_shared(

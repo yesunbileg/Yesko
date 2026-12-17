@@ -34,7 +34,7 @@ fn config_precedence_and_validation() {
         "XDG_CONFIG_HOME".into(),
         tmp.0.to_string_lossy().into_owned(),
     );
-    let dir = tmp.0.join("omnimcp");
+    let dir = tmp.0.join("yesko");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("config.toml"), "profile = 'compact'\n[worker]\nsocket = '~/worker.sock'\n[browser]\ncommand = ['browser', '--arg']\n").unwrap();
     let config = Config::new(env.clone(), tmp.0.clone(), 42);
@@ -44,14 +44,14 @@ fn config_precedence_and_validation() {
         config.browser_command().unwrap().unwrap(),
         ["browser", "--arg"]
     );
-    env.insert("OMNIMCP_PROFILE".into(), "gateway".into());
+    env.insert("YESKO_PROFILE".into(), "gateway".into());
     assert_eq!(
         Config::new(env.clone(), tmp.0.clone(), 42)
             .profile()
             .unwrap(),
         "gateway"
     );
-    env.insert("OMNIMCP_PROFILE".into(), "invalid".into());
+    env.insert("YESKO_PROFILE".into(), "invalid".into());
     assert!(Config::new(env, tmp.0.clone(), 42).profile().is_err());
 }
 #[test]
@@ -68,7 +68,7 @@ fn cli_stops_at_opaque_arguments() {
     ]
     .map(str::to_owned);
     let parsed = CliOptions::parse(&args).unwrap();
-    assert_eq!(parsed.overrides["OMNIMCP_PROFILE"], "gateway");
+    assert_eq!(parsed.overrides["YESKO_PROFILE"], "gateway");
     assert_eq!(
         parsed.remaining,
         ["worker", "run", "opaque", "--profile", "legacy"]
@@ -174,7 +174,7 @@ fn backup_does_not_replace_existing_file_and_invalid_config_fails() {
         "XDG_CONFIG_HOME".into(),
         tmp.0.to_string_lossy().into_owned(),
     );
-    let dir = tmp.0.join("omnimcp");
+    let dir = tmp.0.join("yesko");
     private_paths::private_dir(&dir).unwrap();
     let config = Config::new(env, tmp.0.clone(), 42);
     fs::write(dir.join("browser.json"), br#"{"command":["browser"]}"#).unwrap();

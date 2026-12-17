@@ -30,6 +30,7 @@ The old AI Memory bridge providing `memory_status` and `memory_ask` has been rem
 - Start Local with `Yesko mcp --root /absolute/workspace` or `yesko-mcp --root /absolute/workspace`. Register Local only in OpenCode/Codex, and the Web endpoint only in the remote clients. Both advertise the name **Yesko**.
 - Web uses OAuth scope `yesko:tools`. Select each desired tool with `--capability`. Background search uses `/usr/bin/rg` and `yesko-search-worker`. Its state lives in `search/` under the private `--state-dir`, where `security-policy.json` can further restrict `allowedDirectories`.
 - Web saves private, bounded backups for `write_file` and `edit_block` under `backups/` in `--state-dir`. `write_file` requires `overwrite=true` to replace an existing file. `delete_file` permanently removes a single file.
+- Web also offers `run_command`, `run_long_command`, `process_start`, `process_input`, `process_output`, `process_sessions`, and `process_stop`. Commands run as the desktop user with a workspace working directory. Background and interactive jobs use `yesko-native-worker` and retain their records under `jobs/` in `--state-dir`. The same `security-policy.json` can restrict working directories and block named commands.
 - Screenshot capture uses the active Wayland display and `/usr/bin/grim`; window inspection and actions use the active Hyprland session.
 - Capitalization matters on Linux. `Yesko` is the new native Rust CLI; any existing lowercase `yesko` launcher may belong to an older unrelated dashboard.
 
@@ -79,6 +80,6 @@ release commit, not just the latest workflow status.
 
 [candidate.py](packaging/release/candidate.py) writes an **uncompressed USTAR archive** (`.tar`) with `manifest.json` first. Both `check` and `readiness` require `--archive` and a pinned `--sha256`. They verify the archive digest, inventory, member metadata and regular-file hashes before evaluating the candidate.
 
-- For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate includes `Yesko`, `yesko-mcp`, `yesko-web`, `yesko-image-worker` and `yesko-search-worker`. The default debug package does not qualify.
+- For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate includes `Yesko`, `yesko-mcp`, `yesko-web`, `yesko-image-worker`, `yesko-search-worker`, and `yesko-native-worker`. The default debug package does not qualify.
 - Run `check --gate` separately for `codex`, `rollback`, `opencode`, `bun` and `warm_catalog`, writing each `--receipt` as `<gate>.json`. The rollback tests cover the Codex plugin installer, not a production cutover.
 - `readiness --receipts` also requires `web_e2e` and `security` receipts with matching `<gate>.evidence` files. All seven receipts must match the same candidate. `ready_for_review: true` only confirms receipt completeness. `production_approved` stays false. Independent review, user acceptance and a verified rollout and rollback plan are separate requirements.

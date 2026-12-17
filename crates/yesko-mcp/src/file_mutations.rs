@@ -90,7 +90,7 @@ fn execute(
             format!("Deleted {}.", relative(root, &path))
         }
         "edit_block" => {
-            let count = args["expectedReplacements"].as_u64().unwrap_or(1) as usize;
+            let count = args["expectedReplacements"].as_f64().unwrap_or(1.0) as usize;
             let receipt = ops
                 .edit_block(
                     checked_path("path")?,

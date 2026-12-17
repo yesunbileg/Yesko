@@ -49,8 +49,8 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn select_runtime(own_path: &Path, own: &Metadata) -> Result<PathBuf, &'static str> {
-    if let Some(value) = env::var_os("OMNIMCP_BIN").filter(|value| !value.is_empty()) {
-        let error = "OMNIMCP_BIN must name a runtime executable, not this launcher";
+    if let Some(value) = env::var_os("YESKO_MCP_BIN").filter(|value| !value.is_empty()) {
+        let error = "YESKO_MCP_BIN must name a runtime executable, not this launcher";
         let path = absolute(Path::new(&value)).map_err(|_| error)?;
         return executable(&path, own_path, own)
             .then_some(path)
@@ -58,20 +58,17 @@ fn select_runtime(own_path: &Path, own: &Metadata) -> Result<PathBuf, &'static s
     }
 
     let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
-    for name in ["OmniMCP", "omnimcp"] {
-        for directory in env::split_paths(&path) {
-            if let Ok(candidate) = absolute(&directory.join(name)) {
-                if executable(&candidate, own_path, own) {
-                    return Ok(candidate);
-                }
-            }
+    for directory in env::split_paths(&path).filter(|path| path.is_absolute()) {
+        let candidate = directory.join("yesko-mcp");
+        if executable(&candidate, own_path, own) {
+            return Ok(candidate);
         }
     }
-    Err("install OmniMCP or set OMNIMCP_BIN to its executable")
+    Err("install yesko-mcp or set YESKO_MCP_BIN to its executable")
 }
 
 fn fail(message: &str, code: i32) -> ! {
-    eprintln!("OmniMCP plugin: {message}");
+    eprintln!("Yesko Local plugin: {message}");
     process::exit(code);
 }
 

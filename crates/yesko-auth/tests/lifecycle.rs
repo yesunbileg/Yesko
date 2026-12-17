@@ -8,7 +8,7 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 fn config() -> Config {
-    Config::new(RESOURCE, "ud:status", vec![REDIRECT.into()], None).unwrap()
+    Config::new(RESOURCE, "yesko:tools", vec![REDIRECT.into()], None).unwrap()
 }
 fn client(id: &str) -> Client {
     Client {
@@ -167,7 +167,7 @@ fn restart_refresh_family_revocation_and_no_raw_tokens() {
             "a",
             Some("synthetic-a"),
             &a.refresh_token,
-            &["ud:tools"],
+            &["fixture:other"],
             None,
             401
         )
@@ -202,7 +202,7 @@ fn state_rejects_binding_permissions_corruption_and_symlinks() {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let p = dir.path().join("state.json");
     drop(OAuth::open(config(), Some(p.clone()), vec![], 100).unwrap());
-    let wrong = Config::new(RESOURCE, "ud:tools", vec![REDIRECT.into()], None).unwrap();
+    let wrong = Config::new(RESOURCE, "fixture:other", vec![REDIRECT.into()], None).unwrap();
     assert_eq!(
         OAuth::open(wrong, Some(p.clone()), vec![], 100).err(),
         Some(Error::Storage)

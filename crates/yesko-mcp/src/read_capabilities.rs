@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Workspace and desktop capabilities available to authenticated Web clients.
-pub(crate) const WEB_TOOL_IDS: [&str; 16] = [
+pub(crate) const WEB_TOOL_IDS: [&str; 23] = [
     "capture_screenshot",
     "create_directory",
     "delete_file",
@@ -25,8 +25,15 @@ pub(crate) const WEB_TOOL_IDS: [&str; 16] = [
     "list_files",
     "list_searches",
     "move_file",
+    "process_input",
+    "process_output",
+    "process_sessions",
+    "process_start",
+    "process_stop",
     "read_file",
     "read_multiple_files",
+    "run_command",
+    "run_long_command",
     "search_results",
     "search_start",
     "search_stop",
@@ -466,8 +473,7 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
         descriptor["description"] = json!(description);
         return descriptor;
     }
-    // The UD schema is intentionally an exact tool set. These local read-only
-    // additions need explicit contracts rather than an empty fallback schema.
+    // Workspace tools with a Yesko-specific read schema declare it explicitly.
     let schema = match name {
         "view_image" => tools()["view_image"]["inputSchema"].clone(),
         "get_file_info" => json!({

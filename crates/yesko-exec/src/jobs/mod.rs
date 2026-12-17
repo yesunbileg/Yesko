@@ -140,7 +140,9 @@ fn hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn valid_id(s: &str) -> bool {
-    s.strip_prefix("ud-p-").map(|v| hex(v, 16)).unwrap_or(false)
+    s.strip_prefix("yesko-p-")
+        .or_else(|| s.strip_prefix("ud-p-"))
+        .is_some_and(|v| hex(v, 16))
 }
 fn valid_request(s: &str) -> bool {
     !s.is_empty()
@@ -194,9 +196,9 @@ impl Job {
         let mut record = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             if self.kind == JobKind::LongCommand {
-                "ud-job-v1"
+                "yesko-job-v1"
             } else {
-                "ud-job-v2"
+                "yesko-job-v2"
             },
             self.id,
             self.status.as_str(),
@@ -213,8 +215,8 @@ impl Job {
     fn decode(s: &str) -> io::Result<Self> {
         let fields: Vec<_> = s.split_terminator('\n').collect();
         let kind = match fields.as_slice() {
-            ["ud-job-v1", _, _, _, _, _, _] => JobKind::LongCommand,
-            ["ud-job-v2", _, _, _, "", _, _, "process"] => JobKind::Interactive,
+            ["yesko-job-v1" | "ud-job-v1", _, _, _, _, _, _] => JobKind::LongCommand,
+            ["yesko-job-v2" | "ud-job-v2", _, _, _, "", _, _, "process"] => JobKind::Interactive,
             _ => return Err(invalid("invalid job record version or kind")),
         };
         if !valid_id(fields[1])
@@ -436,7 +438,7 @@ impl Supervisor {
             return Err(invalid("active job limit reached"));
         }
         let id = loop {
-            let id = format!("ud-p-{}", random_hex()?);
+            let id = format!("yesko-p-{}", random_hex()?);
             if !self.jobs.contains_key(&id) {
                 break id;
             }

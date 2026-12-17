@@ -117,11 +117,20 @@ fn header_bounds_and_format() {
 fn ud_requires_explicit_bounded_target_and_exact_region() {
     let cancel = AtomicBool::new(false);
     let mut b = fake(vec![Ok(png(99, 100, 24))]);
-    assert!(capture_ud(&mut b, &UdTarget::Output("-all".into()), &cancel).is_err());
-    assert!(capture_ud(&mut b, &UdTarget::Region(rect(0, 0, 8192, 8192)), &cancel).is_err());
+    assert!(capture_screenshot(&mut b, &ScreenshotTarget::Output("-all".into()), &cancel).is_err());
+    assert!(capture_screenshot(
+        &mut b,
+        &ScreenshotTarget::Region(rect(0, 0, 8192, 8192)),
+        &cancel
+    )
+    .is_err());
     assert!(b.calls.is_empty());
     assert_eq!(
-        capture_ud(&mut b, &UdTarget::Region(rect(-5, 0, 100, 100)), &cancel),
+        capture_screenshot(
+            &mut b,
+            &ScreenshotTarget::Region(rect(-5, 0, 100, 100)),
+            &cancel
+        ),
         Err(Error::GeometryMismatch)
     );
     assert_eq!(
@@ -268,7 +277,7 @@ fn cancellation_precedes_backend() {
     let cancel = AtomicBool::new(true);
     let mut b = Fake::default();
     assert_eq!(
-        capture_ud(&mut b, &UdTarget::Output("eDP-1".into()), &cancel),
+        capture_screenshot(&mut b, &ScreenshotTarget::Output("eDP-1".into()), &cancel),
         Err(Error::Cancelled)
     );
     assert!(b.calls.is_empty());
@@ -276,8 +285,8 @@ fn cancellation_precedes_backend() {
 #[test]
 fn ud_validator_runs_and_busy_is_enforced_through_validation() {
     let cancel = AtomicBool::new(false);
-    let target = UdTarget::Output("eDP-1".into());
-    let capture = UdCapture::new(fake(vec![Ok(png(10, 10, 24))]));
+    let target = ScreenshotTarget::Output("eDP-1".into());
+    let capture = ScreenshotCapture::new(fake(vec![Ok(png(10, 10, 24))]));
     let result = capture.capture(&target, &cancel, |bytes| {
         assert_eq!(capture.capture(&target, &cancel, Ok), Err(Error::Busy));
         assert_eq!(bytes.len(), 24);

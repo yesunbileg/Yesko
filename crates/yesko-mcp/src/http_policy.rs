@@ -26,7 +26,7 @@ pub const TOOL_TIMEOUT: Duration = Duration::from_secs(250);
 pub const LISTEN_ADDR: &str = "127.0.0.1:18790";
 pub const BACKEND_PORT: u16 = 18791;
 pub const CLAUDE_REDIRECT: &str = "https://claude.ai/api/mcp/auth_callback";
-pub const GEMINI_CLIENT_ID: &str = "ud-gemini-personal";
+pub const GEMINI_CLIENT_ID: &str = "yesko-gemini-personal";
 
 pub struct Claims {
     pub client_id: String,

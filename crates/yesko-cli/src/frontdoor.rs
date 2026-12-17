@@ -38,7 +38,7 @@ pub struct Output {
     pub exit_code: i32,
     pub body: Value,
 }
-const HELP: &str = "OmniMCP: discover observe act workflow job events artifact worker\nOwner: doctor config migrate stop journal replay skill codex-usage serve\nNo arguments: MCP stdio server. Use VERB --help.";
+const HELP: &str = "Yesko Local: discover observe act workflow job events artifact worker\nOwner: doctor config migrate stop journal replay skill serve\nNo arguments: MCP stdio server. Use VERB --help.";
 const GPT_HELP: &str = "gpt: dashboard; tunnel: start; stop: stop; reset: clear counters\nDashboard: Q close, R reconnect, S stop, Space modules, C connection, ? help";
 fn output(code: i32, body: Value) -> Output {
     Output {

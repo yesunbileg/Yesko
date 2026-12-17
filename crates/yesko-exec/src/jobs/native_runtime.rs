@@ -312,14 +312,20 @@ impl Service {
 type Work = Box<dyn FnOnce(&mut Service) + Send + 'static>;
 
 /// Cloneable bridge handle; dropping it does not stop the daemon or jobs.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Client {
     sender: SyncSender<Work>,
     priority: SyncSender<Work>,
     stopping: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
+    cancellation: Option<Arc<AtomicBool>>,
 }
 impl Client {
+    pub fn with_cancellation(mut self, cancellation: Arc<AtomicBool>) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
     fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Service) -> io::Result<T> + Send + 'static,
@@ -337,9 +343,15 @@ impl Client {
         }
         let (send, recv) = mpsc::sync_channel(1);
         let epoch = self.epoch.clone();
+        let cancellation = self.cancellation.clone();
         let accepted_epoch = epoch.load(Ordering::Acquire);
         let work: Work = Box::new(move |service| {
-            let result = if !priority && epoch.load(Ordering::Acquire) != accepted_epoch {
+            let result = if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                Err(error(
+                    io::ErrorKind::Interrupted,
+                    "request cancelled before dispatch",
+                ))
+            } else if !priority && epoch.load(Ordering::Acquire) != accepted_epoch {
                 Err(error(
                     io::ErrorKind::Interrupted,
                     "request superseded by stop-all",
@@ -424,6 +436,7 @@ impl Client {
 /// Own this in the daemon, not in an individual bridge connection. Startup
 /// recovery finishes before returning a client. Explicit shutdown joins the
 /// worker and returns unresolved identities; it is not a hard deadline promise.
+#[derive(Debug)]
 pub struct Runtime {
     client: Client,
     worker: Option<JoinHandle<io::Result<ShutdownReport>>>,
@@ -464,6 +477,7 @@ impl Runtime {
                 priority,
                 stopping,
                 epoch,
+                cancellation: None,
             },
             worker: Some(worker),
             startup,

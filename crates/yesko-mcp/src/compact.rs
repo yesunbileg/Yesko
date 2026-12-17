@@ -1,4 +1,4 @@
-//! Bounded JSON-line RPC and the two compact OmniMCP tool contracts.
+//! Bounded JSON-line RPC and the compact tool contracts.
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Metadata from the reference gateway; the host supplies its actual version.
-pub const SERVER_NAME: &str = "OmniMCP";
+pub const SERVER_NAME: &str = "Yesko";
 pub const SERVER_INSTRUCTIONS: &str = concat!(
     "Discover the action contract before use. Inspect job state and verify effects. ",
     "GUI authentication belongs to the human. Ask the local owner to use worker auth-reset ",
@@ -64,10 +64,7 @@ fn transport_error(stage: &str, error: &io::Error) -> Value {
         };
         fault("client_timeout", message)
     } else if stage == "connect" {
-        fault(
-            "worker_unavailable",
-            "Worker unavailable. Check OmniMCP worker status; install it if it is not configured.",
-        )
+        fault("worker_unavailable", "Yesko worker unavailable.")
     } else {
         fault("client_disconnected", "Worker connection ended after the request was sent; outcome is unknown. Inspect job/state before retrying a change.")
     }

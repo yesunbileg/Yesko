@@ -744,6 +744,14 @@ impl Gateway {
         }
         g.server.state_dir = routes.dir.join("search");
         g.server.backup_dir = routes.dir.join("backups");
+        g.server.job_dir = routes.dir.join("jobs");
+        if g.capabilities
+            .iter()
+            .any(|cap| crate::command_tools::requires_worker(cap.id()))
+            && !g.server.job_worker.is_file()
+        {
+            return Err("background and interactive job tools require yesko-native-worker");
+        }
         g.oauth_routes = Some(routes);
         Ok(g)
     }

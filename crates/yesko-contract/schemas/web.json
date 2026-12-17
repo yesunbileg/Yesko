@@ -36,7 +36,7 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "openWorldHint": false,
+      "openWorldHint": true,
       "destructiveHint": true
     }
   },
@@ -73,7 +73,7 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "openWorldHint": false,
+      "openWorldHint": true,
       "destructiveHint": true
     }
   },
@@ -84,7 +84,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^ud-[ps]-[0-9a-f]{16}$"
+          "pattern": "^(?:yesko|ud)-p-[0-9a-f]{16}$"
         },
         "input": {
           "type": "string",
@@ -103,7 +103,7 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "openWorldHint": false,
+      "openWorldHint": true,
       "destructiveHint": true
     }
   },
@@ -114,7 +114,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^ud-[ps]-[0-9a-f]{16}$"
+          "pattern": "^(?:yesko|ud)-p-[0-9a-f]{16}$"
         },
         "offset": {
           "type": "integer",
@@ -161,7 +161,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^ud-[ps]-[0-9a-f]{16}$"
+          "pattern": "^(?:yesko|ud)-p-[0-9a-f]{16}$"
         }
       },
       "required": [
@@ -231,7 +231,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^ud-[ps]-[0-9a-f]{16}$"
+          "pattern": "^(?:yesko|ud)-s-[0-9a-f]{16}$"
         },
         "offset": {
           "type": "integer",
@@ -291,7 +291,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^ud-[ps]-[0-9a-f]{16}$"
+          "pattern": "^(?:yesko|ud)-s-[0-9a-f]{16}$"
         }
       },
       "required": [
@@ -598,6 +598,8 @@
         },
         "cwd": {
           "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
           "default": "."
         },
         "timeoutMs": {

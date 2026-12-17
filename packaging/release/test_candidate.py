@@ -31,7 +31,7 @@ class CandidateTests(unittest.TestCase):
 
     def make(self, name="candidate.tar", profile="debug", include_web=False):
         archive = self.base / name
-        names = c.BINS + ((c.WEB_BIN,) if include_web else ())
+        names = c.BINS + (c.WEB_BINS if include_web else ())
         folder = self.target / profile
         folder.mkdir(exist_ok=True)
         for n in names:
@@ -142,7 +142,8 @@ class CandidateTests(unittest.TestCase):
         receipts = self.base / "receipts"
         receipts.mkdir()
         m["build_profile"] = "release"
-        m["files"]["bin/yesko-web"] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
+        for name in c.WEB_BINS:
+            m["files"]["bin/" + name] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
         binding = c.binding(m, sha)
         def write(gate, **extra):
             (receipts / (gate + ".json")).write_bytes(c.canonical({
@@ -181,7 +182,8 @@ class CandidateTests(unittest.TestCase):
         m["build_profile"] = "release"
         fill()
         self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
-        m["files"]["bin/yesko-web"] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
+        for name in c.WEB_BINS:
+            m["files"]["bin/" + name] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
         fill()
         self.assertTrue(c.readiness(m, sha, receipts)["ready_for_review"])
         self.assertFalse(c.readiness(m, sha, receipts)["production_approved"])
@@ -194,7 +196,7 @@ class CandidateTests(unittest.TestCase):
     def test_release_archive_preserves_gateway_and_hash(self):
         a, m = self.make("release.tar", "release", True)
         self.assertEqual(m["build_profile"], "release")
-        self.assertEqual(set(c.binding(m, c.file_hash(a))["executables"]), set(c.BINS) | {c.WEB_BIN})
+        self.assertEqual(set(c.binding(m, c.file_hash(a))["executables"]), set(c.BINS) | set(c.WEB_BINS))
         self.assertEqual(c.verify_archive(a, c.file_hash(a), self.base / "unpacked"), m)
         self.assertEqual(c.file_hash(self.base / "unpacked/bin/yesko-web"),
                          m["files"]["bin/yesko-web"]["sha256"])

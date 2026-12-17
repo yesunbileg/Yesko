@@ -1,4 +1,4 @@
-//! OmniMCP local RPC parameter validation.
+//! Compact local RPC parameter validation.
 use crate::{normalize, unsupported, Fault};
 use serde_json::Value;
 use std::sync::OnceLock;

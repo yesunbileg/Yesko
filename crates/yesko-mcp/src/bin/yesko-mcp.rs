@@ -9,8 +9,7 @@ enum Action {
 
 fn usage() -> &'static str {
     "Usage: yesko-mcp --root ABSOLUTE_DIRECTORY [--help] (or YESKO_MCP_ROOT)\n\
-     Rust MCP stdio. File and search tools use the configured workspace.\n\
-     YESKO_SEARCH_STATE_DIR may select a private state directory outside the workspace."
+     Yesko Local MCP stdio for desktop tools."
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Action, &'static str> {

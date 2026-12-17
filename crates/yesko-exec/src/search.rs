@@ -49,11 +49,15 @@ fn hex_id() -> io::Result<String> {
         .join(""))
 }
 fn valid_id(id: &str) -> bool {
-    id.len() == 21
-        && id.starts_with("ud-s-")
-        && id.as_bytes()[5..]
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    id.strip_prefix("yesko-s-")
+        .or_else(|| id.strip_prefix("ud-s-"))
+        .is_some_and(|hex| {
+            hex.len() == 16
+                && hex
+                    .as_bytes()
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        })
 }
 fn valid_string(s: &str, max: usize) -> bool {
     !s.is_empty() && s.chars().count() <= max && !s.contains('\0')
@@ -481,45 +485,15 @@ impl SearchStore {
     fn allowed_directories(&self) -> io::Result<Cow<'_, [PathBuf]>> {
         let default = self.state.join("security-policy.json");
         let path = self.policy_file.as_deref().unwrap_or(&default);
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if self.policy_file.is_some() {
-                    return Err(rejected("Shared policy unavailable"));
-                }
-                return Ok(Cow::Borrowed(&self.allowed));
+        match crate::workspace_policy::WorkspacePolicy::read(path) {
+            Ok(Some(policy)) => Ok(Cow::Owned(policy.allowed_directories)),
+            Ok(None) if self.policy_file.is_some() => Err(rejected("Shared policy unavailable")),
+            Ok(None) => Ok(Cow::Borrowed(&self.allowed)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Err(rejected("Invalid remote policy"))
             }
-            Err(error) => return Err(error),
-        };
-        let bad_policy = || rejected("Invalid remote policy");
-        const POLICY_CAP: u64 = 256 * 1024;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > POLICY_CAP {
-            return Err(bad_policy());
+            Err(error) => Err(error),
         }
-        let mut bytes = Vec::new();
-        file.take(POLICY_CAP + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > POLICY_CAP {
-            return Err(bad_policy());
-        }
-        let policy: Value = serde_json::from_slice(&bytes).map_err(|_| bad_policy())?;
-        let allowed = policy["allowedDirectories"]
-            .as_array()
-            .filter(|items| (1..=8).contains(&items.len()) && policy["blockedCommands"].is_array())
-            .ok_or_else(bad_policy)?
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .ok_or_else(bad_policy)
-            })
-            .collect::<io::Result<_>>()?;
-        Ok(Cow::Owned(allowed))
     }
 
     fn file(&self, id: &str, suffix: &str) -> PathBuf {
@@ -675,7 +649,7 @@ impl SearchStore {
         if running >= 8 {
             return Err(rejected("Search limit reached"));
         }
-        let id = format!("ud-s-{}", hex_id()?);
+        let id = format!("yesko-s-{}", hex_id()?);
         let payload = serde_json::to_vec(&q).map_err(other)?;
         if payload.len() > META_CAP {
             return Err(invalid("Search request too large"));

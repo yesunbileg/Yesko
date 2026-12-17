@@ -52,11 +52,11 @@ impl Config {
         self.env("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| self.home.join(".config"))
-            .join("omnimcp")
+            .join("yesko")
     }
     pub fn settings(&self) -> io::Result<toml::Table> {
         match fs::read_to_string(self.config_dir().join("config.toml")) {
-            Ok(s) => toml::from_str(&s).map_err(|_| invalid("Invalid OmniMCP config.toml")),
+            Ok(s) => toml::from_str(&s).map_err(|_| invalid("Invalid Yesko config.toml")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(toml::Table::new()),
             Err(e) => Err(e),
         }
@@ -79,23 +79,21 @@ impl Config {
                 None => return Ok(default),
                 Some(v) => v
                     .as_table()
-                    .ok_or_else(|| invalid("OmniMCP config section must be a table"))?,
+                    .ok_or_else(|| invalid("Yesko config section must be a table"))?,
             }
         };
         Ok(table.get(key).cloned().or(default))
     }
     pub fn profile(&self) -> io::Result<String> {
         let v = self.setting(
-            "OMNIMCP_PROFILE",
+            "YESKO_PROFILE",
             "profile",
             Some(Value::String("legacy".into())),
             "",
         )?;
         match v {
             Some(Value::String(s)) if PROFILES.contains(&s.as_str()) => Ok(s),
-            _ => Err(invalid(
-                "OmniMCP profile must be legacy, compact or gateway",
-            )),
+            _ => Err(invalid("Yesko profile must be legacy, compact or gateway")),
         }
     }
     fn expand_home(&self, s: &str) -> io::Result<PathBuf> {
@@ -140,7 +138,7 @@ impl Config {
             Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => {
                 self.expand_home(&s)
             }
-            _ => Err(invalid("OmniMCP worker path must be nonempty")),
+            _ => Err(invalid("Yesko worker path must be nonempty")),
         }
     }
     pub fn socket_path(&self) -> io::Result<PathBuf> {
@@ -149,9 +147,9 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", self.uid)));
         self.path_setting(
-            "OMNIMCP_SOCKET",
+            "YESKO_SOCKET",
             "socket",
-            base.join("omnimcp-core/worker.sock"),
+            base.join("yesko-core/worker.sock"),
         )
     }
     pub fn state_dir(&self) -> io::Result<PathBuf> {
@@ -159,15 +157,13 @@ impl Config {
             .env("XDG_STATE_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| self.home.join(".local/state"));
-        self.path_setting("OMNIMCP_STATE_DIR", "state_dir", base.join("omnimcp"))
+        self.path_setting("YESKO_STATE_DIR", "state_dir", base.join("yesko"))
     }
     pub fn browser_command(&self) -> io::Result<Option<Vec<String>>> {
-        let command = if let Some(s) = self.env("OMNIMCP_BROWSER_COMMAND") {
+        let command = if let Some(s) = self.env("YESKO_BROWSER_COMMAND") {
             serde_json::from_str::<serde_json::Value>(s)
                 .map_err(|_| invalid("Invalid browser command JSON"))?
-        } else if let Some(v) =
-            self.setting("OMNIMCP_BROWSER_COMMAND", "command", None, "browser")?
-        {
+        } else if let Some(v) = self.setting("YESKO_BROWSER_COMMAND", "command", None, "browser")? {
             serde_json::to_value(v).map_err(|_| invalid("Invalid browser command"))?
         } else {
             match fs::read_to_string(self.config_dir().join("browser.json")) {
@@ -209,13 +205,13 @@ impl Config {
     }
     pub fn debug_endpoint(&self) -> io::Result<String> {
         match self.setting(
-            "OMNIMCP_BROWSER_DEBUG_ENDPOINT",
+            "YESKO_BROWSER_DEBUG_ENDPOINT",
             "debug_endpoint",
             Some(Value::String(String::new())),
             "browser",
         )? {
             Some(Value::String(s)) => Ok(s),
-            _ => Err(invalid("OmniMCP browser.debug_endpoint must be a URL")),
+            _ => Err(invalid("Yesko browser.debug_endpoint must be a URL")),
         }
     }
     pub fn backup_browser_config(&self) -> io::Result<Option<PathBuf>> {
@@ -248,11 +244,11 @@ impl CliOptions {
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(a, b)| (a, Some(b)));
             let key = match name {
-                "--profile" => Some("OMNIMCP_PROFILE"),
-                "--socket" => Some("OMNIMCP_SOCKET"),
-                "--state-dir" => Some("OMNIMCP_STATE_DIR"),
-                "--browser-command" => Some("OMNIMCP_BROWSER_COMMAND"),
-                "--browser-debug-endpoint" => Some("OMNIMCP_BROWSER_DEBUG_ENDPOINT"),
+                "--profile" => Some("YESKO_PROFILE"),
+                "--socket" => Some("YESKO_SOCKET"),
+                "--state-dir" => Some("YESKO_STATE_DIR"),
+                "--browser-command" => Some("YESKO_BROWSER_COMMAND"),
+                "--browser-debug-endpoint" => Some("YESKO_BROWSER_DEBUG_ENDPOINT"),
                 _ => None,
             };
             if let Some(key) = key {
@@ -265,7 +261,7 @@ impl CliOptions {
                         .map(String::as_str)
                         .ok_or_else(|| invalid("Missing CLI option value"))?
                 };
-                if value.is_empty() || (key == "OMNIMCP_PROFILE" && !PROFILES.contains(&value)) {
+                if value.is_empty() || (key == "YESKO_PROFILE" && !PROFILES.contains(&value)) {
                     return Err(invalid("Invalid CLI option value"));
                 }
                 out.overrides.insert(key.into(), value.into());
