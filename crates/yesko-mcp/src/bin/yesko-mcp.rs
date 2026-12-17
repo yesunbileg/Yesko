@@ -79,10 +79,13 @@ mod tests {
     }
 
     #[test]
-    fn root_admission_denies_home_and_filesystem_root() {
+    fn root_admission_accepts_home_and_denies_filesystem_root() {
         assert!(parse(vec!["--root".into(), "/".into()].into_iter()).is_err());
         let home = std::env::var("HOME").expect("test requires HOME");
-        assert!(parse(vec!["--root".into(), home].into_iter()).is_err());
+        assert!(matches!(
+            parse(vec!["--root".into(), home.clone()].into_iter()),
+            Ok(Action::Serve(root)) if root == PathBuf::from(home).canonicalize().unwrap()
+        ));
         if std::env::var_os("YESKO_MCP_ROOT").is_none() {
             assert!(parse(Vec::<String>::new().into_iter()).is_err());
         }

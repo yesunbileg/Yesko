@@ -77,7 +77,7 @@ fn default_state_base() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Explicit, narrow local workspace admission shared by native launchers.
+/// Validate the location used by the desktop-only Local session.
 pub fn admit_mcp_root(root: &Path) -> Result<PathBuf, &'static str> {
     if !root.is_absolute() {
         return Err("MCP root must be an absolute path");
@@ -86,12 +86,8 @@ pub fn admit_mcp_root(root: &Path) -> Result<PathBuf, &'static str> {
     if !canonical.is_dir() {
         return Err("MCP root must be a directory");
     }
-    let home = std::env::var_os("HOME").ok_or("HOME must be known for safe MCP root")?;
-    let home = PathBuf::from(home)
-        .canonicalize()
-        .map_err(|_| "cannot resolve HOME for safe MCP root")?;
-    if canonical == Path::new("/") || canonical == home {
-        return Err("MCP root cannot be filesystem root or HOME");
+    if canonical == Path::new("/") {
+        return Err("Yesko Local root cannot be filesystem root");
     }
     Ok(canonical)
 }

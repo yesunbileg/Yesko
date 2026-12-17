@@ -104,7 +104,10 @@ mod tests {
     fn explicit_safe_root_and_rejections() {
         let dir = tempfile::tempdir().unwrap();
         let home = env::var("HOME").unwrap();
-        assert!(parse(&["mcp".into(), "--root".into(), home]).is_err());
+        assert_eq!(
+            parse(&["mcp".into(), "--root".into(), home.clone()]),
+            Ok(Action::Serve(PathBuf::from(home).canonicalize().unwrap()))
+        );
         assert!(parse(&["serve".into(), "--root".into(), "/".into()]).is_err());
         assert!(parse(&["mcp".into(), "--root".into(), "relative".into()]).is_err());
         assert_eq!(

@@ -41,14 +41,15 @@ def main() -> None:
         password = secrets.token_urlsafe(24)
         env = os.environ.copy()
         env.update({
+            "HOME": str(work),
             "OPENCODE_CONFIG_DIR": str(config),
             "OPENCODE_PASSWORD": password,
             "YESKO_MCP_BIN": str(BINARY.resolve()),
-            "YESKO_MCP_ROOT": str(work),
             "XDG_DATA_HOME": str(base / "data"),
             "XDG_CACHE_HOME": str(base / "cache"),
             "XDG_STATE_HOME": str(base / "state"),
         })
+        env.pop("YESKO_MCP_ROOT", None)
         subprocess.run(["sh", str(PLUGIN / "install.sh")], cwd=work, env=env,
                        check=True, capture_output=True, timeout=10)
         assert (config / "plugins/yesko/package.json").exists()
