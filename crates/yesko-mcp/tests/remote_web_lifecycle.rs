@@ -149,6 +149,8 @@ fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Com
             "search_results",
             "--capability",
             "list_searches",
+            "--capability",
+            "write_file",
             "--loopback-only",
         ]);
     cmd
@@ -352,6 +354,36 @@ fn executable_full_oauth_lifecycle() {
         )
         .unwrap()
     };
+    let tools = mcp(addr, &at, Some(sid), rpc(3, "tools/list", json!({}))).json();
+    let advertised = tools["result"]["tools"].as_array().unwrap();
+    assert!(
+        advertised
+            .iter()
+            .any(|tool| tool["name"] == "write_file"
+                && tool["annotations"]["destructiveHint"] == true)
+    );
+    assert!(!advertised.iter().any(|tool| tool["name"] == "delete_file"));
+    let content = "\u{1}".repeat(262_144);
+    let wrote = call(
+        4,
+        "write_file",
+        json!({"path":"large.fixture","content":content}),
+    );
+    assert_eq!(wrote.status, 200);
+    assert_eq!(
+        wrote.json()["result"]["content"][0]["text"],
+        "Wrote 262144 bytes to large.fixture."
+    );
+    assert_eq!(
+        std::fs::read(root.join("large.fixture")).unwrap(),
+        content.as_bytes()
+    );
+    assert!(state.join("backups").is_dir());
+    assert_eq!(
+        call(5, "delete_file", json!({"path":"large.fixture"})).json()["result"]["isError"],
+        true
+    );
+    assert!(root.join("large.fixture").exists());
     assert_eq!(
         call(20, "search_stop", json!({"id":"ud-s-0000000000000000"})).json()["result"]["isError"],
         true

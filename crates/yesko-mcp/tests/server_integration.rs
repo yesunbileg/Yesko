@@ -59,7 +59,7 @@ fn text_payload(row: &Value) -> Value {
 }
 
 #[test]
-fn discovery_advertises_implemented_tools_and_ud_search_contracts() {
+fn discovery_advertises_implemented_tools_and_search_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let replies = exchange(dir.path(), &[("tools/list", json!({}))]);
     let listing = &result(&replies, 2)["result"]["tools"];
@@ -73,28 +73,32 @@ fn discovery_advertises_implemented_tools_and_ud_search_contracts() {
         names,
         [
             "capture_screenshot",
+            "create_directory",
+            "delete_file",
+            "edit_block",
             "get_file_info",
             "list_files",
             "list_searches",
+            "move_file",
             "read_file",
             "read_multiple_files",
             "search_results",
             "search_start",
             "search_stop",
             "search_text",
-            "view_image"
+            "view_image",
+            "write_file",
         ]
     );
-    for prohibited in [
-        "write_file",
-        "edit_block",
-        "run_command",
-        "memory_status",
-        "memory_ask",
-    ] {
+    for prohibited in ["run_command", "memory_status", "memory_ask"] {
         assert!(!names.contains(&prohibited), "unexpected {prohibited}");
     }
     for name in [
+        "create_directory",
+        "delete_file",
+        "edit_block",
+        "move_file",
+        "write_file",
         "search_start",
         "search_results",
         "search_stop",
@@ -255,12 +259,124 @@ fn read_file_denies_traversal_and_invalid_arguments() {
     assert_eq!(text_payload(result(&replies, 2))["content"], "hello");
     assert_eq!(result(&replies, 3)["result"]["isError"], true);
     assert_eq!(result(&replies, 4)["result"]["isError"], true);
-    assert!(result(&replies, 5).get("error").is_some());
+    assert_eq!(result(&replies, 5)["result"]["isError"], true);
+    assert_eq!(
+        result(&replies, 5)["result"]["content"][0]["text"],
+        "File already exists. Ask the user before replacing it, then set overwrite=true."
+    );
     assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello");
     assert_eq!(
         fs::read(dir.path().join("outside.txt")).unwrap(),
         b"private"
     );
+}
+
+#[test]
+fn web_mutations_preserve_wire_receipts_and_reject_unsafe_targets() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use yesko_platform::file_ops::revision;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let search = dir.path().join("state/search");
+    let mut config = ServerConfig::new(&root, &search);
+    config.backup_dir = dir.path().join("state/backups");
+    let call =
+        |name, args| exchange_with_config(config.clone(), &[(name, args)])[1]["result"].clone();
+    let text = |result: &Value| result["content"][0]["text"].as_str().unwrap().to_owned();
+    let payload = |name, args| serde_json::from_str::<Value>(&text(&call(name, args))).unwrap();
+
+    let args = json!({"path": "sub\\nested/"});
+    assert_eq!(
+        payload("create_directory", args.clone()),
+        json!({"path":"sub\\nested/","created":true})
+    );
+    assert_eq!(
+        payload("create_directory", args),
+        json!({"path":"sub\\nested/","created":false})
+    );
+    assert_eq!(
+        fs::metadata(root.join("sub/nested"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        text(&call(
+            "write_file",
+            json!({"path":"sub/a.txt","content":"é é"})
+        )),
+        "Wrote 5 bytes to sub/a.txt."
+    );
+    let path = root.join("sub/a.txt");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let edit = |sha: &str, n| {
+        json!({
+            "path": "sub/a.txt", "oldString": "é", "newString": "new",
+            "expectedReplacements": n, "expectedSha256": sha
+        })
+    };
+    let previous = revision("é é".as_bytes());
+    assert_eq!(
+        call("edit_block", edit(&"0".repeat(64), 2))["isError"],
+        true
+    );
+    assert_eq!(call("edit_block", edit(&previous, 1))["isError"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "é é");
+    assert_eq!(
+        payload("edit_block", edit(&previous, 2)),
+        json!({
+            "path": path, "previousSha256": previous, "sha256": revision(b"new new"), "replacements": 2
+        })
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    fs::write(root.join("taken.txt"), "existing").unwrap();
+    let move_args = |destination| json!({"source":"sub\\a.txt","destination":destination});
+    assert_eq!(call("move_file", move_args("taken.txt"))["isError"], true);
+    assert_eq!(
+        payload("move_file", move_args("sub/nested/b.txt")),
+        json!({
+            "source":"sub\\a.txt", "destination":"sub/nested/b.txt", "moved":true
+        })
+    );
+
+    symlink(root.join("sub/nested/b.txt"), root.join("linked")).unwrap();
+    for (name, args) in [
+        (
+            "write_file",
+            json!({"path":"linked","content":"no","overwrite":true}),
+        ),
+        ("write_file", json!({"path":"sub\\.env","content":"no"})),
+        (
+            "write_file",
+            json!({"path":"large.txt","content":"é".repeat(131_073)}),
+        ),
+        ("delete_file", json!({"path":"linked"})),
+        ("delete_file", json!({"path":"sub/nested"})),
+        (
+            "move_file",
+            json!({"source":"sub/nested/b.txt","destination":"../escaped"}),
+        ),
+        ("create_directory", json!({"path":"sub/../escape"})),
+    ] {
+        assert_eq!(call(name, args)["isError"], true, "{name}");
+    }
+    assert_eq!(fs::read(root.join("taken.txt")).unwrap(), b"existing");
+    assert_eq!(fs::read(root.join("sub/nested/b.txt")).unwrap(), b"new new");
+    assert_eq!(
+        text(&call("delete_file", json!({"path":"sub/nested/b.txt"}))),
+        "Deleted sub/nested/b.txt."
+    );
+    assert!(fs::symlink_metadata(root.join("linked"))
+        .unwrap()
+        .is_symlink());
+    assert!(!search.exists());
 }
 
 #[test]

@@ -16,11 +16,15 @@ use crate::{
 };
 
 /// Workspace and desktop capabilities available to authenticated Web clients.
-pub(crate) const WEB_TOOL_IDS: [&str; 11] = [
+pub(crate) const WEB_TOOL_IDS: [&str; 16] = [
     "capture_screenshot",
+    "create_directory",
+    "delete_file",
+    "edit_block",
     "get_file_info",
     "list_files",
     "list_searches",
+    "move_file",
     "read_file",
     "read_multiple_files",
     "search_results",
@@ -28,6 +32,7 @@ pub(crate) const WEB_TOOL_IDS: [&str; 11] = [
     "search_stop",
     "search_text",
     "view_image",
+    "write_file",
 ];
 pub(crate) fn capability(name: &str) -> Option<Capability> {
     if !WEB_TOOL_IDS.contains(&name) && !crate::desktop_tools::LOCAL_TOOL_IDS.contains(&name) {
@@ -44,7 +49,7 @@ pub(crate) fn capability(name: &str) -> Option<Capability> {
 }
 
 pub(crate) fn is_secret_path(path: &Path) -> bool {
-    // Sensitive names are denied in every read-only adapter, including listings.
+    // Sensitive names are denied in workspace tools, including listings.
     let mut previous = String::new();
     let mut previous2 = String::new();
     for component in path.components() {

@@ -13,7 +13,10 @@ use yesko_auth::{
     session::{Action, Capability, Principal, Scope, SessionGrant, SessionIdentity},
 };
 
-pub const MAX_BODY: usize = 65_536;
+pub(crate) const MAX_OAUTH_BODY: usize = 65_536;
+// A write can contain 256 KiB of decoded text. A JSON control character
+// can take six bytes on the wire; leave room for the path and envelope.
+pub const MAX_BODY: usize = 6 * yesko_platform::file_identity::TEXT_BYTES + 16 * 1024;
 pub const TOOLS_SCOPE: &str = "yesko:tools";
 pub const MAX_HEADER: usize = 8192;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

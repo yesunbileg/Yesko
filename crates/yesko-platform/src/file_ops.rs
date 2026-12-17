@@ -7,20 +7,23 @@ use std::{
     io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
     },
     path::{Component, Path, PathBuf},
     time::Duration,
 };
 
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const EDIT_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultCode {
     InvalidParams,
     Conflict,
     StaleRevision,
+    NotFound,
+    EditTooLarge,
     Unsupported,
     Cancelled,
     VerificationFailed,
@@ -80,6 +83,7 @@ impl From<io::Error> for Fault {
     fn from(error: io::Error) -> Self {
         let code = match error.raw_os_error() {
             Some(libc::ELOOP) => FaultCode::InvalidParams,
+            Some(libc::ENOENT) => FaultCode::NotFound,
             Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => FaultCode::Conflict,
             Some(libc::EXDEV)
             | Some(libc::ENOSYS)
@@ -113,6 +117,7 @@ pub type SaveBackup<'a> = dyn FnMut(&Backup) -> Result<String> + 'a;
 pub struct WriteReceipt {
     pub path: PathBuf,
     pub revision: String,
+    pub previous_revision: String,
     pub backup: Option<String>,
     pub preview: bool,
     pub verified: bool,
@@ -129,12 +134,50 @@ pub struct MoveReceipt {
     pub verified: bool,
 }
 
-/// The UD unversioned move wire shape does not claim a content checksum.
 #[derive(Debug)]
-pub struct UdMoveReceipt {
+pub struct UnversionedMoveReceipt {
     pub source: PathBuf,
     pub destination: PathBuf,
     pub moved: bool,
+}
+
+enum RevisionCheck<'a> {
+    Exact(&'a str),
+    CreateOnly,
+    Any,
+}
+
+struct EditOptions<'a> {
+    expected: RevisionCheck<'a>,
+    preview: bool,
+    mode: Option<u32>,
+    include_diff: bool,
+    limit: u64,
+    strip_special_mode_bits: bool,
+}
+
+impl<'a> EditOptions<'a> {
+    fn versioned(expected: &'a str, preview: bool) -> Self {
+        Self {
+            expected: RevisionCheck::Exact(expected),
+            preview,
+            mode: None,
+            include_diff: true,
+            limit: MAX_BYTES,
+            strip_special_mode_bits: false,
+        }
+    }
+
+    fn web(expected: RevisionCheck<'a>) -> Self {
+        Self {
+            expected,
+            preview: false,
+            mode: None,
+            include_diff: false,
+            limit: MAX_BYTES,
+            strip_special_mode_bits: false,
+        }
+    }
 }
 
 struct Parent {
@@ -153,17 +196,22 @@ impl Parent {
     }
 
     fn verify(&self) -> Result<()> {
-        let actual = fs::read_link(&self.proc_path)?;
-        let named = fs::symlink_metadata(&self.named)?;
-        let opened = self.dir.metadata()?;
-        if actual != self.named || !named.is_dir() || !same_inode(&named, &opened) {
-            return Err(Fault::new(
-                FaultCode::StaleRevision,
-                "parent directory changed",
-            ));
-        }
-        Ok(())
+        verify_directory(&self.dir, &self.named, &self.proc_path)
     }
+}
+
+fn fd_path(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+fn verify_directory(dir: &File, path: &Path, proc_path: &Path) -> Result<()> {
+    let actual = fs::read_link(proc_path)?;
+    let named = fs::symlink_metadata(path)?;
+    let opened = dir.metadata()?;
+    if actual != path || !named.is_dir() || !same_inode(&named, &opened) {
+        return Err(Fault::new(FaultCode::StaleRevision, "directory changed"));
+    }
+    Ok(())
 }
 
 struct Snapshot {
@@ -178,19 +226,21 @@ fn same_inode(a: &Metadata, b: &Metadata) -> bool {
 }
 
 fn same_version(a: &Metadata, b: &Metadata) -> bool {
+    same_after_rename(a, b) && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn same_after_rename(a: &Metadata, b: &Metadata) -> bool {
     same_inode(a, b)
         && a.len() == b.len()
         && a.mtime() == b.mtime()
         && a.mtime_nsec() == b.mtime_nsec()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
 }
 
 fn current(parent: &Parent) -> Result<Snapshot> {
-    snapshot(parent, true)
+    snapshot(parent, Some(MAX_BYTES))
 }
 
-fn snapshot(parent: &Parent, retain: bool) -> Result<Snapshot> {
+fn snapshot(parent: &Parent, limit: Option<u64>) -> Result<Snapshot> {
     let pinned = parent.pinned();
     let mut file = match OpenOptions::new()
         .read(true)
@@ -215,15 +265,15 @@ fn snapshot(parent: &Parent, retain: bool) -> Result<Snapshot> {
             "only regular files are supported",
         ));
     }
-    if retain && before.len() > MAX_BYTES {
+    if limit.is_some_and(|limit| before.len() > limit) {
         return Err(Fault::new(
-            FaultCode::Unsupported,
+            FaultCode::EditTooLarge,
             "file exceeds candidate size limit",
         ));
     }
     let mut bytes = Vec::new();
-    let (rev, length) = if retain {
-        (&mut file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    let (rev, length) = if let Some(limit) = limit {
+        (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
         (revision(&bytes), bytes.len() as u64)
     } else {
         let mut hash = Sha256::new();
@@ -241,7 +291,7 @@ fn snapshot(parent: &Parent, retain: bool) -> Result<Snapshot> {
     };
     let after = file.metadata()?;
     let named = fs::symlink_metadata(pinned)?;
-    if (retain && length > MAX_BYTES)
+    if limit.is_some_and(|limit| length > limit)
         || !same_version(&before, &after)
         || !same_version(&after, &named)
         || length != after.len()
@@ -594,28 +644,14 @@ impl FileOps {
         Ok(fd)
     }
 
-    fn parent(&self, input: &Path) -> Result<Parent> {
-        self.verify_root()?;
+    /// Normalize relative separators and check lexical confinement. Filesystem
+    /// identity is checked separately when the operation opens the path.
+    pub fn target_path(&self, input: &Path) -> Result<PathBuf> {
         let raw = input.as_os_str().as_bytes();
-        if raw.is_empty()
-            || raw == b"."
-            || raw == b".."
-            || raw.contains(&0)
-            || raw.ends_with(b"/")
-            || raw.ends_with(b"/.")
-            || raw.ends_with(b"/..")
-            || raw.windows(3).any(|w| w == b"://")
-            || input
-                .components()
-                .any(|p| matches!(p, Component::ParentDir))
-        {
-            return Err(Fault::new(
-                FaultCode::InvalidParams,
-                "expected exact local file path",
-            ));
+        if raw.is_empty() || raw.contains(&0) || raw.windows(3).any(|w| w == b"://") {
+            return Err(Fault::new(FaultCode::InvalidParams, "expected local path"));
         }
-        // UD accepts relative backslashes as separators. Absolute Linux paths
-        // retain literal backslashes.
+        // Absolute Linux paths retain literal backslashes.
         let relative;
         let input = if input.is_absolute() {
             input
@@ -626,21 +662,40 @@ impl FileOps {
                     .ok_or_else(|| Fault::new(FaultCode::InvalidParams, "expected UTF-8 path"))?
                     .replace('\\', "/"),
             );
-            if relative.is_absolute()
-                || relative
-                    .components()
-                    .any(|p| matches!(p, Component::ParentDir))
-                || relative.as_os_str().as_bytes().ends_with(b"/")
-                || relative.as_os_str().as_bytes().ends_with(b"/.")
-            {
+            if relative.is_absolute() {
                 return Err(Fault::new(
                     FaultCode::InvalidParams,
-                    "invalid relative file path",
+                    "invalid relative path",
                 ));
             }
             &relative
         };
         let absolute: PathBuf = self.root.join(input).components().collect();
+        if !absolute.starts_with(&self.root)
+            || absolute.components().any(|p| p == Component::ParentDir)
+        {
+            return Err(Fault::new(
+                FaultCode::InvalidParams,
+                "outside configured root",
+            ));
+        }
+        Ok(absolute)
+    }
+
+    fn parent(&self, input: &Path) -> Result<Parent> {
+        self.verify_root()?;
+        let raw = input.as_os_str().as_bytes();
+        if raw == b"."
+            || raw.ends_with(b"/")
+            || raw.ends_with(b"/.")
+            || (!input.is_absolute() && (raw.ends_with(b"\\") || raw.ends_with(b"\\.")))
+        {
+            return Err(Fault::new(
+                FaultCode::InvalidParams,
+                "expected exact local file path",
+            ));
+        }
+        let absolute = self.target_path(input)?;
         let leaf = absolute
             .file_name()
             .ok_or_else(|| Fault::new(FaultCode::InvalidParams, "missing file name"))?
@@ -659,7 +714,7 @@ impl FileOps {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&named)?;
-        let proc_path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let proc_path = fd_path(&dir);
         let parent = Parent {
             dir,
             named,
@@ -668,6 +723,67 @@ impl FileOps {
         };
         parent.verify()?;
         Ok(parent)
+    }
+
+    pub fn create_directory(&self, input: &Path, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        let path = self.target_path(input)?;
+        let relative = path.strip_prefix(&self.root).expect("confined path");
+        let mut dir = self.lock(cancelled)?;
+        let mut named = self.root.clone();
+        let mut created = false;
+        let result = (|| {
+            let mut parts = relative.components();
+            while let Some(part) = parts.next() {
+                let name = part.as_os_str();
+                let pinned_parent = fd_path(&dir);
+                verify_directory(&dir, &named, &pinned_parent)?;
+                check_cancel(cancelled)?;
+                let pinned_child = pinned_parent.join(name);
+                let open = || {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                        .open(&pinned_child)
+                };
+                let child = match open() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if !created && parts.clone().count() >= 64 {
+                            return Err(Fault::new(
+                                FaultCode::InvalidParams,
+                                "Create at most 64 missing directories per call.",
+                            ));
+                        }
+                        let name = c_name(name)?;
+                        verify_directory(&dir, &named, &pinned_parent)?;
+                        check_cancel(cancelled)?;
+                        if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+                            created = true;
+                        } else {
+                            let error = io::Error::last_os_error();
+                            if error.kind() != io::ErrorKind::AlreadyExists {
+                                return Err(error.into());
+                            }
+                        }
+                        open()?
+                    }
+                    result => result?,
+                };
+                named.push(name);
+                verify_directory(&child, &named, &fd_path(&child))?;
+                dir = child;
+            }
+            Ok(created)
+        })();
+        result.map_err(|mut fault: Fault| {
+            if created {
+                fault.mutation_completed = true;
+                fault.inspect_path = Some(path);
+                fault
+                    .message
+                    .push_str(" Some directories were already created.");
+            }
+            fault
+        })
     }
 
     pub fn write(
@@ -681,13 +797,36 @@ impl FileOps {
     ) -> Result<WriteReceipt> {
         self.edit(
             path,
-            expected_revision,
-            preview,
-            None,
+            EditOptions::versioned(expected_revision, preview),
             save,
             cancelled,
             |_| Ok(text.as_bytes().to_vec()),
         )
+    }
+
+    pub fn write_file(
+        &self,
+        path: &Path,
+        text: &str,
+        overwrite: bool,
+        save: &mut SaveBackup<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WriteReceipt> {
+        if text.len() > crate::file_identity::TEXT_BYTES {
+            return Err(Fault::new(
+                FaultCode::InvalidParams,
+                "content exceeds 262144 bytes",
+            ));
+        }
+        let mut options = EditOptions::web(if overwrite {
+            RevisionCheck::Any
+        } else {
+            RevisionCheck::CreateOnly
+        });
+        options.strip_special_mode_bits = true;
+        self.edit(path, options, save, cancelled, |_| {
+            Ok(text.as_bytes().to_vec())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -702,55 +841,96 @@ impl FileOps {
         save: &mut SaveBackup<'_>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<WriteReceipt> {
+        self.patch_with(
+            path,
+            before,
+            after,
+            count,
+            EditOptions::versioned(expected_revision, preview),
+            save,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_block(
+        &self,
+        path: &Path,
+        before: &str,
+        after: &str,
+        expected_sha256: Option<&str>,
+        count: usize,
+        save: &mut SaveBackup<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WriteReceipt> {
+        let expected = expected_sha256.map_or(RevisionCheck::Any, RevisionCheck::Exact);
+        self.patch_with(
+            path,
+            before,
+            after,
+            count,
+            EditOptions {
+                limit: EDIT_BLOCK_BYTES as u64,
+                ..EditOptions::web(expected)
+            },
+            save,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn patch_with(
+        &self,
+        path: &Path,
+        before: &str,
+        after: &str,
+        count: usize,
+        options: EditOptions<'_>,
+        save: &mut SaveBackup<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WriteReceipt> {
         if before.is_empty() || count == 0 {
             return Err(Fault::new(
                 FaultCode::InvalidParams,
                 "before must be nonempty and count positive",
             ));
         }
-        self.edit(
-            path,
-            expected_revision,
-            preview,
-            None,
-            save,
-            cancelled,
-            |old| {
-                if old.metadata.is_none() {
-                    return Err(Fault::new(FaultCode::StaleRevision, "file missing"));
-                }
-                let text = std::str::from_utf8(&old.bytes)
-                    .map_err(|_| Fault::new(FaultCode::Unsupported, "invalid UTF-8"))?;
-                if old.bytes.contains(&0) {
-                    return Err(Fault::new(FaultCode::Unsupported, "binary file"));
-                }
-                if text.matches(before).count() != count {
-                    return Err(Fault::new(
-                        FaultCode::Conflict,
-                        "unexpected literal match count",
-                    ));
-                }
-                let removed = count
-                    .checked_mul(before.len())
-                    .and_then(|n| text.len().checked_sub(n));
-                let output = count
-                    .checked_mul(after.len())
-                    .and_then(|n| removed.and_then(|r| r.checked_add(n)));
-                if !output.is_some_and(|n| n as u64 <= MAX_BYTES) {
-                    return Err(Fault::new(FaultCode::Unsupported, "output too large"));
-                }
-                Ok(text.replace(before, after).into_bytes())
-            },
-        )
+        let limit = options.limit as usize;
+        self.edit(path, options, save, cancelled, |old| {
+            if old.metadata.is_none() {
+                return Err(Fault::new(FaultCode::StaleRevision, "file missing"));
+            }
+            let text = std::str::from_utf8(&old.bytes)
+                .map_err(|_| Fault::new(FaultCode::Unsupported, "invalid UTF-8"))?;
+            if old.bytes.contains(&0) {
+                return Err(Fault::new(FaultCode::Unsupported, "binary file"));
+            }
+            if text.matches(before).count() != count {
+                return Err(Fault::new(
+                    FaultCode::Conflict,
+                    "unexpected literal match count",
+                ));
+            }
+            let removed = count
+                .checked_mul(before.len())
+                .and_then(|n| text.len().checked_sub(n));
+            let output = count
+                .checked_mul(after.len())
+                .and_then(|n| removed.and_then(|r| r.checked_add(n)));
+            if !output.is_some_and(|n| n <= limit) {
+                return Err(Fault::new(
+                    FaultCode::EditTooLarge,
+                    "output exceeds edit limit",
+                ));
+            }
+            Ok(text.replace(before, after).into_bytes())
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn edit(
         &self,
         path: &Path,
-        expected: &str,
-        preview: bool,
-        mode: Option<u32>,
+        options: EditOptions<'_>,
         save: &mut SaveBackup<'_>,
         cancelled: &dyn Fn() -> bool,
         transform: impl FnOnce(&Snapshot) -> Result<Vec<u8>>,
@@ -758,23 +938,39 @@ impl FileOps {
         let _lock = self.lock(cancelled)?;
         check_cancel(cancelled)?;
         let parent = self.parent(path)?;
-        let old = current(&parent)?;
-        if old.rev != expected {
-            return Err(Fault::new(
-                FaultCode::StaleRevision,
-                "revision differs; reread",
-            ));
+        if matches!(options.expected, RevisionCheck::CreateOnly)
+            && identity_snapshot(&parent)?.metadata.is_some()
+        {
+            return Err(Fault::new(FaultCode::Conflict, "file already exists"));
+        }
+        let old = snapshot(&parent, Some(options.limit))?;
+        match options.expected {
+            RevisionCheck::Exact(expected) if old.rev != expected => {
+                return Err(Fault::new(
+                    FaultCode::StaleRevision,
+                    "revision differs; reread",
+                ));
+            }
+            RevisionCheck::CreateOnly if old.metadata.is_some() => {
+                return Err(Fault::new(FaultCode::Conflict, "file already exists"));
+            }
+            _ => {}
         }
         let bytes = transform(&old)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(Fault::new(FaultCode::Unsupported, "output too large"));
         }
         let new_revision = revision(&bytes);
-        let diff = unified_diff(&parent.path(), &old.bytes, &bytes);
-        if preview {
+        let diff = if options.include_diff {
+            unified_diff(&parent.path(), &old.bytes, &bytes)
+        } else {
+            String::new()
+        };
+        if options.preview {
             return Ok(WriteReceipt {
                 path: parent.path(),
-                revision: old.rev,
+                revision: old.rev.clone(),
+                previous_revision: old.rev,
                 backup: None,
                 preview: true,
                 verified: false,
@@ -793,11 +989,24 @@ impl FileOps {
         }
         let mut temp = tempfile::NamedTempFile::new_in(&parent.proc_path)?;
         temp.write_all(&bytes)?;
+        let mode = if options.strip_special_mode_bits {
+            old.metadata.as_ref().map(|m| m.mode() & 0o777)
+        } else {
+            options.mode
+        };
         preserve_metadata(&old, temp.as_file(), mode)?;
         temp.as_file().sync_all()?;
         let temp_meta = temp.as_file().metadata()?;
         parent.verify()?;
-        if !unchanged(&old, &current(&parent)?) {
+        let actual = if old.metadata.is_none() {
+            identity_snapshot(&parent)?
+        } else {
+            snapshot(&parent, Some(options.limit))?
+        };
+        if !unchanged(&old, &actual) {
+            if matches!(options.expected, RevisionCheck::CreateOnly) && actual.metadata.is_some() {
+                return Err(Fault::new(FaultCode::Conflict, "file already exists"));
+            }
             return Err(Fault::new(
                 FaultCode::StaleRevision,
                 "changed before publication",
@@ -831,8 +1040,8 @@ impl FileOps {
         parent
             .verify()
             .map_err(|_| failure("published but parent changed"))?;
-        let actual =
-            current(&parent).map_err(|_| failure("published but verification read failed"))?;
+        let actual = snapshot(&parent, Some(options.limit))
+            .map_err(|_| failure("published but verification read failed"))?;
         if actual.rev != new_revision
             || !actual
                 .metadata
@@ -844,6 +1053,7 @@ impl FileOps {
         Ok(WriteReceipt {
             path: parent.path(),
             revision: new_revision,
+            previous_revision: old.rev,
             backup: Some(backup),
             preview: false,
             verified: true,
@@ -891,9 +1101,10 @@ impl FileOps {
         }
         self.edit(
             path,
-            expected_revision,
-            false,
-            Some(backup.mode),
+            EditOptions {
+                mode: Some(backup.mode),
+                ..EditOptions::versioned(expected_revision, false)
+            },
             save,
             cancelled,
             |_| Ok(backup.bytes.clone()),
@@ -909,34 +1120,68 @@ impl FileOps {
         let _lock = self.lock(cancelled)?;
         let parent = self.parent(path)?;
         let old = current(&parent)?;
-        let meta = old
-            .metadata
-            .as_ref()
-            .ok_or_else(|| Fault::new(FaultCode::StaleRevision, "created file missing"))?;
         if old.rev != expected {
             return Err(Fault::new(FaultCode::StaleRevision, "created file changed"));
         }
+        Self::remove_verified(&parent, &old, current, cancelled)?;
+        Ok(WriteReceipt {
+            path: parent.path(),
+            revision: "missing".into(),
+            previous_revision: old.rev.clone(),
+            backup: None,
+            preview: false,
+            verified: true,
+            diff: String::new(),
+            removed_revision: Some(old.rev),
+        })
+    }
+
+    /// Unlink a single regular file without requiring read access to its bytes.
+    pub fn delete_file(&self, path: &Path, cancelled: &dyn Fn() -> bool) -> Result<PathBuf> {
+        let _lock = self.lock(cancelled)?;
+        let parent = self.parent(path)?;
+        let old = identity_snapshot(&parent)?;
+        Self::remove_verified(&parent, &old, identity_snapshot, cancelled)?;
+        Ok(parent.path())
+    }
+
+    fn remove_verified(
+        parent: &Parent,
+        old: &Snapshot,
+        inspect: fn(&Parent) -> Result<Snapshot>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let meta = old
+            .metadata
+            .as_ref()
+            .ok_or_else(|| Fault::new(FaultCode::NotFound, "file missing"))?;
         // Private random quarantine avoids deleting an unchecked source name.
         let temp = tempfile::Builder::new()
-            .prefix(".ud-undo-")
+            .prefix(".yesko-quarantine-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&parent.proc_path)?;
-        let quarantine = self.parent(
-            &parent
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(temp.path())?;
+        let quarantine = Parent {
+            named: parent
                 .named
-                .join(
-                    temp.path()
-                        .file_name()
-                        .ok_or_else(|| Fault::new(FaultCode::Io, "missing quarantine name"))?,
-                )
-                .join("retained"),
-        )?;
+                .join(temp.path().file_name().expect("temporary directory name")),
+            proc_path: fd_path(&dir),
+            dir,
+            leaf: "retained".into(),
+        };
         parent.verify()?;
         quarantine.verify()?;
-        if !unchanged(&old, &current(&parent)?) {
-            return Err(Fault::new(FaultCode::StaleRevision, "created file changed"));
+        if !unchanged(old, &inspect(parent)?) {
+            return Err(Fault::new(
+                FaultCode::StaleRevision,
+                "file changed before removal",
+            ));
         }
         check_cancel(cancelled)?;
-        rename(&parent, &parent.leaf, &quarantine, &quarantine.leaf, true)?;
+        rename(parent, &parent.leaf, &quarantine, &quarantine.leaf, true)?;
         // Never let a TempDir destructor remove an unverified moved file.
         let temp_path = temp.keep();
         let retained = |message| Fault::retained(&quarantine.path(), message);
@@ -945,9 +1190,17 @@ impl FileOps {
         sync_directory(&quarantine.dir, "undo-moved-quarantine")
             .map_err(|_| retained("quarantine move completed but quarantine sync failed"))?;
         let moved =
-            current(&quarantine).map_err(|_| retained("quarantined file could not be verified"))?;
-        if moved.rev != old.rev || !moved.metadata.as_ref().is_some_and(|m| same_inode(m, meta)) {
-            if rename(&quarantine, &quarantine.leaf, &parent, &parent.leaf, true).is_ok() {
+            inspect(&quarantine).map_err(|_| retained("quarantined file could not be verified"))?;
+        if moved.rev != old.rev
+            || !moved
+                .metadata
+                .as_ref()
+                .is_some_and(|m| same_after_rename(m, meta))
+        {
+            if parent.verify().is_ok()
+                && quarantine.verify().is_ok()
+                && rename(&quarantine, &quarantine.leaf, parent, &parent.leaf, true).is_ok()
+            {
                 parent
                     .dir
                     .sync_all()
@@ -958,11 +1211,11 @@ impl FileOps {
                 let _ = fs::remove_dir(&temp_path);
                 return Err(Fault::new(
                     FaultCode::StaleRevision,
-                    "created file changed during undo; returned to source",
+                    "file changed during removal; returned to source",
                 ));
             }
             return Err(retained(
-                "created file changed during undo; retained for recovery",
+                "file changed during removal; retained for recovery",
             ));
         }
         quarantine
@@ -970,7 +1223,7 @@ impl FileOps {
             .map_err(|_| retained("quarantine path changed"))?;
         if !unchanged(
             &moved,
-            &current(&quarantine).map_err(|_| retained("quarantine recheck failed"))?,
+            &inspect(&quarantine).map_err(|_| retained("quarantine recheck failed"))?,
         ) {
             return Err(retained("quarantine changed before unlink"));
         }
@@ -990,15 +1243,7 @@ impl FileOps {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             _ => return Err(removed("original path reappeared or absence unverified")),
         }
-        Ok(WriteReceipt {
-            path: parent.path(),
-            revision: "missing".into(),
-            backup: None,
-            preview: false,
-            verified: true,
-            diff: String::new(),
-            removed_revision: Some(old.rev),
-        })
+        Ok(())
     }
 
     pub fn move_file(
@@ -1011,16 +1256,16 @@ impl FileOps {
         self.move_core(source, destination, expected_revision, true, cancelled)
     }
 
-    /// UD move_file: no file-content read, no SHA-256 claim; kernel atomic
+    /// Move without a file-content read; kernel atomic
     /// no-replace rename, inode identity and directory sync verification.
-    pub fn move_file_ud(
+    pub fn move_file_unversioned(
         &self,
         source: &Path,
         destination: &Path,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<UdMoveReceipt> {
+    ) -> Result<UnversionedMoveReceipt> {
         self.move_core(source, destination, None, false, cancelled)?;
-        Ok(UdMoveReceipt {
+        Ok(UnversionedMoveReceipt {
             source: source.to_owned(),
             destination: destination.to_owned(),
             moved: true,
@@ -1038,7 +1283,7 @@ impl FileOps {
         let _lock = self.lock(cancelled)?;
         let inspect = |parent: &Parent| {
             if hash_contents {
-                snapshot(parent, false)
+                snapshot(parent, None)
             } else {
                 identity_snapshot(parent)
             }
@@ -1048,7 +1293,11 @@ impl FileOps {
         let to = self.parent(destination)?;
         if from.path() == to.path() {
             return Err(Fault::new(
-                FaultCode::InvalidParams,
+                if hash_contents {
+                    FaultCode::InvalidParams
+                } else {
+                    FaultCode::Conflict
+                },
                 "same source and destination",
             ));
         }
@@ -1056,7 +1305,7 @@ impl FileOps {
         let meta = old
             .metadata
             .as_ref()
-            .ok_or_else(|| Fault::new(FaultCode::StaleRevision, "source missing"))?;
+            .ok_or_else(|| Fault::new(FaultCode::NotFound, "source missing"))?;
         if expected_revision.is_some_and(|expected| expected != old.rev) {
             return Err(Fault::new(
                 FaultCode::StaleRevision,
@@ -1085,12 +1334,10 @@ impl FileOps {
         let actual = inspect(&to)
             .map_err(|_| failure("move completed but destination verification failed"))?;
         if actual.rev != old.rev
-            || !actual.metadata.as_ref().is_some_and(|m| {
-                same_inode(m, meta)
-                    && m.len() == meta.len()
-                    && m.mtime() == meta.mtime()
-                    && m.mtime_nsec() == meta.mtime_nsec()
-            })
+            || !actual
+                .metadata
+                .as_ref()
+                .is_some_and(|m| same_after_rename(m, meta))
         {
             // Roll back only the destination object just observed, and never
             // overwrite a source name recreated by an independent writer.

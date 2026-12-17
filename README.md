@@ -18,8 +18,6 @@ This is the local **Yesko** Rust source workspace containing 9 first-party crate
 
 The old AI Memory bridge providing `memory_status` and `memory_ask` has been removed **from this workspace**. Its dedicated Rust module, stdio tests and legacy conditional inventory support were removed. Negative inventory tests reject obsolete Memory tool names. A replacement feature can be designed later independently.
 
-This change **does not modify or uninstall** the separate AI Memory repository or running Universal Developer/OmniMCP services.
-
 ## Repository and deployment status
 
 `yesunbileg/Yesko` is **experimental / not production ready**.
@@ -28,9 +26,10 @@ This change **does not modify or uninstall** the separate AI Memory repository o
 
 - `Yesko` (no args): display help; `Yesko --version` displays version. Status/dashboard subcommands have been removed.
 - **Local** is the `yesko` stdio server for OpenCode and Codex. It advertises `capture_screenshot`, `desktop_snapshot` and `window_action`. Agents use their client's file, search and shell tools for development.
-- **Web** is authenticated MCP over HTTP via `yesko-web`. The selectable catalog includes `get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `view_image`, `capture_screenshot`, `search_text`, `search_start`, `search_results`, `search_stop`, and `list_searches`.
+- **Web** is authenticated MCP over HTTP via `yesko-web`. Its selectable catalog includes file inspection (`get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `view_image`), file changes (`create_directory`, `write_file`, `edit_block`, `move_file`, `delete_file`), search (`search_text`, `search_start`, `search_results`, `search_stop`, `list_searches`), and `capture_screenshot`.
 - Start Local with `Yesko mcp --root /absolute/workspace` or `yesko-mcp --root /absolute/workspace`. Register Local only in OpenCode/Codex, and the Web endpoint only in the remote clients. Both advertise the name **Yesko**.
 - Web uses OAuth scope `yesko:tools`. Select each desired tool with `--capability`. Background search uses `/usr/bin/rg` and `yesko-search-worker`. Its state lives in `search/` under the private `--state-dir`, where `security-policy.json` can further restrict `allowedDirectories`.
+- Web saves private, bounded backups for `write_file` and `edit_block` under `backups/` in `--state-dir`. `write_file` requires `overwrite=true` to replace an existing file. `delete_file` permanently removes a single file.
 - Screenshot capture uses the active Wayland display and `/usr/bin/grim`; window inspection and actions use the active Hyprland session.
 - Capitalization matters on Linux. `Yesko` is the new native Rust CLI; any existing lowercase `yesko` launcher may belong to an older unrelated dashboard.
 

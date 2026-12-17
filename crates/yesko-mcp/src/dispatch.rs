@@ -25,6 +25,7 @@ pub enum ToolFailure {
     Backend,
     PermissionRequired,
     PossiblyCompleted,
+    DirectoriesPartiallyCreated,
     External(&'static str),
 }
 
@@ -50,6 +51,13 @@ impl ToolFailure {
             Self::PossiblyCompleted => {
                 "The operation may have partially completed; inspect the state before retrying."
                     .into()
+            }
+            Self::DirectoriesPartiallyCreated => {
+                return json!({
+                    "content": [{"type": "text", "text": "Directory creation was interrupted. Some directories were already created."}],
+                    "isError": true,
+                    "mayHavePartiallyCompleted": true,
+                });
             }
             Self::External(message) => message.chars().take(240).collect(),
         };

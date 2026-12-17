@@ -80,6 +80,7 @@ fn verify_ancestor(file: &File, path: &Path) -> io::Result<()> {
 }
 fn mkdir_at(parent: &File, name: &CString) -> io::Result<()> {
     match cvt(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) }) {
+        Ok(()) => parent.sync_all(),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         r => r,
     }
@@ -135,11 +136,11 @@ pub fn private_dir_recursive(path: &Path) -> io::Result<PathBuf> {
     ensure_dir(path, true)
 }
 pub fn fallback_dir() -> io::Result<PathBuf> {
-    private_dir(&PathBuf::from(format!("/tmp/omnimcp-{}", uid())))
+    private_dir(&PathBuf::from(format!("/tmp/yesko-{}", uid())))
 }
 pub fn runtime_dir(configured: Option<&Path>) -> io::Result<PathBuf> {
     if let Some(base) = configured {
-        let target = base.join("omnimcp");
+        let target = base.join("yesko");
         if let Ok((p, _)) = parent(&target, false) {
             if check_dir(&p).is_ok() {
                 if let Ok(path) = private_dir(&target) {
@@ -172,7 +173,7 @@ fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<bool> {
     let (p, leaf) = parent(path, false)?;
     let mut random = [0u8; 16];
     getrandom::getrandom(&mut random).map_err(|_| io::Error::other("OS randomness unavailable"))?;
-    let temp = CString::new(format!(".omnimcp-{:032x}.tmp", u128::from_ne_bytes(random)))
+    let temp = CString::new(format!(".yesko-{:032x}.tmp", u128::from_ne_bytes(random)))
         .map_err(|_| deny())?;
     let mut file = open_at(
         &p,
@@ -207,6 +208,6 @@ fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<bool> {
 pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_private(path, bytes, true).map(|_| ())
 }
-pub(crate) fn publish_private(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+pub fn publish_private(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     write_private(path, bytes, false)
 }

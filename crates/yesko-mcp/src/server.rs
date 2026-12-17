@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::{
     desktop_tools::{self, LOCAL_TOOL_IDS},
     dispatch::{serve, Registry},
+    file_backups::BackupStore,
+    file_mutations,
     read_capabilities::{self, WEB_TOOL_IDS},
     session_core::SessionBinding,
 };
@@ -25,6 +27,7 @@ pub fn web_capability(name: &str) -> Option<Capability> {
 pub struct ServerConfig {
     pub root: PathBuf,
     pub state_dir: PathBuf,
+    pub backup_dir: PathBuf,
     pub image_worker: Option<PathBuf>,
     pub search_worker: PathBuf,
 }
@@ -37,6 +40,7 @@ impl ServerConfig {
         Self {
             root: root.into(),
             state_dir: state_dir.into(),
+            backup_dir: default_state_base().join("backups"),
             image_worker: bin_dir.as_ref().map(|dir| dir.join("yesko-image-worker")),
             search_worker: bin_dir.map_or_else(PathBuf::new, |dir| dir.join("yesko-search-worker")),
         }
@@ -46,19 +50,18 @@ impl ServerConfig {
         let state = std::env::var_os("YESKO_SEARCH_STATE_DIR")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("XDG_STATE_HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|home| PathBuf::from(home).join(".local/state"))
-                    })
-                    .map(|path| path.join("yesko/search"))
-            })
-            .unwrap_or_default();
+            .unwrap_or_else(|| default_state_base().join("search"));
         Self::new(root, state)
     }
+}
+
+fn default_state_base() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|path| path.join("yesko"))
+        .unwrap_or_default()
 }
 
 /// Explicit, narrow local workspace admission shared by native launchers.
@@ -85,6 +88,8 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let session = SessionBinding::local(&root, &WEB_TOOL_IDS)?;
     let mut reg = Registry::new();
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
+    let backups = BackupStore::new(cfg.backup_dir, root.clone(), cfg.state_dir.clone());
+    file_mutations::register(&mut reg, &root, backups)?;
     read_capabilities::register_shared(
         &mut reg,
         root,
@@ -199,7 +204,26 @@ mod tests {
     fn local_stdio_does_not_dispatch_web_tools() {
         let root = temp_dir("rw");
         let mut reqs = String::from(INIT);
-        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_files\",\"arguments\":{}}}\n");
+        for (id, name) in [
+            "list_files",
+            "create_directory",
+            "delete_file",
+            "edit_block",
+            "move_file",
+            "write_file",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reqs.push_str(
+                &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id + 2, "method": "tools/call",
+                    "params": {"name": name, "arguments": {}}
+                })
+                .to_string(),
+            );
+            reqs.push('\n');
+        }
         let mut out = Vec::new();
         serve_rw(
             Cursor::new(reqs.as_bytes()),
@@ -208,8 +232,11 @@ mod tests {
         )
         .unwrap();
         let s = String::from_utf8(out).unwrap();
-        let reply: Value = serde_json::from_str(s.lines().last().unwrap()).unwrap();
-        assert_eq!(reply["error"]["message"], "Unknown tool");
+        assert_eq!(s.lines().count(), 7);
+        for line in s.lines().skip(1) {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(reply["error"]["message"], "Unknown tool");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

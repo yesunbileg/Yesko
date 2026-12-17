@@ -132,7 +132,7 @@ fn all_omni_operations_and_ud_boundaries() {
         request["op"] = json!(op);
         assert_eq!(omni::validate(&request).unwrap()["readonly"], false);
     }
-    assert_eq!(mcp::tools().as_object().unwrap().len(), 21);
+    assert_eq!(mcp::tools().as_object().unwrap().len(), 23);
     assert!(
         mcp::validate_tool("remote_security_update", &json!({"allowedDirectories":[]})).is_err()
     );

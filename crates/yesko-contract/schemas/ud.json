@@ -497,7 +497,8 @@
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "maxLength": 2048
         },
         "content": {
           "type": "string",
@@ -527,7 +528,8 @@
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "maxLength": 2048
         }
       },
       "required": [
@@ -539,6 +541,40 @@
       "readOnlyHint": false,
       "openWorldHint": false,
       "destructiveHint": true
+    }
+  },
+  "create_directory": {
+    "name": "create_directory",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 2048}
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  "move_file": {
+    "name": "move_file",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "destination": {"type": "string", "minLength": 1, "maxLength": 2048}
+      },
+      "required": ["source", "destination"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
     }
   },
   "run_command": {

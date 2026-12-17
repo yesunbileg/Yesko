@@ -175,6 +175,68 @@ fn rejects_fifo_and_invalid_utf8_edits() {
 }
 
 #[test]
+fn create_directory_bounds_and_reports_partial_cancellation() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FileOps::new(dir.path()).unwrap();
+    let too_deep = "first/".to_owned() + &"a/".repeat(64);
+    assert!(ops
+        .create_directory(Path::new(&too_deep), &|| false)
+        .is_err());
+    let first = dir.path().join("first");
+    assert!(!first.exists());
+    let error = ops
+        .create_directory(Path::new("first/second"), &|| first.exists())
+        .unwrap_err();
+    assert_eq!(error.code, FaultCode::Cancelled);
+    assert!(error.mutation_completed);
+    assert!(!first.join("second").exists());
+    assert!(ops
+        .create_directory(Path::new("first/second"), &|| false)
+        .unwrap());
+    assert!(!ops
+        .create_directory(Path::new("first/second"), &|| false)
+        .unwrap());
+    symlink(&first, dir.path().join("alias")).unwrap();
+    assert!(ops
+        .create_directory(Path::new("alias/other"), &|| false)
+        .is_err());
+    assert!(!first.join("other").exists());
+    std::thread::scope(|threads| {
+        let call = || {
+            ops.create_directory(Path::new("racing/sub"), &|| false)
+                .unwrap()
+        };
+        let first = threads.spawn(call);
+        let second = threads.spawn(call);
+        assert_ne!(first.join().unwrap(), second.join().unwrap());
+    });
+}
+
+#[test]
+fn delete_requires_a_regular_leaf_but_not_read_permission() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FileOps::new(dir.path()).unwrap();
+    let path = dir.path().join("locked");
+    fs::write(&path, b"fixture").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    symlink(&path, dir.path().join("alias")).unwrap();
+    assert!(ops.delete_file(Path::new("alias"), &|| false).is_err());
+    assert!(path.exists());
+    assert_eq!(
+        ops.delete_file(Path::new("locked"), &|| false).unwrap(),
+        path
+    );
+    assert!(!path.exists());
+    assert!(fs::symlink_metadata(dir.path().join("alias"))
+        .unwrap()
+        .is_symlink());
+}
+
+#[test]
 fn independent_writer_during_backup_is_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let ops = FileOps::new(dir.path()).unwrap();

@@ -4,7 +4,7 @@
 use crate::http_policy::{
     remote_host::{Reply, SharedRemoteHost},
     Admission, Claims, HttpPolicy, Rejection, Request as PilotRequest, HEADER_TIMEOUT, MAX_BODY,
-    MAX_HEADER, REQUEST_TIMEOUT, TOOLS_SCOPE, TOOL_TIMEOUT,
+    MAX_HEADER, MAX_OAUTH_BODY, REQUEST_TIMEOUT, TOOLS_SCOPE, TOOL_TIMEOUT,
 };
 use crate::server::{web_capability, ServerConfig};
 use http_body_util::{BodyExt, Full};
@@ -420,9 +420,10 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
     {
         return failure(406, "accept_required");
     }
+    let body_limit = if mcp { MAX_BODY } else { MAX_OAUTH_BODY };
     if get("content-length")
         .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| n > MAX_BODY as u64)
+        .is_some_and(|n| n > body_limit as u64)
     {
         return failure(413, "payload_too_large");
     }
@@ -431,7 +432,7 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| 400u16)?;
             let data_frame = frame.into_data().map_err(|_| 400u16)?;
-            if data.len().saturating_add(data_frame.len()) > MAX_BODY {
+            if data.len().saturating_add(data_frame.len()) > body_limit {
                 return Err(413);
             }
             data.extend_from_slice(&data_frame);

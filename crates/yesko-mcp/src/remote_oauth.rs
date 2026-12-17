@@ -743,6 +743,7 @@ impl Gateway {
             return Err("workspace identity changed during startup");
         }
         g.server.state_dir = routes.dir.join("search");
+        g.server.backup_dir = routes.dir.join("backups");
         g.oauth_routes = Some(routes);
         Ok(g)
     }

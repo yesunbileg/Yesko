@@ -225,7 +225,7 @@ fn ud_unversioned_move_does_not_require_read_permission() {
     let ino = fs::metadata(&a).unwrap().ino();
     fs::set_permissions(&a, fs::Permissions::from_mode(0o000)).unwrap();
     let r = ops
-        .move_file_ud(Path::new("a"), Path::new("b"), &|| false)
+        .move_file_unversioned(Path::new("a"), Path::new("b"), &|| false)
         .unwrap();
     assert!(r.moved);
     assert_eq!(r.source, Path::new("a"));

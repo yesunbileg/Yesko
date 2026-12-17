@@ -193,7 +193,7 @@ fn backup_does_not_replace_existing_file_and_invalid_config_fails() {
 fn runtime_directory_and_cleanup_lifo() {
     let tmp = Scratch::new();
     let runtime = private_paths::runtime_dir(Some(&tmp.0)).unwrap();
-    assert_eq!(runtime, tmp.0.join("omnimcp"));
+    assert_eq!(runtime, tmp.0.join("yesko"));
     let path = runtime.join("state.json");
     let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut beacon = safety::Beacon::init(path.clone(), 1.0).unwrap();

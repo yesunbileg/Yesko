@@ -84,7 +84,10 @@ fn raw(
 ) -> Response {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    write!(s,"POST /mcp HTTP/1.1\r\nHost: fixture.example\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n{}{}Content-Length: {}\r\n\r\n{body}",sid.map(|v|format!("Mcp-Session-Id: {v}\r\nMCP-Protocol-Version: 2025-03-26\r\n")).unwrap_or_default(),extra,body.len()).unwrap();
+    write!(s,"POST /mcp HTTP/1.1\r\nHost: fixture.example\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n{}{}Content-Length: {}\r\n\r\n",sid.map(|v|format!("Mcp-Session-Id: {v}\r\nMCP-Protocol-Version: 2025-03-26\r\n")).unwrap_or_default(),extra,body.len()).unwrap();
+    if body.len() <= yesko_mcp::http_policy::MAX_BODY {
+        s.write_all(body.as_bytes()).unwrap();
+    }
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     let (headers, body) = out.split_once("\r\n\r\n").unwrap();
@@ -370,7 +373,14 @@ fn real_loopback_oauth_session_read_and_revoke() {
     assert_eq!(denied.json()["result"]["isError"], true);
     assert_eq!(raw(addr, &a, Some(&sid), "not-json", "").status, 400);
     assert_eq!(
-        raw(addr, &a, Some(&sid), &" ".repeat(65537), "").status,
+        raw(
+            addr,
+            &a,
+            Some(&sid),
+            &" ".repeat(yesko_mcp::http_policy::MAX_BODY + 1),
+            ""
+        )
+        .status,
         413
     );
     assert_eq!(
