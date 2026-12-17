@@ -15,8 +15,9 @@ use crate::{
     dispatch::{CallContext, Registry, Tool, ToolFailure},
 };
 
-/// Stable capability IDs equal the public tool names.
-pub(crate) const SHARED_TOOL_IDS: [&str; 10] = [
+/// Workspace and desktop capabilities available to authenticated Web clients.
+pub(crate) const WEB_TOOL_IDS: [&str; 11] = [
+    "capture_screenshot",
     "get_file_info",
     "list_files",
     "list_searches",
@@ -28,11 +29,12 @@ pub(crate) const SHARED_TOOL_IDS: [&str; 10] = [
     "search_text",
     "view_image",
 ];
-pub fn shared_capability(name: &str) -> Option<Capability> {
-    if !SHARED_TOOL_IDS.contains(&name) {
+pub(crate) fn capability(name: &str) -> Option<Capability> {
+    if !WEB_TOOL_IDS.contains(&name) && !crate::desktop_tools::LOCAL_TOOL_IDS.contains(&name) {
         return None;
     }
     let effect = match tools().get(name).map(|tool| &tool["annotations"]) {
+        _ if name == "window_action" => Effect::Destructive,
         None => Effect::Read, // Yesko's additional read tools.
         Some(annotations) if annotations["readOnlyHint"] == true => Effect::Read,
         Some(annotations) if annotations["destructiveHint"] == true => Effect::Destructive,
@@ -661,7 +663,7 @@ fn register_validated(
     reg.register(tool)
 }
 
-/// Both ingresses register the same workspace capabilities. The legacy flag
+/// Register workspace capabilities for the Web ingress. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
 /// it does not grant permission. The host-supplied gate is held throughout execution.
 pub(crate) fn register_shared<P, G>(
@@ -1045,7 +1047,7 @@ where
 #[cfg(test)]
 mod paging_r3_tests {
     use super::*;
-    use crate::server::{build_registry, ServerConfig};
+    use crate::server::{build_web_registry, ServerConfig};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
@@ -1095,7 +1097,7 @@ mod paging_r3_tests {
     }
 
     fn registry(root: &Path) -> Registry {
-        build_registry(ServerConfig::new(root, root.join("unused-state"))).unwrap()
+        build_web_registry(ServerConfig::new(root, root.join("unused-state"))).unwrap()
     }
 
     fn call(registry: &Registry, args: Value) -> Result<Value, ToolFailure> {

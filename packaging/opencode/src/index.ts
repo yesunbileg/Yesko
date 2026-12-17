@@ -92,9 +92,7 @@ export function resolveYeskoBinary(explicitPath?: string): string {
       return path.resolve(cand);
     }
   }
-  throw new Error(
-    "yesko-mcp Rust binary not found; legacy OmniMCP fallback is disabled."
-  );
+  throw new Error("yesko-mcp Rust binary not found.");
 }
 
 export class YeskoStdioClient {

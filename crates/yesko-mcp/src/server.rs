@@ -6,8 +6,20 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::dispatch::{serve, Registry};
-pub use crate::read_capabilities::shared_capability;
+use crate::{
+    desktop_tools::{self, LOCAL_TOOL_IDS},
+    dispatch::{serve, Registry},
+    read_capabilities::{self, WEB_TOOL_IDS},
+    session_core::SessionBinding,
+};
+use yesko_auth::session::Capability;
+
+pub fn web_capability(name: &str) -> Option<Capability> {
+    WEB_TOOL_IDS
+        .contains(&name)
+        .then(|| read_capabilities::capability(name))
+        .flatten()
+}
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -68,11 +80,12 @@ pub fn admit_mcp_root(root: &Path) -> Result<PathBuf, &'static str> {
     Ok(canonical)
 }
 
-pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
+pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let root = admit_mcp_root(&cfg.root)?;
-    let session = crate::session_core::SessionBinding::local(&root)?;
+    let session = SessionBinding::local(&root, &WEB_TOOL_IDS)?;
     let mut reg = Registry::new();
-    crate::read_capabilities::register_shared(
+    desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
+    read_capabilities::register_shared(
         &mut reg,
         root,
         cfg.image_worker,
@@ -81,6 +94,15 @@ pub fn build_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
         false,
         || Ok(()),
     )?;
+    reg.bind_session(session)?;
+    Ok(reg)
+}
+
+pub fn build_local_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
+    let root = admit_mcp_root(&cfg.root)?;
+    let session = SessionBinding::local(&root, &LOCAL_TOOL_IDS)?;
+    let mut reg = Registry::new();
+    desktop_tools::register_local(&mut reg, cfg.image_worker)?;
     reg.bind_session(session)?;
     Ok(reg)
 }
@@ -97,7 +119,8 @@ impl Write for SyncStdout {
 }
 
 pub fn serve_stdio(cfg: ServerConfig) -> io::Result<()> {
-    let reg = build_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let reg =
+        build_local_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let stdin = io::stdin();
     let mut out = SyncStdout;
     serve(stdin.lock(), &mut out, &reg)
@@ -108,7 +131,8 @@ pub fn serve_rw<R: BufRead, W: Write + Send>(
     writer: &mut W,
     cfg: ServerConfig,
 ) -> io::Result<()> {
-    let reg = build_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let reg =
+        build_local_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     serve(reader, writer, &reg)
 }
 
@@ -149,7 +173,7 @@ mod tests {
             .iter()
             .filter_map(|v| v["name"].as_str())
             .collect();
-        assert_eq!(names, crate::read_capabilities::SHARED_TOOL_IDS);
+        assert_eq!(names, LOCAL_TOOL_IDS);
         for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {
             assert!(
                 !names.contains(&removed),
@@ -172,12 +196,10 @@ mod tests {
     }
 
     #[test]
-    fn serve_rw_initialize_and_read_write_confined() {
+    fn local_stdio_does_not_dispatch_web_tools() {
         let root = temp_dir("rw");
-        fs::write(root.join("hello.txt"), "hi").unwrap();
         let mut reqs = String::from(INIT);
-        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_files\",\"arguments\":{\"path\":\".\"}}}\n");
-        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"/etc/passwd\"}}}\n");
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_files\",\"arguments\":{}}}\n");
         let mut out = Vec::new();
         serve_rw(
             Cursor::new(reqs.as_bytes()),
@@ -186,23 +208,25 @@ mod tests {
         )
         .unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("\\\"hello.txt\\\""), "output was: {s}");
-        assert!(s.contains("\"id\":3"));
+        let reply: Value = serde_json::from_str(s.lines().last().unwrap()).unwrap();
+        assert_eq!(reply["error"]["message"], "Unknown tool");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn invalid_root_cannot_create_local_session() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(build_registry(ServerConfig::new(dir.path().join("absent"), dir.path())).is_err());
+        assert!(
+            build_local_registry(ServerConfig::new(dir.path().join("absent"), dir.path())).is_err()
+        );
     }
     #[test]
-    fn local_read_does_not_create_search_state() {
+    fn web_read_does_not_create_search_state() {
         use std::sync::{atomic::AtomicBool, Arc};
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::write(dir.path().join("doc.txt"), b"hello").unwrap();
-        let registry = build_registry(ServerConfig::new(dir.path(), &state)).unwrap();
+        let registry = build_web_registry(ServerConfig::new(dir.path(), &state)).unwrap();
         let result = registry
             .invoke_tool(
                 "read_file",
@@ -232,7 +256,8 @@ mod root_session_regression {
         let root = dir.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("doc.txt"), b"inside").unwrap();
-        let registry = build_registry(ServerConfig::new(&root, dir.path().join("state"))).unwrap();
+        let registry =
+            build_web_registry(ServerConfig::new(&root, dir.path().join("state"))).unwrap();
         std::fs::rename(&root, dir.path().join("old-root")).unwrap();
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("doc.txt"), b"replacement").unwrap();
@@ -256,7 +281,8 @@ mod root_session_regression {
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(root.join("doc.txt"), b"inside").unwrap();
         std::fs::write(outside.join("doc.txt"), b"outside").unwrap();
-        let registry = build_registry(ServerConfig::new(&root, dir.path().join("state"))).unwrap();
+        let registry =
+            build_web_registry(ServerConfig::new(&root, dir.path().join("state"))).unwrap();
         std::fs::rename(&root, dir.path().join("old-root")).unwrap();
         symlink(&outside, &root).unwrap();
         assert_eq!(

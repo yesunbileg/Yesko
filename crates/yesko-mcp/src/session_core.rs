@@ -1,8 +1,5 @@
 //! Trusted local registry session. Remote ingress must authorize its own grant.
-use crate::{
-    dispatch::ToolFailure,
-    read_capabilities::{shared_capability, SHARED_TOOL_IDS},
-};
+use crate::{dispatch::ToolFailure, read_capabilities::capability};
 use serde_json::Value;
 use std::{
     fs::{File, OpenOptions},
@@ -61,7 +58,7 @@ impl SessionBinding {
             root,
         }
     }
-    pub(crate) fn local(root: &Path) -> Result<Self, &'static str> {
+    pub(crate) fn local(root: &Path, tools: &[&str]) -> Result<Self, &'static str> {
         let principal = Principal::local("trusted-local-stdio-launcher")
             .map_err(|_| "invalid local principal")?;
         let sequence = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
@@ -73,9 +70,9 @@ impl SessionBinding {
         let grant = SessionGrant::new(
             identity.clone(),
             scope.clone(),
-            SHARED_TOOL_IDS
-                .into_iter()
-                .map(|id| shared_capability(id).expect("static capability")),
+            tools
+                .iter()
+                .map(|id| capability(id).expect("static capability")),
             f64::MAX,
         )
         .map_err(|_| "invalid local grant")?;
@@ -86,7 +83,7 @@ impl SessionBinding {
         Ok(binding)
     }
     pub(crate) fn permits(&self, name: &str) -> bool {
-        let Some(capability) = shared_capability(name) else {
+        let Some(capability) = capability(name) else {
             return false;
         };
         self.root
@@ -99,7 +96,7 @@ impl SessionBinding {
             })
     }
     pub(crate) fn authorize(&self, name: &str, args: &Value) -> Result<(), ToolFailure> {
-        let capability = shared_capability(name).ok_or(ToolFailure::PermissionRequired)?;
+        let capability = capability(name).ok_or(ToolFailure::PermissionRequired)?;
         let root = self.scope.workspace();
         if !self.root.as_ref().is_some_and(|r| r.matches(root)) {
             return Err(ToolFailure::PermissionRequired);

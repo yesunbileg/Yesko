@@ -11,7 +11,7 @@ fn claims() -> Claims {
         client_id: "synthetic".into(),
         resource: RESOURCE.into(),
         expires_at: 200.0,
-        scopes: vec!["ud:tools".into()],
+        scopes: vec![TOOLS_SCOPE.into()],
     }
 }
 fn req() -> Request<'static> {
@@ -33,7 +33,7 @@ fn allow(id: &str) -> bool {
     id == "synthetic"
 }
 fn rejected(r: Request<'_>, status: u16) {
-    let p = policy("ud:tools", true);
+    let p = policy(TOOLS_SCOPE, true);
     assert_eq!(
         p.admit(&r, 100.0, verify, allow).err().unwrap().status,
         status
@@ -48,10 +48,10 @@ fn resource_scope_and_boundary() {
         "https://synthetic.example/other",
         "https://synthetic.example/mcp#",
     ] {
-        assert!(HttpPolicy::new(bad, "ud:tools", true).is_err(), "{bad}");
+        assert!(HttpPolicy::new(bad, TOOLS_SCOPE, true).is_err(), "{bad}");
     }
     assert!(HttpPolicy::new(RESOURCE, "ud:status", true).is_err());
-    let p = policy("ud:tools", true);
+    let p = policy(TOOLS_SCOPE, true);
     assert!(matches!(
         p.admit(&req(), 100.0, verify, allow).unwrap(),
         Admission::Mcp(_)
@@ -123,7 +123,7 @@ fn resource_scope_and_boundary() {
 }
 #[test]
 fn auth_and_revalidation_fail_closed() {
-    let p = policy("ud:tools", true);
+    let p = policy(TOOLS_SCOPE, true);
     let r = req();
     let err = p.admit(&r, 200.0, verify, allow).err().unwrap();
     assert_eq!(err.status, 401);
@@ -180,7 +180,7 @@ fn auth_and_revalidation_fail_closed() {
 }
 #[test]
 fn concurrency_guard_releases() {
-    let p = policy("ud:tools", true);
+    let p = policy(TOOLS_SCOPE, true);
     let held: Vec<_> = (0..8)
         .map(|_| p.admit(&req(), 100.0, verify, allow).unwrap())
         .collect();
@@ -226,7 +226,7 @@ fn exact_loopback_host_is_enforced() {
         },
         403,
     );
-    let p = policy("ud:tools", true);
+    let p = policy(TOOLS_SCOPE, true);
     assert!(p
         .admit(
             &Request {
@@ -243,7 +243,7 @@ fn exact_loopback_host_is_enforced() {
 #[test]
 fn scoped_calls_discovery_and_live_auth_match() {
     use yesko_auth::session::{Action, Capability, Effect, Scope, SessionGrant};
-    let p = policy("ud:tools", true);
+    let p = policy(TOOLS_SCOPE, true);
     let r = req();
     let Admission::Mcp(session) = p.admit(&r, 100.0, verify, allow).unwrap() else {
         panic!()
@@ -435,8 +435,8 @@ fn removed_status_scope_is_rejected_before_admission() {
     assert!(HttpPolicy::with_admission(RESOURCE, "ud:status", false, admission.clone()).is_err());
     assert!(HttpPolicy::new(RESOURCE, "ud:status", true).is_err());
     assert!(HttpPolicy::new(RESOURCE, "ud:status", false).is_err());
-    assert!(HttpPolicy::new(RESOURCE, "ud:tools", true).is_ok());
-    assert!(HttpPolicy::new(RESOURCE, "ud:tools", false).is_ok());
+    assert!(HttpPolicy::new(RESOURCE, TOOLS_SCOPE, true).is_ok());
+    assert!(HttpPolicy::new(RESOURCE, TOOLS_SCOPE, false).is_ok());
     // An attempted status policy may not acquire the shared request budget.
     assert!(admission.try_acquire().is_ok());
 }

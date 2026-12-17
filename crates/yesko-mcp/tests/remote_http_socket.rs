@@ -12,6 +12,7 @@ use yesko_auth::{
     grants::{AuthMethod, Client, Config, OAuth},
     session::{Capability, Effect},
 };
+use yesko_mcp::http_policy::TOOLS_SCOPE;
 use yesko_mcp::remote_http::*;
 const RESOURCE: &str = "https://fixture.example/mcp";
 const REDIRECT: &str = "https://client.fixture/callback";
@@ -45,7 +46,7 @@ fn issue_at(o: &mut OAuth, id: &str, n: u64) -> String {
             REDIRECT,
             CHALLENGE,
             Some(RESOURCE),
-            &["ud:tools"],
+            &[TOOLS_SCOPE],
             n,
             |_| true,
         )
@@ -112,7 +113,7 @@ fn real_loopback_oauth_session_read_and_revoke() {
     let png = include_bytes!("../../yesko-platform/tests/fixtures/png");
     std::fs::write(root.join("fixture.png"), png).unwrap();
     let mut o = OAuth::open(
-        Config::new(RESOURCE, "ud:tools", vec![REDIRECT.into()], None).unwrap(),
+        Config::new(RESOURCE, TOOLS_SCOPE, vec![REDIRECT.into()], None).unwrap(),
         None,
         vec![],
         now(),
@@ -155,7 +156,7 @@ fn real_loopback_oauth_session_read_and_revoke() {
     let g = Arc::new(
         Gateway::new(
             RESOURCE,
-            "ud:tools",
+            TOOLS_SCOPE,
             root.canonicalize().unwrap(),
             vec!["a".into(), "b".into(), "expired".into()],
             caps,

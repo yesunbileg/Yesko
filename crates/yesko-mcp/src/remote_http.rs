@@ -4,9 +4,9 @@
 use crate::http_policy::{
     remote_host::{Reply, SharedRemoteHost},
     Admission, Claims, HttpPolicy, Rejection, Request as PilotRequest, HEADER_TIMEOUT, MAX_BODY,
-    MAX_HEADER, REQUEST_TIMEOUT, TOOL_TIMEOUT,
+    MAX_HEADER, REQUEST_TIMEOUT, TOOLS_SCOPE, TOOL_TIMEOUT,
 };
-use crate::server::{shared_capability, ServerConfig};
+use crate::server::{web_capability, ServerConfig};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
@@ -86,10 +86,10 @@ pub struct Gateway {
 
 fn valid_capabilities(capabilities: &[Capability]) -> bool {
     !capabilities.is_empty()
-        && capabilities.len() <= crate::read_capabilities::SHARED_TOOL_IDS.len()
+        && capabilities.len() <= crate::read_capabilities::WEB_TOOL_IDS.len()
         && capabilities
             .iter()
-            .all(|cap| shared_capability(cap.id()).as_ref() == Some(cap))
+            .all(|cap| web_capability(cap.id()).as_ref() == Some(cap))
         && capabilities
             .iter()
             .map(Capability::id)
@@ -109,7 +109,7 @@ impl Gateway {
         capabilities: Vec<Capability>,
         issuer: Arc<Mutex<OAuth>>,
     ) -> Result<Self, &'static str> {
-        if oauth_scope != "ud:tools"
+        if oauth_scope != TOOLS_SCOPE
             || !root.is_dir()
             || root.canonicalize().ok().as_ref() != Some(&root)
             || allowed.is_empty()
@@ -119,7 +119,7 @@ impl Gateway {
         {
             return Err("invalid owner gateway configuration");
         }
-        HttpPolicy::new(resource, oauth_scope, oauth_scope == "ud:tools")?;
+        HttpPolicy::new(resource, oauth_scope, true)?;
         let root_identity = crate::session_core::RootIdentity::pin(&root)?;
         let server = ServerConfig::local(&root);
         let scope = Scope::new(root, resource).map_err(|_| "invalid workspace scope")?;
@@ -147,7 +147,7 @@ impl Gateway {
         HttpPolicy::with_admission(
             &self.resource,
             &self.oauth_scope,
-            self.oauth_scope == "ud:tools",
+            true,
             self.admission.clone(),
         )
     }

@@ -14,6 +14,7 @@ use yesko_auth::{
 };
 
 pub const MAX_BODY: usize = 65_536;
+pub const TOOLS_SCOPE: &str = "yesko:tools";
 pub const MAX_HEADER: usize = 8192;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -137,7 +138,7 @@ impl HttpPolicy {
         {
             return Err("expected exact HTTPS MCP resource");
         }
-        if scope != "ud:tools" {
+        if scope != TOOLS_SCOPE {
             return Err("invalid scope");
         }
         let host = match url.host().ok_or("missing resource host")? {

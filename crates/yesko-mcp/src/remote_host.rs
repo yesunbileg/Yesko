@@ -2,7 +2,7 @@
 //! The outer HTTP adapter owns bounded parsing, session routing, headers,
 //! real OAuth verification, clocks and transport cancellation. No listener.
 use super::*;
-use crate::server::{shared_capability, ServerConfig};
+use crate::server::{web_capability, ServerConfig};
 use std::sync::{Arc, Mutex};
 
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -190,7 +190,7 @@ impl RemoteHost {
                     state.phase = Phase::Initializing;
                     Ok(result(
                         id,
-                        json!({"protocolVersion":protocol,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"Yesko Web","version":"0.3.0"},"instructions":crate::dispatch::INSTRUCTIONS}),
+                        json!({"protocolVersion":protocol,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"Yesko","version":"0.3.0"},"instructions":crate::dispatch::WEB_INSTRUCTIONS}),
                     ))
                 }
                 "initialize" => Ok(error(id, -32600, "Already initialized")),
@@ -278,7 +278,7 @@ impl SharedBackend {
         {
             return Err("remote workspace must be a canonical existing directory");
         }
-        let registry = crate::server::build_registry(config)?;
+        let registry = crate::server::build_web_registry(config)?;
         Ok(Self { scope, registry })
     }
     fn descriptors(&self) -> Result<Vec<(Value, Capability)>, &'static str> {
@@ -289,7 +289,7 @@ impl SharedBackend {
                 let name = descriptor["name"]
                     .as_str()
                     .ok_or("invalid shared descriptor")?;
-                let capability = shared_capability(name).ok_or("missing shared capability")?;
+                let capability = web_capability(name).ok_or("missing Web capability")?;
                 Ok((descriptor, capability))
             })
             .collect()
@@ -298,7 +298,7 @@ impl SharedBackend {
 impl ToolBackend for SharedBackend {
     fn validate(&self, name: &str, action: &Action) -> bool {
         action.scope() == &self.scope
-            && shared_capability(name).as_ref() == Some(action.capability())
+            && web_capability(name).as_ref() == Some(action.capability())
             && self.scope.workspace().canonicalize().ok().as_deref() == Some(self.scope.workspace())
     }
     fn invoke(

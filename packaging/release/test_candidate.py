@@ -46,9 +46,9 @@ class CandidateTests(unittest.TestCase):
 
     @staticmethod
     def fixture_details(gate):
-        if gate == "warm_read":
+        if gate == "warm_catalog":
             return {"samples": 20, "p50_ms": 1, "p95_ms": 2,
-                    "scope": "direct stdio synthetic read, not gateway/model"}
+                    "scope": "Local stdio tools/list"}
         return {"command": c.LOCAL_COMMANDS[gate], "exit": 0,
                 "client_version": "synthetic fixture", "output": " ".join(c.LOCAL_MARKERS[gate])}
 
@@ -223,9 +223,9 @@ class CandidateTests(unittest.TestCase):
         for gate in c.LOCAL:
             self.assertTrue(c.valid_local_details(gate, self.fixture_details(gate)))
             self.assertFalse(c.valid_local_details(gate, {"fixture": True}))
-        bad = self.fixture_details("warm_read")
+        bad = self.fixture_details("warm_catalog")
         bad["p95_ms"] = float("nan")
-        self.assertFalse(c.valid_local_details("warm_read", bad))
+        self.assertFalse(c.valid_local_details("warm_catalog", bad))
         bad = self.fixture_details("codex")
         bad["exit"] = 1
         self.assertFalse(c.valid_local_details("codex", bad))

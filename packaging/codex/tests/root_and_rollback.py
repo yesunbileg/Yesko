@@ -17,8 +17,7 @@ INIT = [
                 "clientInfo": {"name": "root-audit", "version": "1"},
                 "capabilities": {}}},
     {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-     "params": {"name": "list_files", "arguments": {"path": "."}}},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
 ]
 
 
@@ -64,19 +63,17 @@ class RootAndRollback(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("YESKO_MCP_ROOT", result.stderr)
 
-    def test_f04_explicit_root_is_used_for_real_read(self):
+    def test_f04_explicit_root_can_start_local_desktop_registry(self):
         with tempfile.TemporaryDirectory(prefix="yesko-root-test-") as tmp:
             env = os.environ.copy()
             env["YESKO_MCP_BIN"] = str(RUNTIME)
             env["YESKO_MCP_ROOT"] = tmp
-            Path(tmp, "test.txt").write_text("SYNTH_ONLY")
             result = run([PLUGIN / "yesko/bin/yesko-mcp"], env, cwd=PLUGIN / "yesko")
             self.assertEqual(result.returncode, 0, result.stderr)
             message = next(x for x in map(json.loads, result.stdout.splitlines())
                            if x.get("id") == 2)
-            data = json.loads(message["result"]["content"][0]["text"])
-            self.assertEqual(data["path"], tmp)
-            self.assertIn("test.txt", [x["name"] for x in data["entries"]])
+            self.assertEqual({tool["name"] for tool in message["result"]["tools"]},
+                             {"capture_screenshot", "desktop_snapshot", "window_action"})
 
     def test_f05_missing_binary_must_not_leave_new_plugin(self):
         with tempfile.TemporaryDirectory(prefix="yesko-rollback-") as tmp:

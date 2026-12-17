@@ -81,7 +81,7 @@ fn initialize_list_call_ping_and_notification() {
     assert_eq!(rows.len(), 4);
     assert_eq!(
         response(&rows, &json!(0))["result"]["serverInfo"]["name"],
-        "Universal Developer"
+        "Yesko"
     );
     assert_eq!(
         response(&rows, &json!(0))["result"]["protocolVersion"],

@@ -1,8 +1,11 @@
-//! Source-level regression gates for the standalone, non-deployed Rust MCP preview.
+//! Workspace tool regression gates against the same registry used by Yesko Web.
 #![cfg(target_os = "linux")]
 use serde_json::{json, Value};
 use std::{fs, io::Cursor, path::Path};
-use yesko_mcp::server::{serve_rw, ServerConfig};
+use yesko_mcp::{
+    dispatch::serve,
+    server::{build_web_registry, ServerConfig},
+};
 
 fn exchange(root: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
     exchange_with_config(ServerConfig::new(root, root), calls)
@@ -34,7 +37,8 @@ fn exchange_with_config(mut config: ServerConfig, calls: &[(&str, Value)]) -> Ve
     let binary = Path::new(env!("CARGO_BIN_EXE_yesko-mcp"));
     config.image_worker = Some(binary.with_file_name("yesko-image-worker"));
     config.search_worker = binary.with_file_name("yesko-search-worker");
-    serve_rw(Cursor::new(input.into_bytes()), &mut output, config).expect("valid stdio exchange");
+    let registry = build_web_registry(config).unwrap();
+    serve(Cursor::new(input.into_bytes()), &mut output, &registry).expect("valid tool exchange");
     let text = String::from_utf8(output).expect("JSON-RPC output is UTF-8");
     text.lines()
         .map(|line| serde_json::from_str(line).expect("JSON-RPC line"))
@@ -68,6 +72,7 @@ fn discovery_advertises_implemented_tools_and_ud_search_contracts() {
     assert_eq!(
         names,
         [
+            "capture_screenshot",
             "get_file_info",
             "list_files",
             "list_searches",
@@ -478,7 +483,8 @@ fn revision_cursor_stale_result_over_live_stdio() {
         .unwrap();
     let worker = std::thread::spawn(move || {
         let mut writer = server.try_clone().unwrap();
-        serve_rw(BufReader::new(server), &mut writer, config).unwrap();
+        let registry = build_web_registry(config).unwrap();
+        serve(BufReader::new(server), &mut writer, &registry).unwrap();
     });
     let mut reader = BufReader::new(client.try_clone().unwrap());
     let mut receive = || {
@@ -569,7 +575,7 @@ fn shared_search_is_confined_strict_utf8_and_bounded() {
 }
 
 #[test]
-fn ud_background_search_retains_pages_across_stdio_launches() {
+fn background_search_retains_pages_across_registry_reopens() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
     let fixture = tempfile::tempdir().unwrap();

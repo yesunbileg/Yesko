@@ -18,7 +18,7 @@ fn verify(token: &str) -> Option<Claims> {
         client_id: client.into(),
         resource: RESOURCE.into(),
         expires_at: 200.0,
-        scopes: vec!["ud:tools".into()],
+        scopes: vec![TOOLS_SCOPE.into()],
     })
 }
 fn allow(_: &str) -> bool {
@@ -73,7 +73,7 @@ impl ToolBackend for Backend {
     }
 }
 fn host() -> RemoteHost {
-    let p = HttpPolicy::new(RESOURCE, "ud:tools", true).unwrap();
+    let p = HttpPolicy::new(RESOURCE, TOOLS_SCOPE, true).unwrap();
     let Admission::Mcp(s) = p
         .admit(&request(b"{}", "Bearer synthetic-a"), 100.0, verify, allow)
         .unwrap()
@@ -291,13 +291,13 @@ fn expiry_during_validation_and_notifications_do_not_invoke() {
 }
 
 #[test]
-fn shared_remote_host_reads_the_same_fixture_as_local_stdio() {
+fn remote_host_uses_the_web_registry_for_workspace_reads() {
     use std::io::Cursor;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("fixture.txt"), b"shared-core-proof\n").unwrap();
     let state = root.join("unused-state");
-    let policy = HttpPolicy::new(RESOURCE, "ud:tools", true).unwrap();
+    let policy = HttpPolicy::new(RESOURCE, TOOLS_SCOPE, true).unwrap();
     let scope = Scope::new(&root, RESOURCE).unwrap();
     let identity = {
         let Admission::Mcp(s) = policy
@@ -349,12 +349,10 @@ fn shared_remote_host_reads_the_same_fixture_as_local_stdio() {
     .join("\n")
         + "\n";
     let mut out = Vec::new();
-    yesko_mcp::server::serve_rw(
-        Cursor::new(packet.as_bytes()),
-        &mut out,
-        yesko_mcp::server::ServerConfig::new(&root, &state),
-    )
-    .unwrap();
+    let registry =
+        yesko_mcp::server::build_web_registry(yesko_mcp::server::ServerConfig::new(&root, &state))
+            .unwrap();
+    yesko_mcp::dispatch::serve(Cursor::new(packet.as_bytes()), &mut out, &registry).unwrap();
     let local: Vec<Value> = String::from_utf8(out)
         .unwrap()
         .lines()

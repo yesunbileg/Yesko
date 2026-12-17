@@ -9,7 +9,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 use yesko_mcp::remote_http::{owner_decide, owner_pending, serve, Gateway, WebConfig};
-use yesko_mcp::server::shared_capability;
+use yesko_mcp::server::web_capability;
 
 fn main() {
     if let Err(e) = run() {
@@ -62,8 +62,7 @@ fn run() -> Result<(), String> {
                 clients.push((id.to_owned(), redirect.to_owned()));
             }
             ("serve", "--capability") => caps.push(
-                shared_capability(&args.next().ok_or_else(usage)?)
-                    .ok_or("invalid capability ID")?,
+                web_capability(&args.next().ok_or_else(usage)?).ok_or("invalid capability ID")?,
             ),
             ("serve", "--loopback-only") if !loopback => loopback = true,
             ("decide", "--request") if request.is_none() => {
@@ -137,5 +136,5 @@ fn run() -> Result<(), String> {
     }
 }
 fn usage() -> String {
-    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope ud:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nStatic public PKCE clients only; no refresh or dynamic registration. External TLS/tunnel routing is not configured by this binary.".into()
+    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope yesko:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nStatic public PKCE clients only; no refresh or dynamic registration. External TLS/tunnel routing is not configured by this binary.".into()
 }

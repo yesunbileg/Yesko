@@ -1,19 +1,20 @@
 {
   "name": "yesko",
   "version": "0.3.0",
-  "description": "Local Yesko Rust MCP tools and safe desktop/workspace workflow for Codex.",
+  "description": "Yesko Wayland and Hyprland desktop tools for Codex.",
   "license": "MIT",
   "interface": {
     "displayName": "Yesko",
     "shortDescription": "Yesko Rust MCP tools",
-    "longDescription": "Connect Codex to the native Yesko Rust MCP server with fail-closed security, confined filesystem inspection, and bounded file inspection.",
+    "longDescription": "Capture the Wayland desktop and inspect or operate Hyprland windows.",
     "category": "Developer Tools",
     "capabilities": [
       "Read",
-      "Interactive"
+      "Interactive",
+      "Write"
     ],
     "defaultPrompt": [
-      "List and read files in my configured workspace with Yesko."
+      "Show the windows in my active Hyprland session."
     ],
     "logo": "./assets/icon.svg",
     "composerIcon": "./assets/icon.svg"

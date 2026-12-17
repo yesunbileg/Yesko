@@ -87,17 +87,15 @@ binary_found = binary is not None
 print(f"binary_found={str(binary_found).lower()}")
 if not binary_found:
     print("mcp_connected=false")
-    print("test_read_ok=false")
+    print("test_dispatch_ok=false")
     print("ready=false")
     print("Yesko OpenCode plugin requires yesko-mcp binary (set YESKO_MCP_BIN or install yesko-mcp).", file=sys.stderr)
     sys.exit(127)
 binary = str(Path(binary).resolve())
 
 mcp_connected = False
-test_read_ok = False
+test_dispatch_ok = False
 with tempfile.TemporaryDirectory(prefix="yesko-opencode-verify-") as root:
-    probe = Path(root) / "yesko_probe.txt"
-    probe.write_text("yesko-ready-check\n", encoding="utf-8")
     packet = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
          "params": {"protocolVersion": "2025-03-26",
@@ -106,7 +104,8 @@ with tempfile.TemporaryDirectory(prefix="yesko-opencode-verify-") as root:
         {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-         "params": {"name": "read_file", "arguments": {"path": "yesko_probe.txt"}}},
+          "params": {"name": "capture_screenshot", "arguments": {
+              "target": {"kind": "region", "x": 0, "y": 0, "width": 0, "height": 1}}}},
     ]
     proc = subprocess.run(
         [binary, "--root", root],
@@ -117,19 +116,20 @@ with tempfile.TemporaryDirectory(prefix="yesko-opencode-verify-") as root:
         rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         r2 = next((r for r in rows if r.get("id") == 2), {})
         tools = r2.get("result", {}).get("tools", [])
-        mcp_connected = any(t.get("name") == "read_file" for t in tools)
+        mcp_connected = {t.get("name") for t in tools} == {
+            "capture_screenshot", "desktop_snapshot", "window_action",
+        }
         r3 = next((r for r in rows if r.get("id") == 3), {})
         res3 = r3.get("result", {})
-        if not res3.get("isError") and res3.get("content"):
-            payload = json.loads(res3["content"][0]["text"])
-            test_read_ok = payload.get("content") == "yesko-ready-check\n"
+        test_dispatch_ok = res3.get("isError") is True and (
+            res3.get("content") == [{"type": "text", "text": "Invalid tool arguments."}])
 
-ready = binary_found and mcp_connected and test_read_ok
+ready = binary_found and mcp_connected and test_dispatch_ok
 print(f"mcp_connected={str(mcp_connected).lower()}")
-print(f"test_read_ok={str(test_read_ok).lower()}")
+print(f"test_dispatch_ok={str(test_dispatch_ok).lower()}")
 print(f"ready={str(ready).lower()}")
 if not ready:
-    print("Yesko OpenCode plugin verification failed during MCP handshake/read.", file=sys.stderr)
+    print("Yesko OpenCode plugin verification failed during MCP handshake/dispatch.", file=sys.stderr)
     sys.exit(1)
 (stage / "runtime.json").write_text(json.dumps(binary) + "\n", encoding="utf-8")
 PY

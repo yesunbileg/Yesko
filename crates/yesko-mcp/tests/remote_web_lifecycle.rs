@@ -59,7 +59,7 @@ fn authorize(state: &str, client: &str) -> String {
             ("client_id", client),
             ("redirect_uri", REDIRECT),
             ("resource", RESOURCE),
-            ("scope", "ud:tools"),
+            ("scope", yesko_mcp::http_policy::TOOLS_SCOPE),
             ("state", state),
             ("code_challenge", CHALLENGE),
             ("code_challenge_method", "S256")
@@ -134,7 +134,7 @@ fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Com
             "--resource",
             RESOURCE,
             "--scope",
-            "ud:tools",
+            yesko_mcp::http_policy::TOOLS_SCOPE,
             "--client",
             "a=https://client.fixture/callback",
             "--client",
@@ -380,7 +380,7 @@ fn executable_full_oauth_lifecycle() {
         payload(call(request_id, "list_searches", json!({})))["searches"][0],
         json!({"id":id,"state":"succeeded","resultCount":1})
     );
-    // Local stdio can reopen the same private search store and gets the same page.
+    // Reopen the same Web store and verify the retained page.
     let packet = [
         init(),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -393,12 +393,12 @@ fn executable_full_oauth_lifecycle() {
     .map(|message| format!("{message}\n"))
     .concat();
     let mut local = Vec::new();
-    yesko_mcp::server::serve_rw(
-        Cursor::new(packet),
-        &mut local,
-        yesko_mcp::server::ServerConfig::new(&root, state.join("search")),
-    )
+    let registry = yesko_mcp::server::build_web_registry(yesko_mcp::server::ServerConfig::new(
+        &root,
+        state.join("search"),
+    ))
     .unwrap();
+    yesko_mcp::dispatch::serve(Cursor::new(packet), &mut local, &registry).unwrap();
     let reply: Value =
         serde_json::from_str(String::from_utf8(local).unwrap().lines().last().unwrap()).unwrap();
     assert_eq!(

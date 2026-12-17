@@ -677,7 +677,7 @@ impl Gateway {
             return Err("invalid static client or exact redirect");
         }
         // Verify the selected policy before creating durable state.
-        super::HttpPolicy::new(&cfg.resource, &cfg.scope, cfg.scope == "ud:tools")?;
+        super::HttpPolicy::new(&cfg.resource, &cfg.scope, true)?;
         if !super::valid_capabilities(&cfg.capabilities) {
             return Err("invalid tool capabilities");
         }

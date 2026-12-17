@@ -35,7 +35,7 @@ describe("Yesko OpenCode native plugin", () => {
     }
   });
 
-  test("availability fails closed without legacy OmniMCP fallback when binary is missing", () => {
+  test("availability reports a missing binary", () => {
     const client = new YeskoStdioClient({
       binaryPath: "/nonexistent/yesko-mcp-missing",
     });
@@ -46,7 +46,6 @@ describe("Yesko OpenCode native plugin", () => {
 
   test("loads via local stdio and forwards the server's tool catalog", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yesko-opencode-test-"));
-    fs.writeFileSync(path.join(tmp, "hello.txt"), "hello opencode\n");
 
     const plugin = await createYeskoPlugin({
       binaryPath: YESKO_BIN,
@@ -56,25 +55,14 @@ describe("Yesko OpenCode native plugin", () => {
     try {
       expect(plugin.client.isLoaded()).toBe(true);
       expect(plugin.skippedDuplicateRegistration).toBe(false);
-      expect(Object.keys(plugin.tools)).toContain("yesko_read_file");
-      expect(Object.keys(plugin.tools)).toContain("yesko_list_files");
-      expect(Object.keys(plugin.tools)).toContain("yesko_search_start");
-      expect(Object.keys(plugin.tools)).toContain("yesko_search_stop");
-      expect(Object.keys(plugin.tools)).not.toContain("yesko_machine_status");
-      expect(Object.keys(plugin.tools)).not.toContain("yesko_codex_usage");
-      expect(Object.keys(plugin.tools)).not.toContain("yesko_write_file");
-
-      const readRes = await plugin.client.callTool("read_file", {
-        path: "hello.txt",
+      expect(Object.keys(plugin.tools).sort()).toEqual([
+        "yesko_capture_screenshot", "yesko_desktop_snapshot", "yesko_window_action",
+      ]);
+      const invalidCapture = await plugin.client.callTool("capture_screenshot", {
+        target: { kind: "region", x: 0, y: 0, width: 0, height: 1 },
       });
-      expect(readRes.isError).toBeUndefined();
-      const text = (readRes.content as Array<{ text: string }>)[0].text;
-      expect(JSON.parse(text).content).toBe("hello opencode\n");
-
-      const travRes = await plugin.client.callTool("read_file", {
-        path: "../etc/passwd",
-      });
-      expect(travRes.isError).toBe(true);
+      expect(invalidCapture.isError).toBe(true);
+      expect(invalidCapture.content).toEqual([{ type: "text", text: "Invalid tool arguments." }]);
 
       const writeRes = await plugin.client.callTool("write_file", {
         path: "hello.txt",

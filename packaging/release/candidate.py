@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import time
 
-REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_read", "web_e2e", "security")
+REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_catalog", "web_e2e", "security")
 BINS = ("Yesko", "yesko-mcp", "yesko-image-worker", "yesko-search-worker")
 WEB_BIN = "yesko-web"
 PROFILES = ("debug", "release")
@@ -235,13 +235,11 @@ def isolated_env(base, binary):
     env["OPENCODE_CONFIG_DIR"] = str(base / "opencode")
     return env
 
-def warm_read(binary, base, env):
+def warm_catalog(binary, base, env):
     import select
     import signal
     root = base / "warm"
     root.mkdir()
-    marker = root / "probe.txt"
-    marker.write_text("candidate warm read\n")
     proc = subprocess.Popen([str(binary), "--root", str(root)], env=env,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True)
@@ -273,17 +271,17 @@ def warm_read(binary, base, env):
         samples = []
         for i in range(25):
             start = time.perf_counter_ns()
-            result = call({"jsonrpc":"2.0","id":i+2,"method":"tools/call",
-                           "params":{"name":"read_file","arguments":{"path":marker.name}}})
+            result = call({"jsonrpc":"2.0","id":i+2,"method":"tools/list","params":{}})
             elapsed = (time.perf_counter_ns() - start) / 1e6
-            payload = json.loads(result["content"][0]["text"])
-            if payload["path"] != str(marker) or payload["content"] != marker.read_text():
-                raise ValueError("incorrect warm read")
+            if sorted(tool["name"] for tool in result["tools"]) != [
+                "capture_screenshot", "desktop_snapshot", "window_action",
+            ]:
+                raise ValueError("incorrect Local catalog")
             if i >= 5:
                 samples.append(elapsed)
         samples.sort()
         return {"samples":len(samples), "p50_ms":(samples[9]+samples[10])/2,
-                "p95_ms":samples[18], "scope":"direct stdio synthetic read, not gateway/model"}
+                 "p95_ms":samples[18], "scope":"Local stdio tools/list"}
     finally:
         proc.stdin.close()
         try:
@@ -303,20 +301,19 @@ LOCAL_COMMANDS = {
     "bun": ["bun", "test", "packaging/opencode/tests/plugin.test.ts"],
 }
 LOCAL_MARKERS = {
-    "codex": ["CODEX_CANDIDATE_EXACT_ROOT_READ_PASS", "CODEX_CANDIDATE_VERIFIED_IMAGE_PASS",
-              "CODEX_CANDIDATE_UD_SEARCH_PASS", "CODEX_UNINSTALL_PASS"],
-    "rollback": ["Ran 6 tests", "OK"],
+    "codex": ["CODEX_YESKO_LOCAL_CATALOG_PASS", "CODEX_UNINSTALL_PASS"],
+    "rollback": ["Ran 8 tests", "OK"],
     "opencode": ["OPENCODE_V2_PLUGIN_ACTIVE_AND_MCP_CONNECTED_PASS", "OPENCODE_UNINSTALL_PASS"],
-    "bun": ["5 pass", "0 fail"],
+    "bun": ["6 pass", "0 fail"],
 }
 
 def valid_local_details(gate, details):
     if not isinstance(details, dict):
         return False
-    if gate == "warm_read":
+    if gate == "warm_catalog":
         p50, p95 = details.get("p50_ms"), details.get("p95_ms")
         return (details.get("samples") == 20 and
-                details.get("scope") == "direct stdio synthetic read, not gateway/model" and
+                details.get("scope") == "Local stdio tools/list" and
                 all(type(x) in (int, float) and math.isfinite(x) for x in (p50, p95)) and
                 0 <= p50 <= p95)
     output, version = details.get("output"), details.get("client_version")
@@ -344,8 +341,8 @@ def local_check(archive, expected, gate, receipt):
         repo = base / "source"
         binary = base / "bin/yesko-mcp"
         env = isolated_env(base, binary)
-        if gate == "warm_read":
-            details = warm_read(binary, base, env)
+        if gate == "warm_catalog":
+            details = warm_catalog(binary, base, env)
         else:
             args = LOCAL_COMMANDS[gate]
             # Never inherit provider credentials or production config.
