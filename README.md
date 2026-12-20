@@ -47,9 +47,9 @@ export YESKO_MCP_BIN="$PWD/target/debug/yesko-mcp"
 export YESKO_MCP_ROOT="/absolute/path/to/your/project"
 ```
 
-Start or restart Codex from that shell. The [Codex launcher](packaging/codex/yesko/bin/yesko-mcp) requires `YESKO_MCP_ROOT` in the Codex process environment unless you pass `--root` directly. It refuses to use the plugin cache as a default workspace. The installer tests a temporary directory, so a successful install does not configure your project root.
+Start Codex from that shell to use `YESKO_MCP_ROOT`, or save a default workspace with `sh packaging/codex/install.sh --root /absolute/path/to/your/project`. The [Codex launcher](packaging/codex/yesko/bin/yesko-mcp) requires an explicit workspace and does not use the plugin cache as a default.
 
-- [Codex](packaging/codex/yesko/README.md): `sh packaging/codex/install.sh` registers the local marketplace. Check `codex plugin list --json` for enabled `yesko@yesko-local` and `codex mcp list --json` for one enabled `yesko` server. These lists show registration, not a live connection.
+- [Codex](packaging/codex/yesko/README.md): `sh packaging/codex/install.sh` registers the local marketplace. Check `codex plugin list --json --marketplace yesko-local` for enabled `yesko@yesko-local` and `codex mcp list --json` for one enabled `yesko` server. These lists show registration, not a live connection.
 - [OpenCode v2](packaging/opencode/README.md): `sh packaging/opencode/install.sh` installs the auto-discovered plugin and records the binary path. Use `/reload` if the plugin has not appeared.
 - Isolated smoke tests require the built binaries and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` checks the desktop catalog and dispatch through the registered launcher. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.

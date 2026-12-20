@@ -6,14 +6,13 @@ Codex plugin for Yesko's Local Wayland and Hyprland tools.
 
 1. Build `yesko-mcp` and `yesko-image-worker` using the [workspace build command](../../../README.md#codex-and-opencode-plugin-qa).
 2. Ensure `yesko-mcp` is on PATH or set `YESKO_MCP_BIN` in the Codex environment.
-3. Set `YESKO_MCP_ROOT=/absolute/path/to/your/project` in the **Codex process environment** before starting Codex, or pass an explicit `--root` to the MCP launcher. The plugin will **fail closed** without an explicit root; Codex starts plugins from its cache, which is not your workspace.
-4. Run `sh packaging/codex/install.sh` from the repository root.
+3. From the repository root, run `sh packaging/codex/install.sh --root /absolute/path/to/your/project` to save the default workspace in Codex's plugin data directory. Alternatively, install without `--root` and set `YESKO_MCP_ROOT` in the **Codex process environment**. An explicit launcher `--root` or `YESKO_MCP_ROOT` overrides the saved root. The plugin requires one of those sources; Codex starts plugins from its cache, which is not your workspace.
 
 The installer calls Codex's official `plugin marketplace add` and `plugin add` commands, then verifies that `yesko@yesko-local` and its MCP server are enabled. It does not manually write to `config.toml` or replace other plugins.
 
 ## Verification
 
-- `codex plugin list --json` — `yesko@yesko-local` must be enabled.
+- `codex plugin list --json --marketplace yesko-local` — `yesko@yesko-local` must be enabled.
 - `codex mcp list --json` — exactly one `yesko` MCP server.
 - `python3 packaging/codex/tests/live_smoke.py` — isolated marketplace installation, MCP handshake, Local tool discovery, dispatch, and uninstall.
 

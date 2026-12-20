@@ -3,6 +3,26 @@
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+workspace=
+if [ "$#" -ne 0 ]; then
+    if [ "$#" -ne 2 ] || [ "$1" != "--root" ]; then
+        echo 'Usage: install.sh [--root ABSOLUTE_DIRECTORY]' >&2
+        exit 2
+    fi
+    workspace=$(python3 - "$2" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if not root.is_absolute() or not root.is_dir():
+    sys.exit("Yesko Codex plugin: --root must be an existing absolute directory")
+root = root.resolve()
+if root == Path("/") or "\n" in str(root):
+    sys.exit("Yesko Codex plugin: invalid workspace root")
+print(root)
+PY
+)
+fi
 if ! command -v codex >/dev/null 2>&1; then
   echo 'Yesko Codex plugin: codex CLI is not installed' >&2
   exit 127
@@ -28,7 +48,8 @@ PY
 
 # Capture what was installed before this invocation so a post-registration
 # failure cannot leave a new plugin or marketplace behind.
-was_plugin=$(codex plugin list --json | python3 -c '
+plugin_list=$(codex plugin list --json --marketplace yesko-local)
+was_plugin=$(printf '%s\n' "$plugin_list" | python3 -c '
 import json, sys
 items = [p for p in json.load(sys.stdin).get("installed", [])
          if p.get("pluginId") == "yesko@yesko-local"]
@@ -36,24 +57,19 @@ if items and not all(p.get("enabled") for p in items):
     sys.exit("Existing Yesko plugin is disabled; refusing to change its state")
 print("1" if items else "0")
 ')
-export YESKO_CODEX_INSTALL_SOURCE="$script_dir"
-was_marketplace=$(codex plugin marketplace list --json | python3 -c '
-import json, os, sys
-source = os.environ["YESKO_CODEX_INSTALL_SOURCE"]
-items = [m for m in json.load(sys.stdin).get("marketplaces", [])
-         if m.get("name") == "yesko-local"]
-if items and any(os.path.realpath(m.get("root", "")) != os.path.realpath(source) for m in items):
-    sys.exit("Marketplace yesko-local belongs to another source; refusing to modify")
-print("1" if items else "0")
-')
+codex_home="${CODEX_HOME:-${HOME:?}/.codex}"
+case "$codex_home" in /*) ;; *) echo 'CODEX_HOME must be absolute' >&2; exit 2 ;; esac
+marketplace_owner=$(python3 -B "$script_dir/marketplace_owner.py" "$script_dir")
+if [ "$marketplace_owner" = foreign ]; then
+    echo 'Marketplace yesko-local belongs to another source; refusing to modify' >&2
+    exit 2
+fi
 # Reinstall/update can replace the existing plugin's cached files even
 # when subsequent verification fails. Snapshot ONLY Yesko's cache, never
 # another marketplace or plugin. A failed update restores those exact bytes.
 rollback_dir=
 cache_dir=
 if [ "$was_plugin" -eq 1 ]; then
-    codex_home="${CODEX_HOME:-${HOME:?}/.codex}"
-    case "$codex_home" in /*) ;; *) echo 'CODEX_HOME must be absolute' >&2; exit 2 ;; esac
     cache_base="$codex_home/plugins/cache/yesko-local"
     cache_dir="$cache_base/yesko"
     if [ -L "$cache_base" ] || [ -L "$cache_dir" ] || [ ! -d "$cache_dir" ]; then
@@ -88,13 +104,13 @@ rollback() {
 }
 trap rollback EXIT
 
-if [ "$was_marketplace" -eq 0 ]; then added_marketplace=1; fi
+if [ "$marketplace_owner" = missing ]; then added_marketplace=1; fi
 codex plugin marketplace add "$script_dir" >/dev/null
 if [ "$was_plugin" -eq 0 ]; then added_plugin=1; fi
 codex plugin add yesko@yesko-local >/dev/null
 
 # Check the client registry, not a copied file.
-codex plugin list --json | python3 -c '
+codex plugin list --json --marketplace yesko-local | python3 -c '
 import json, sys
 plugins = json.load(sys.stdin).get("installed", [])
 if not any(p.get("pluginId") == "yesko@yesko-local" and p.get("enabled") for p in plugins):
@@ -111,13 +127,14 @@ print(json.dumps(matches[0].get("transport", {})))
 
 echo "installed=true (yesko@yesko-local)"
 
-# Verify binary, MCP handshake, and a real test read independently.
-python3 - "$launcher_json" "$script_dir" <<'PY'
+# Verify the binary, MCP handshake and dispatch before saving the workspace.
+python3 - "$launcher_json" "$script_dir" "$workspace" <<'PY'
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 transport = json.loads(sys.argv[1])
 script_dir = Path(sys.argv[2])
+workspace = sys.argv[3]
 
 def find_binary():
     env_bin = os.environ.get("YESKO_MCP_BIN", "").strip()
@@ -182,9 +199,28 @@ with tempfile.TemporaryDirectory(prefix="yesko-codex-verify-") as root:
 ready = binary_found and mcp_connected and test_dispatch_ok
 print(f"mcp_connected={str(mcp_connected).lower()}")
 print(f"test_dispatch_ok={str(test_dispatch_ok).lower()}")
-print(f"ready={str(ready).lower()}")
 if not ready:
+    print("ready=false")
     print("Yesko Codex plugin installed, but MCP handshake or dispatch probe failed.", file=sys.stderr)
     sys.exit(1)
+if workspace:
+    plugin_env = transport.get("env", {})
+    plugin_data = Path(plugin_env.get("PLUGIN_DATA", ""))
+    plugin_root = Path(plugin_env.get("PLUGIN_ROOT", ""))
+    if not plugin_data.is_absolute() or not plugin_root.is_absolute() or (
+        Path(cmd[0]).resolve() != (plugin_root / "bin/yesko-mcp").resolve()
+    ):
+        sys.exit("Yesko Codex plugin: Codex did not provide a plugin data directory")
+    plugin_data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=plugin_data, delete=False) as stage:
+        staged = Path(stage.name)
+        try:
+            stage.write((workspace + "\n").encode("utf-8"))
+            stage.close()
+            staged.replace(plugin_data / "workspace-root")
+        finally:
+            staged.unlink(missing_ok=True)
+    print("workspace_root=" + workspace)
+print("ready=true")
 PY
 echo "Installed and verified Yesko Codex plugin (yesko@yesko-local)."

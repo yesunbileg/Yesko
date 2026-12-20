@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 REPO = Path(__file__).resolve().parents[3]
 PLUGIN = REPO / "packaging/codex"
@@ -22,17 +23,28 @@ def main():
     with tempfile.TemporaryDirectory(prefix="yesko-codex-smoke-") as tmp:
         root = Path(tmp) / "workspace"
         root.mkdir()
-        env = dict(os.environ, CODEX_HOME=tmp, YESKO_MCP_BIN=str(BIN.resolve()),
-                   YESKO_MCP_ROOT=str(root))
+        config = Path(tmp) / "config.toml"
+        broken = {"source_type": "local", "source": str(Path(tmp) / "missing-marketplace")}
+        config.write_text(
+            "[marketplaces.broken-marketplace]\n"
+            f"source_type = {json.dumps(broken['source_type'])}\n"
+            f"source = {json.dumps(broken['source'])}\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ, CODEX_HOME=tmp, YESKO_MCP_BIN=str(BIN.resolve()))
+        env.pop("YESKO_MCP_ROOT", None)
+        cmd(["sh", str(PLUGIN / "install.sh"), "--root", str(root)], env)
         cmd(["sh", str(PLUGIN / "install.sh")], env)
-        cmd(["sh", str(PLUGIN / "install.sh")], env)
-        plugins = json.loads(cmd(["codex", "plugin", "list", "--json"], env))
+        plugins = json.loads(cmd(
+            ["codex", "plugin", "list", "--json", "--marketplace", "yesko-local"], env
+        ))
         assert any(p.get("pluginId") == "yesko@yesko-local" and p.get("enabled")
                    for p in plugins["installed"])
         servers = json.loads(cmd(["codex", "mcp", "list", "--json"], env))
         yesko = [s for s in servers if s.get("name") == "yesko" and s.get("enabled")]
         assert len(yesko) == 1
         transport = yesko[0]["transport"]
+        env.update(transport.get("env") or {})
         packet = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize",
              "params": {"protocolVersion": "2025-03-26",
@@ -59,6 +71,9 @@ def main():
         cmd(["sh", str(PLUGIN / "uninstall.sh")], env)
         remaining = json.loads(cmd(["codex", "mcp", "list", "--json"], env))
         assert not any(s.get("name") == "yesko" for s in remaining)
+        assert tomllib.loads(config.read_text())["marketplaces"] == {
+            "broken-marketplace": broken
+        }
         print("CODEX_UNINSTALL_PASS")
 
 

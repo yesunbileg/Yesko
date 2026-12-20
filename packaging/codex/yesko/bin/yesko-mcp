@@ -50,6 +50,9 @@ if [ "$has_root" -eq 0 ] && [ "$has_help" -eq 0 ]; then
     # Codex runs this launcher from its plugin cache, not the user's workspace.
     # Never silently grant reads to the plugin directory.
     root_dir="${YESKO_MCP_ROOT:-}"
+    if [ -z "$root_dir" ] && [ -n "${PLUGIN_DATA:-}" ] && [ -f "$PLUGIN_DATA/workspace-root" ]; then
+        IFS= read -r root_dir < "$PLUGIN_DATA/workspace-root"
+    fi
     case "$root_dir" in
         /*) ;;
         *) echo 'Yesko plugin: set YESKO_MCP_ROOT to an absolute intended workspace, or pass --root' >&2; exit 2 ;;
