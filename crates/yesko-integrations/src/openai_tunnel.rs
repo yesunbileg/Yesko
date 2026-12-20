@@ -9,8 +9,10 @@ use std::{
     time::Duration,
 };
 
-pub const TUNNEL_UNIT: &str = "universal-developer-personal-tunnel.service";
-pub const REMOTE_UNIT: &str = "universal-developer-remote.service";
+pub const TUNNEL_UNIT: &str = "yesko-personal-tunnel.service";
+pub const REMOTE_UNIT: &str = "yesko-web.service";
+const KEY_FILE: &str = "YESKO_TUNNEL_API_KEY_FILE";
+const LEGACY_KEY_FILE: &str = "UD_TUNNEL_API_KEY_FILE";
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -125,7 +127,7 @@ impl Config {
         }
         let tunnel_id = value("CONTROL_PLANE_TUNNEL_ID")
             .ok_or_else(|| invalid("local tunnel ID unavailable"))?;
-        let key_file = value("UD_TUNNEL_API_KEY_FILE");
+        let key_file = value(KEY_FILE).or_else(|| value(LEGACY_KEY_FILE));
         let inline_key = value("CONTROL_PLANE_API_KEY");
         if [Some(tunnel_id), key_file, inline_key]
             .into_iter()
@@ -192,7 +194,7 @@ impl Config {
             }
         } else if self.inline_key.is_none() {
             return Err(invalid(
-                "set CONTROL_PLANE_API_KEY or UD_TUNNEL_API_KEY_FILE",
+                "set CONTROL_PLANE_API_KEY or YESKO_TUNNEL_API_KEY_FILE",
             ));
         }
         let mut command = Command::new(mcp_dir.join("bin/tunnel-client-runtime"));
@@ -204,15 +206,18 @@ impl Config {
             .env("HEALTH_LISTEN_ADDR", &self.health_addr)
             .env("MCP_COMMAND", rust_mcp_command)
             .env_remove("NODE_ENV")
+            .env_remove("YESKO_TEST_ROOT")
             .env_remove("UD_TEST_ROOT");
         if let Some(path) = &self.key_file {
             command
-                .env("UD_TUNNEL_API_KEY_FILE", path)
+                .env(KEY_FILE, path)
+                .env(LEGACY_KEY_FILE, path)
                 .env_remove("CONTROL_PLANE_API_KEY");
         } else if let Some(key) = &self.inline_key {
             command
                 .env("CONTROL_PLANE_API_KEY", key)
-                .env_remove("UD_TUNNEL_API_KEY_FILE");
+                .env_remove(KEY_FILE)
+                .env_remove(LEGACY_KEY_FILE);
         }
         Ok(command)
     }

@@ -146,7 +146,7 @@ fn source_regressions() {
     });
     assert!(d.image_content(PNG).is_ok());
     assert_eq!(
-        Decoder::new(Path::new("/nonexistent/ud-worker")).image_content(PNG),
+        Decoder::new(Path::new("/nonexistent/yesko-image-worker")).image_content(PNG),
         Err(ImageError::DecoderUnavailable)
     );
 }

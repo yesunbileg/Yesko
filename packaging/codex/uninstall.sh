@@ -1,5 +1,5 @@
 #!/bin/sh
-# Remove only this Yesko plugin, never any OmniMCP or unrelated plugin.
+# Remove only this Yesko plugin.
 set -eu
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 if ! command -v codex >/dev/null 2>&1; then

@@ -53,7 +53,7 @@ pub struct InteractiveSpec {
     pub args: Vec<String>,
 }
 
-/// Typed transport-neutral equivalent of UD process state fields.
+/// Transport-independent background job and interactive process state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobView {
     pub id: String,
@@ -469,7 +469,7 @@ impl Runtime {
             next_retention: Instant::now() + RETENTION_INTERVAL,
         };
         let worker = thread::Builder::new()
-            .name("ud-native-jobs".into())
+            .name("yesko-native-jobs".into())
             .spawn(move || run_service(&mut service, receiver, priority_receiver, &flag))?;
         Ok(Self {
             client: Client {

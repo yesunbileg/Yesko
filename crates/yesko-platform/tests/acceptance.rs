@@ -216,7 +216,7 @@ fn root_lock_wait_is_cancellable_across_independent_descriptors() {
 }
 
 #[test]
-fn ud_unversioned_move_does_not_require_read_permission() {
+fn unversioned_move_does_not_require_read_permission() {
     let dir = tempfile::tempdir().unwrap();
     let ops = FileOps::new(dir.path()).unwrap();
     let a = dir.path().join("a");
@@ -239,7 +239,7 @@ fn ud_unversioned_move_does_not_require_read_permission() {
 
 #[test]
 fn root_lock_child_fixture() {
-    let Some(root) = std::env::var_os("UD_FILEOPS_TEST_LOCK_ROOT") else {
+    let Some(root) = std::env::var_os("YESKO_FILEOPS_TEST_LOCK_ROOT") else {
         return;
     };
     let ops = FileOps::new(Path::new(&root)).unwrap();
@@ -272,7 +272,7 @@ fn cooperating_process_lock_is_enforced() {
     );
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "root_lock_child_fixture"])
-        .env("UD_FILEOPS_TEST_LOCK_ROOT", dir.path())
+        .env("YESKO_FILEOPS_TEST_LOCK_ROOT", dir.path())
         .output()
         .unwrap();
     assert!(

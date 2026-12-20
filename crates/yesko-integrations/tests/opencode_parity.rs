@@ -366,7 +366,7 @@ mod discovery_tests {
                 let path = std::path::absolute(std::env::temp_dir())
                     .unwrap()
                     .join(format!(
-                        "ud-opencode-discovery-{}-{}",
+                        "yesko-opencode-discovery-{}-{}",
                         std::process::id(),
                         NEXT.fetch_add(1, Ordering::Relaxed)
                     ));

@@ -496,7 +496,7 @@ fn launch_job(
     if !helper.is_absolute() || !cwd.is_absolute() {
         return Err(bad("absolute helper and cwd required"));
     }
-    // Match the existing UD argument limits; authorization remains with the caller.
+    // Match the Web command argument limits; authorization remains with the caller.
     if command.is_empty()
         || command.chars().count() > 256
         || command.contains('\0')
@@ -762,7 +762,7 @@ mod sidecar_tests {
     #[test]
     fn private_sidecar_reads_and_appends_reject_symlink_and_public_mode() {
         let root = std::env::temp_dir().join(format!(
-            "ud-sidecar-{}",
+            "yesko-sidecar-{}",
             super::super::random_hex().unwrap()
         ));
         let _ledger = Supervisor::open(&root).unwrap();

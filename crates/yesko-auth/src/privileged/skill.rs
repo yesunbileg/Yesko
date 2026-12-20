@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-pub const NAME: &str = "omnimcp";
+pub const NAME: &str = "yesko";
 pub const AGENTS: &[(&str, &[&str])] = &[
     (
         "antigravity",
@@ -173,9 +173,9 @@ pub fn install(home: &Path, source: &Path, agents: &[&str], copy: bool) -> io::R
         return Err(invalid("canonical target is not owned"));
     }
     // Stage the new canonical copy before touching the existing copy.
-    let stage = base.join(".omnimcp-stage");
+    let stage = base.join(".yesko-stage");
     copy_tree(source, &stage)?;
-    let old = base.join(".omnimcp-old");
+    let old = base.join(".yesko-old");
     if meta(&old)?.is_some() {
         fs::remove_dir_all(&stage)?;
         return Err(invalid("previous installation recovery directory exists"));

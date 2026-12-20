@@ -213,7 +213,7 @@ fn execute(
     // Start input pump before spawning: if the child cannot be created, helper
     // exits and the detached input thread terminates with the helper process.
     let _input = thread::Builder::new()
-        .name("ud-pty-input".into())
+        .name("yesko-pty-input".into())
         .spawn(move || receive_input(channel, input_master))?;
     let mut child = cmd.spawn()?;
     drop(cmd); // parent must close all slave copies to observe terminal EOF.

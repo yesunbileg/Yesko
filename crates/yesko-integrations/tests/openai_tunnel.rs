@@ -65,6 +65,13 @@ fn credential_file_precedence_and_missing_key() {
     assert!(cfg
         .start_command(Path::new("/fixture/mcp"), "yesko-mcp stdio")
         .is_err());
+    let cfg = Config::from_settings(&settings(&[
+        ("CONTROL_PLANE_TUNNEL_ID", "fixture"),
+        ("UD_TUNNEL_API_KEY_FILE", "/legacy-key"),
+        ("YESKO_TUNNEL_API_KEY_FILE", "/current-key"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.client_args().last().unwrap(), "file:/current-key");
 }
 
 #[test]
@@ -178,6 +185,12 @@ fn systemd_stop_requires_project_ownership_and_stops_remote_first() {
     assert_eq!(commands.len(), 2);
     assert!(!commands[0].1);
     assert!(commands[1].1);
-    assert_eq!(commands[0].0.get_args().last().unwrap(), REMOTE_UNIT);
-    assert_eq!(commands[1].0.get_args().last().unwrap(), TUNNEL_UNIT);
+    assert_eq!(
+        commands[0].0.get_args().last().unwrap(),
+        "yesko-web.service"
+    );
+    assert_eq!(
+        commands[1].0.get_args().last().unwrap(),
+        "yesko-personal-tunnel.service"
+    );
 }

@@ -10,7 +10,7 @@ use yesko_exec::{native_worker::*, Recovery, Status, Supervisor};
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("ud-native-{}-{}", std::process::id(), {
+        let p = std::env::temp_dir().join(format!("yesko-native-{}-{}", std::process::id(), {
             static C: AtomicU64 = AtomicU64::new(0);
             C.fetch_add(1, Ordering::Relaxed)
         }));
@@ -544,7 +544,7 @@ fn interactive_gate_rejects_non_gate_packet() {
     assert!(!t.0.join(format!("{}.log", r.job.id)).exists());
 }
 
-// The original UD worker merges stderr into stdout in the child, not in two
+// The worker merges stderr into stdout in the child, not in two
 // independent reader threads. Sequential writes must keep their byte order.
 #[test]
 fn long_command_preserves_merged_stream_order() {

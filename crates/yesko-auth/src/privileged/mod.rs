@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 pub const MAX_REQUEST: usize = 1024 * 1024;
-pub const HELPER: &str = "/usr/local/libexec/omnimcp-file-helper";
-pub const POLICY: &str = "/etc/omnimcp/allowed-configs.json";
-pub const BACKUP_BASE: &str = "/var/lib/omnimcp/backups";
+pub const HELPER: &str = "/usr/local/libexec/yesko-file-helper";
+pub const POLICY: &str = "/etc/yesko/allowed-configs.json";
+pub const BACKUP_BASE: &str = "/var/lib/yesko/backups";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denial {
@@ -323,7 +323,12 @@ pub fn validate_admin_request(
     {
         return Err(Denial::InvalidRequest);
     }
-    if request.path == HELPER
+    // Keep previously installed control files protected during migration.
+    if matches!(
+        request.path,
+        HELPER | "/usr/local/libexec/omnimcp-file-helper"
+    ) || within(request.path, "/etc/yesko")
+        || within(request.path, "/var/lib/yesko")
         || within(request.path, "/etc/omnimcp")
         || within(request.path, "/var/lib/omnimcp")
     {

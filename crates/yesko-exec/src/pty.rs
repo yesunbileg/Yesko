@@ -209,7 +209,7 @@ impl PtyManager {
         }));
         let drain_session = Arc::clone(&session);
         if let Err(error) = thread::Builder::new()
-            .name("ud-pty-drain".into())
+            .name("yesko-pty-drain".into())
             .spawn(move || drain(&drain_session))
         {
             let mut state = session.lock().map_err(|_| Error::Poisoned)?;

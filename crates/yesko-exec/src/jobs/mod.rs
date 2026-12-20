@@ -615,7 +615,7 @@ mod tests {
     struct Temp(std::path::PathBuf);
     impl Temp {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("ud-jobs-{}", random_hex().unwrap()));
+            let path = std::env::temp_dir().join(format!("yesko-jobs-{}", random_hex().unwrap()));
             Self(path)
         }
     }

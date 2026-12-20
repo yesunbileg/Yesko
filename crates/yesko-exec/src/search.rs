@@ -105,7 +105,7 @@ fn create_private(path: &Path) -> io::Result<File> {
 }
 fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| invalid("Missing parent"))?;
-    let temp = parent.join(format!(".ud-{}", hex_id()?));
+    let temp = parent.join(format!(".yesko-{}", hex_id()?));
     let mut f = create_private(&temp)?;
     let result = (|| {
         f.write_all(bytes)?;

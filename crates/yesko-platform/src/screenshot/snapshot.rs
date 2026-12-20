@@ -127,7 +127,7 @@ impl Snapshot {
                 .collect::<Vec<_>>(),
         )
     }
-    /// Empty window and region select the focused output. Never captures implicitly on UD.
+    /// Empty window and region select the focused output for compositor snapshots.
     pub fn target(&self, window: &str, region: &str) -> Result<Target, Error> {
         match (window.is_empty(), region.is_empty()) {
             (false, false) => Err(Error::InvalidTarget),

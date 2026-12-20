@@ -121,12 +121,24 @@ fn admin_requires_exact_canonical_allowlist_and_excludes_control_paths() {
         "/etc//example.conf",
         "/etc/example.conf/",
         "//etc/example.conf",
+    ] {
+        assert_eq!(
+            validate_admin_request(&request(path), &[path], 100),
+            Err(Denial::InvalidRequest),
+            "{path}"
+        );
+    }
+    for path in [
+        "/etc/yesko/allowed-configs.json",
+        "/var/lib/yesko/backups/x",
+        "/usr/local/libexec/yesko-file-helper",
         "/etc/omnimcp/policy",
         "/var/lib/omnimcp/backups/x",
         "/usr/local/libexec/omnimcp-file-helper",
     ] {
-        assert!(
-            validate_admin_request(&request(path), &[path], 100).is_err(),
+        assert_eq!(
+            validate_admin_request(&request(path), &[path], 100),
+            Err(Denial::ControlPath),
             "{path}"
         );
     }

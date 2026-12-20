@@ -30,13 +30,13 @@ fn installs_links_copies_and_preserves_foreign_targets() {
     let src = f.0.join("package");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&src).unwrap();
-    fs::write(src.join("SKILL.md"), "---\nname: omnimcp\n---\n").unwrap();
-    let foreign = home.join(".cursor/skills/omnimcp");
+    fs::write(src.join("SKILL.md"), "---\nname: yesko\n---\n").unwrap();
+    let foreign = home.join(".cursor/skills/yesko");
     fs::create_dir_all(&foreign).unwrap();
     fs::write(foreign.join("SKILL.md"), "name: foreign\n").unwrap();
     let r = install(&home, &src, &["codex", "cursor"], false).unwrap();
-    let canonical = home.join(".agents/skills/omnimcp");
-    let linked = home.join(".codex/skills/omnimcp");
+    let canonical = home.join(".agents/skills/yesko");
+    let linked = home.join(".codex/skills/yesko");
     assert_eq!(fs::read_link(&linked).unwrap(), canonical);
     assert_eq!(r.skipped, vec![foreign.clone()]);
     install(&home, &src, &["codex"], true).unwrap();
@@ -58,7 +58,7 @@ fn rejects_unknown_agent_and_symlink_parent() {
     let src = f.0.join("package");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&src).unwrap();
-    fs::write(src.join("SKILL.md"), "name: omnimcp\n").unwrap();
+    fs::write(src.join("SKILL.md"), "name: yesko\n").unwrap();
     assert!(install(&home, &src, &["invalid"], false).is_err());
     assert!(!home.join(".agents").exists());
     std::os::unix::fs::symlink(&src, home.join(".agents")).unwrap();

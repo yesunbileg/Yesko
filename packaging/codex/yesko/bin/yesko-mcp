@@ -1,5 +1,5 @@
 #!/bin/sh
-# Yesko Rust MCP plugin launcher; never falls back to legacy OmniMCP.
+# Launch the installed Yesko Rust MCP binary.
 set -eu
 
 plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)

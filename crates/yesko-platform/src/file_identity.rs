@@ -749,7 +749,7 @@ mod pre_open_tests {
     impl Fixture {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
-                "ud-file-pre-open-{}-{}",
+                "yesko-file-pre-open-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
