@@ -34,9 +34,15 @@ fn readonly_fault() -> Fault {
     Fault::new("permission_required", "This worker is read-only.")
 }
 
+#[derive(Clone, Copy)]
+enum SchemaMode {
+    Compact,
+    Web,
+    NativeRead,
+}
+
 /// Validate the supported schema subset, apply defaults, reject unknown schema keywords.
-/// The UTF-16 length mode matches Zod/JavaScript string length.
-fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault> {
+fn normalize(schema: &Value, input: &Value, mode: SchemaMode) -> Result<Value, Fault> {
     let rules = schema.as_object().ok_or_else(invalid)?;
     const SUPPORTED: &[&str] = &[
         "type",
@@ -89,7 +95,7 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
                     .as_array()
                     .ok_or_else(invalid)?
                     .iter()
-                    .filter_map(|branch| normalize(branch, input, utf16).ok());
+                    .filter_map(|branch| normalize(branch, input, mode).ok());
                 let result = matches.next().ok_or_else(invalid)?;
                 return if matches.next().is_none() {
                     Ok(result)
@@ -132,7 +138,7 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
                     .transpose()?;
                 for (k, v) in values {
                     if let Some(rule) = properties.get(k) {
-                        output.insert(k.clone(), normalize(rule, v, utf16)?);
+                        output.insert(k.clone(), normalize(rule, v, mode)?);
                     } else if schema["additionalProperties"] == false {
                         return Err(invalid());
                     } else if schema.get("additionalProperties").is_none()
@@ -146,7 +152,7 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
                 for (k, rule) in properties {
                     if !output.contains_key(k) {
                         if let Some(default) = rule.get("default") {
-                            output.insert(k.clone(), normalize(rule, default, utf16)?);
+                            output.insert(k.clone(), normalize(rule, default, mode)?);
                         } else if required
                             .is_some_and(|r| r.iter().any(|v| v.as_str() == Some(k.as_str())))
                         {
@@ -169,16 +175,16 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
             let rule = schema.get("items").ok_or_else(invalid)?;
             values
                 .iter()
-                .map(|v| normalize(rule, v, utf16))
+                .map(|v| normalize(rule, v, mode))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Value::Array)
         }
         "string" => {
             let text = input.as_str().ok_or_else(invalid)?;
-            let len = if utf16 {
-                text.encode_utf16().count()
-            } else {
-                text.chars().count()
+            let len = match mode {
+                SchemaMode::Compact => text.chars().count(),
+                SchemaMode::Web => text.encode_utf16().count(),
+                SchemaMode::NativeRead => text.len(),
             };
             check_bounds(len as f64, "minLength", "maxLength")?;
             if let Some(pattern) = schema.get("pattern") {
@@ -194,7 +200,14 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
         "integer" => {
             // JSON.parse/Zod accept 1.0 as an integer; Python strict int does not.
             let n = input.as_f64().ok_or_else(invalid)?;
-            if !(input.is_i64() || input.is_u64() || utf16 && n.fract() == 0.0 && n.is_finite()) {
+            let is_integer = match mode {
+                SchemaMode::NativeRead => input.is_u64(),
+                SchemaMode::Compact => input.is_i64() || input.is_u64(),
+                SchemaMode::Web => {
+                    input.is_i64() || input.is_u64() || n.fract() == 0.0 && n.is_finite()
+                }
+            };
+            if !is_integer {
                 return Err(invalid());
             }
             check_bounds(n, "minimum", "maximum")?;
@@ -220,9 +233,12 @@ mod schema_tests {
     #[test]
     fn one_of_requires_exactly_one_match() {
         let schema = json!({"oneOf":[{"const":"exact"},{"type":"string"}]});
-        assert!(normalize(&schema, &json!("exact"), true).is_err());
-        assert!(normalize(&schema, &json!(5), true).is_err());
-        assert_eq!(normalize(&schema, &json!("other"), true).unwrap(), "other");
+        assert!(normalize(&schema, &json!("exact"), SchemaMode::Web).is_err());
+        assert!(normalize(&schema, &json!(5), SchemaMode::Web).is_err());
+        assert_eq!(
+            normalize(&schema, &json!("other"), SchemaMode::Web).unwrap(),
+            "other"
+        );
     }
 }
 
@@ -282,7 +298,11 @@ impl Registry {
         Ok(found)
     }
     pub fn validate(&self, name: &str, params: &Value, readonly: bool) -> Result<Value, Fault> {
-        normalize(&self.get(name, readonly)?["parameters"], params, false)
+        normalize(
+            &self.get(name, readonly)?["parameters"],
+            params,
+            SchemaMode::Compact,
+        )
     }
     pub fn discover(
         &self,

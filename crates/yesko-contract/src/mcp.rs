@@ -1,5 +1,5 @@
 //! Web tool argument contracts and bounded JSON-RPC stdio line helpers.
-use crate::{invalid, normalize, unsupported, Fault};
+use crate::{invalid, normalize, unsupported, Fault, SchemaMode};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
@@ -14,11 +14,26 @@ pub fn tools() -> &'static Value {
 /// backend validators still enforce byte budgets, native types and runtime state.
 pub fn validate_tool(name: &str, arguments: &Value) -> Result<Value, Fault> {
     let tool = tools().get(name).ok_or_else(unsupported)?;
+    validate_web_tool_schema(name, &tool["inputSchema"], arguments, SchemaMode::Web)
+}
+
+/// Validate the native read tools with their existing UTF-8 byte budgets and
+/// unsigned integer representation. `schema` may be a legacy projection of the tool.
+pub fn validate_native_read(name: &str, schema: &Value, arguments: &Value) -> Result<Value, Fault> {
+    validate_web_tool_schema(name, schema, arguments, SchemaMode::NativeRead)
+}
+
+fn validate_web_tool_schema(
+    name: &str,
+    schema: &Value,
+    arguments: &Value,
+    mode: SchemaMode,
+) -> Result<Value, Fault> {
     let revision_page = name == "list_files" && arguments.get("revision_cursor").is_some();
     if revision_page && (arguments.get("offset").is_some() || arguments.get("cursor").is_some()) {
         return Err(invalid());
     }
-    let mut validated = validate_arguments(&tool["inputSchema"], arguments)?;
+    let mut validated = normalize(schema, arguments, mode)?;
     if revision_page {
         // A revision continuation carries its own position.
         validated
@@ -29,9 +44,9 @@ pub fn validate_tool(name: &str, arguments: &Value) -> Result<Value, Fault> {
     Ok(validated)
 }
 
-/// Validate a trusted MCP schema, including a legacy input projection.
+/// Validate a trusted MCP schema with Web's JavaScript-compatible string and number rules.
 pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<Value, Fault> {
-    normalize(schema, arguments, true)
+    normalize(schema, arguments, SchemaMode::Web)
 }
 
 pub fn text_result(text: &str) -> Value {

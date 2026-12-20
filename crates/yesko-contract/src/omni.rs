@@ -1,5 +1,5 @@
 //! Compact local RPC parameter validation.
-use crate::{normalize, unsupported, Fault};
+use crate::{normalize, unsupported, Fault, SchemaMode};
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -18,7 +18,7 @@ pub fn validate(request: &Value) -> Result<Value, Fault> {
     let schema = schemas().get(op).ok_or_else(unsupported)?;
     let mut params = request.clone();
     params.as_object_mut().ok_or_else(unsupported)?.remove("op");
-    let mut result = normalize(schema, &params, false)?;
+    let mut result = normalize(schema, &params, SchemaMode::Compact)?;
     result
         .as_object_mut()
         .ok_or_else(unsupported)?

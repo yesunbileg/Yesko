@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use yesko_auth::session::{Capability, Effect};
-use yesko_contract::mcp::{text_result, tools, validate_arguments, validate_tool};
+use yesko_contract::mcp::{text_result, tools, validate_arguments, validate_native_read};
 use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_BYTES};
 
 use crate::{
@@ -509,118 +509,26 @@ fn validate_server_tool(
     legacy: bool,
     schema: &Value,
 ) -> Result<(), ToolFailure> {
-    if legacy && name == "list_files" {
-        return validate_arguments(schema, args)
-            .map(|_| ())
-            .map_err(|_| ToolFailure::InvalidArguments);
-    }
-    if name == "view_image" || async_search::TOOLS.iter().any(|tool| tool.0 == name) {
-        return validate_tool(name, args)
-            .map(|_| ())
-            .map_err(|_| ToolFailure::InvalidArguments);
-    }
-    if legacy && name == "read_file" && args.as_object().is_some_and(|o| o.len() != 1) {
+    if name == "search_text"
+        && ["path", "pattern"]
+            .iter()
+            .filter_map(|key| args.get(key).and_then(Value::as_str))
+            .any(|value| value.contains('\0'))
+    {
         return Err(ToolFailure::InvalidArguments);
     }
-    match name {
-        "list_files"
-            if args.as_object().is_some_and(|v| {
-                v.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "path" | "limit" | "offset" | "pattern" | "cursor" | "revision_cursor"
-                    )
-                }) && v
-                    .get("path")
-                    .is_none_or(|p| p.as_str().is_some_and(|s| s.len() <= 2048))
-                    && v.get("limit")
-                        .is_none_or(|n| n.as_u64().is_some_and(|x| (1..=200).contains(&x)))
-                    && v.get("offset")
-                        .is_none_or(|n| n.as_u64().is_some_and(|x| x <= 9_007_199_254_740_991))
-                    && v.get("pattern")
-                        .is_none_or(|p| p.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
-                    && v.get("cursor")
-                        .is_none_or(|c| c.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512))
-                    && v.get("revision_cursor").is_none_or(|c| {
-                        c.as_str().is_some_and(valid_revision_cursor)
-                            && !v.contains_key("offset")
-                            && !v.contains_key("cursor")
-                    })
-            }) =>
-        {
-            Ok(())
-        }
-        "get_file_info"
-            if args.as_object().is_some_and(|v| {
-                v.len() == 1
-                    && v.get("path")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
-            }) =>
-        {
-            Ok(())
-        }
-        "read_multiple_files"
-            if args.as_object().is_some_and(|v| {
-                v.len() == 1
-                    && v.get("paths")
-                        .and_then(Value::as_array)
-                        .is_some_and(|paths| {
-                            (1..=10).contains(&paths.len())
-                                && paths.iter().all(|path| {
-                                    path.as_str()
-                                        .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
-                                })
-                        })
-            }) =>
-        {
-            Ok(())
-        }
-        "search_text"
-            if args.as_object().is_some_and(|v| {
-                v.keys()
-                    .all(|k| matches!(k.as_str(), "path" | "pattern" | "ignore_case" | "limit"))
-                    && v.get("path").is_none_or(|path| {
-                        path.as_str()
-                            .is_some_and(|p| p.len() <= 2048 && !p.contains('\0'))
-                    })
-                    && v.get("pattern")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| !p.is_empty() && p.len() <= 256 && !p.contains('\0'))
-                    && v.get("ignore_case").is_none_or(Value::is_boolean)
-                    && v.get("limit")
-                        .is_none_or(|l| l.as_u64().is_some_and(|n| (1..=100).contains(&n)))
-            }) =>
-        {
-            Ok(())
-        }
-        "read_file"
-            if args.as_object().is_some_and(|v| {
-                v.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "path" | "start_line" | "line_count" | "max_bytes" | "byte_offset"
-                    )
-                }) && v
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|p| !p.is_empty() && p.len() <= 2048)
-                    && v.get("start_line").is_none_or(|n| {
-                        n.as_u64()
-                            .is_some_and(|x| (1..=9_007_199_254_740_991).contains(&x))
-                    })
-                    && v.get("line_count")
-                        .is_none_or(|n| n.as_u64().is_some_and(|x| (1..=1000).contains(&x)))
-                    && v.get("max_bytes")
-                        .is_none_or(|n| n.as_u64().is_some_and(|x| (1..=262_144).contains(&x)))
-                    && v.get("byte_offset")
-                        .is_none_or(|n| n.as_u64().is_some_and(|x| x <= 9_007_199_254_740_991))
-            }) =>
-        {
-            Ok(())
-        }
-        _ => Err(ToolFailure::InvalidArguments),
-    }
+    let native = matches!(
+        name,
+        "get_file_info" | "read_file" | "read_multiple_files" | "search_text"
+    ) || (name == "list_files" && !legacy);
+    let validated = if native {
+        validate_native_read(name, schema, args)
+    } else {
+        validate_arguments(schema, args)
+    };
+    validated
+        .map(|_| ())
+        .map_err(|_| ToolFailure::InvalidArguments)
 }
 
 fn register_validated(
@@ -1079,6 +987,33 @@ mod paging_r3_tests {
     fn call(registry: &Registry, args: Value) -> Result<Value, ToolFailure> {
         let result = registry.invoke_tool("list_files", args, Arc::new(AtomicBool::new(false)))?;
         Ok(serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn native_reads_keep_byte_limits_and_unsigned_integer_arguments() {
+        let listing = descriptor_for("list_files", false);
+        let schema = &listing["inputSchema"];
+        for args in [
+            json!({"limit":1.0}),
+            json!({"path":"é".repeat(1025)}),
+            json!({"pattern":"é".repeat(129)}),
+            json!({"offset":9_007_199_254_740_992_u64}),
+        ] {
+            assert_eq!(
+                validate_server_tool("list_files", &args, false, schema),
+                Err(ToolFailure::InvalidArguments)
+            );
+        }
+        let args = json!({"limit":1,"path":"é".repeat(1024),"pattern":"é".repeat(128)});
+        assert!(validate_server_tool("list_files", &args, false, schema).is_ok());
+        let listing = descriptor_for("list_files", true);
+        assert!(validate_server_tool(
+            "list_files",
+            &json!({"limit":1.0,"path":"é".repeat(2049)}),
+            true,
+            &listing["inputSchema"],
+        )
+        .is_ok());
     }
 
     #[test]
