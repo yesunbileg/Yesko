@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use yesko_auth::session::{Capability, Effect};
-use yesko_contract::mcp::{text_result, tools, validate_tool};
+use yesko_contract::mcp::{text_result, tools, validate_arguments, validate_tool};
 use yesko_platform::file_identity::{FileError, SnapshotId, VerifiedFiles, TEXT_BYTES};
 
 use crate::{
@@ -42,15 +42,20 @@ pub(crate) const WEB_TOOL_IDS: [&str; 23] = [
     "write_file",
 ];
 pub(crate) fn capability(name: &str) -> Option<Capability> {
-    if !WEB_TOOL_IDS.contains(&name) && !crate::desktop_tools::LOCAL_TOOL_IDS.contains(&name) {
-        return None;
-    }
-    let effect = match tools().get(name).map(|tool| &tool["annotations"]) {
-        _ if name == "window_action" => Effect::Destructive,
-        None => Effect::Read, // Yesko's additional read tools.
-        Some(annotations) if annotations["readOnlyHint"] == true => Effect::Read,
-        Some(annotations) if annotations["destructiveHint"] == true => Effect::Destructive,
-        Some(_) => Effect::Write,
+    let effect = match name {
+        "desktop_snapshot" => Effect::Read,
+        "window_action" => Effect::Destructive,
+        _ if WEB_TOOL_IDS.contains(&name) => {
+            let annotations = &tools().get(name)?["annotations"];
+            if annotations["readOnlyHint"] == true {
+                Effect::Read
+            } else if annotations["destructiveHint"] == true {
+                Effect::Destructive
+            } else {
+                Effect::Write
+            }
+        }
+        _ => return None,
     };
     Some(Capability::new(name, effect).expect("static capability ID"))
 }
@@ -471,87 +476,45 @@ fn json_text(v: Value, legacy: bool) -> Value {
 }
 
 fn descriptor_for(name: &str, legacy: bool) -> Value {
+    let mut descriptor = tools()[name].clone();
     if let Some((_, title, description)) = async_search::TOOLS.iter().find(|tool| tool.0 == name) {
-        let mut descriptor = tools()[name].clone();
         descriptor["title"] = json!(title);
         descriptor["description"] = json!(description);
-        return descriptor;
+    } else {
+        descriptor["description"] = json!(format!("Yesko unified tool: {name}"));
     }
-    // Workspace tools with a Yesko-specific read schema declare it explicitly.
-    let schema = match name {
-        "view_image" => tools()["view_image"]["inputSchema"].clone(),
-        "get_file_info" => json!({
-            "type": "object",
-            "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 2048}},
-            "required": ["path"], "additionalProperties": false
-        }),
-        "list_files" if legacy => tools()["list_files"]["inputSchema"].clone(),
-        "list_files" => json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "default": ".", "maxLength": 2048},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
-                "offset": {"type": "integer", "minimum": 0, "maximum": 9007199254740991_u64, "default": 0},
-                "pattern": {"type": "string", "minLength": 1, "maxLength": 256},
-                "cursor": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Legacy filename continuation (best effort). Prefer revision_cursor."},
-                "revision_cursor": {"type": "string", "minLength": 35, "maxLength": 35, "pattern": "^r1:[0-9a-f]{32}$", "description": "Opaque nextRevisionCursor from this registry session; same path and pattern; no offset or cursor. Restart on stale_cursor."}
-            },
-            "additionalProperties": false
-        }),
-        "read_multiple_files" => json!({
-            "type": "object",
-            "properties": {"paths": {
-                "type": "array", "minItems": 1, "maxItems": 10,
-                "items": {"type": "string", "minLength": 1, "maxLength": 2048}
-            }},
-            "required": ["paths"], "additionalProperties": false
-        }),
-        "search_text" => json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "maxLength": 2048, "default": "."},
-                "pattern": {"type": "string", "minLength": 1, "maxLength": 256},
-                "ignore_case": {"type": "boolean", "default": false},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}
-            },
-            "required": ["pattern"],
-            "additionalProperties": false
-        }),
-        "read_file" if legacy => json!({
-            "type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":2048}},
-            "required":["path"],"additionalProperties":false
-        }),
-        "read_file" => json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "minLength": 1, "maxLength": 2048},
-                "start_line": {"type": "integer", "minimum": 1, "maximum": 9007199254740991_u64},
-                "line_count": {"type": "integer", "minimum": 1, "maximum": 1000},
-                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144},
-                "byte_offset": {"type": "integer", "minimum": 0, "maximum": 9007199254740991_u64}
-            },
-            "required": ["path"], "additionalProperties": false
-        }),
-        _ => unreachable!("only shared read capabilities belong in this catalog"),
-    };
-    json!({
-        "name": name,
-        "description": format!("Yesko unified tool: {name}"),
-        "inputSchema": schema,
-        "annotations": {
-            "readOnlyHint": true,
-            "destructiveHint": false,
-            "idempotentHint": true,
-            "openWorldHint": false
+    if legacy {
+        let schema = &mut descriptor["inputSchema"];
+        match name {
+            "list_files" => {
+                let properties = schema["properties"]
+                    .as_object_mut()
+                    .expect("list properties");
+                properties.retain(|key, _| matches!(key.as_str(), "path" | "limit" | "offset"));
+                properties.insert("path".into(), json!({"type":"string","default":"."}));
+                schema["required"] = json!([]);
+            }
+            "read_file" => {
+                schema["properties"] = json!({"path":schema["properties"]["path"]});
+            }
+            _ => {}
         }
-    })
+    }
+    descriptor
 }
 
-fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), ToolFailure> {
-    if name == "view_image"
-        || (legacy && name == "list_files")
-        || async_search::TOOLS.iter().any(|tool| tool.0 == name)
-    {
+fn validate_server_tool(
+    name: &str,
+    args: &Value,
+    legacy: bool,
+    schema: &Value,
+) -> Result<(), ToolFailure> {
+    if legacy && name == "list_files" {
+        return validate_arguments(schema, args)
+            .map(|_| ())
+            .map_err(|_| ToolFailure::InvalidArguments);
+    }
+    if name == "view_image" || async_search::TOOLS.iter().any(|tool| tool.0 == name) {
         return validate_tool(name, args)
             .map(|_| ())
             .map_err(|_| ToolFailure::InvalidArguments);
@@ -656,9 +619,6 @@ fn validate_server_tool(name: &str, args: &Value, legacy: bool) -> Result<(), To
         {
             Ok(())
         }
-        "get_file_info" | "list_files" | "read_file" | "read_multiple_files" | "search_text" => {
-            Err(ToolFailure::InvalidArguments)
-        }
         _ => Err(ToolFailure::InvalidArguments),
     }
 }
@@ -670,9 +630,10 @@ fn register_validated(
     handler: impl Fn(Value, &CallContext) -> Result<Value, ToolFailure> + Send + Sync + 'static,
 ) -> Result<(), &'static str> {
     let desc = descriptor_for(name, legacy);
+    let schema = desc["inputSchema"].clone();
     let tool = Tool::new(
         desc,
-        move |args| validate_server_tool(name, args, legacy),
+        move |args| validate_server_tool(name, args, legacy, &schema),
         handler,
     )?;
     reg.register(tool)
@@ -1118,6 +1079,54 @@ mod paging_r3_tests {
     fn call(registry: &Registry, args: Value) -> Result<Value, ToolFailure> {
         let result = registry.invoke_tool("list_files", args, Arc::new(AtomicBool::new(false)))?;
         Ok(serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn legacy_file_projection_keeps_its_schema_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("test.txt"), "legacy text").unwrap();
+        let mut registry = Registry::new();
+        register_shared(
+            &mut registry,
+            dir.path().into(),
+            None,
+            dir.path().join("unused-state"),
+            PathBuf::new(),
+            true,
+            || Ok(()),
+        )
+        .unwrap();
+        let list = descriptor_for("list_files", true);
+        assert_eq!(
+            list["inputSchema"],
+            json!({
+                "type":"object",
+                "properties":{
+                    "path":{"type":"string","default":"."},
+                    "limit":{"type":"integer","minimum":1,"maximum":200,"default":100},
+                    "offset":{"type":"integer","minimum":0,"maximum":9007199254740991_u64,"default":0}
+                },
+                "required":[], "additionalProperties":false
+            })
+        );
+        assert_eq!(
+            call(&registry, json!({"pattern":"*.txt"})),
+            Err(ToolFailure::InvalidArguments)
+        );
+        let page = call(&registry, json!({})).unwrap();
+        assert_eq!(page["entries"][0]["name"], "test.txt");
+        assert!(page.get("nextRevisionCursor").is_none());
+
+        let read = |args| registry.invoke_tool("read_file", args, Arc::new(AtomicBool::new(false)));
+        assert_eq!(
+            read(json!({"path":"test.txt","start_line":1})),
+            Err(ToolFailure::InvalidArguments)
+        );
+        let response = read(json!({"path":"test.txt"})).unwrap();
+        let payload: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["content"], "legacy text");
+        assert!(payload.get("start_line").is_none());
     }
 
     fn fixture(root: &Path) {

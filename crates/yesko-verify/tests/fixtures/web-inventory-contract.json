@@ -1,0 +1,27 @@
+{
+  "tools": [
+    "capture_screenshot",
+    "create_directory",
+    "delete_file",
+    "edit_block",
+    "get_file_info",
+    "list_files",
+    "list_searches",
+    "move_file",
+    "process_input",
+    "process_output",
+    "process_sessions",
+    "process_start",
+    "process_stop",
+    "read_file",
+    "read_multiple_files",
+    "run_command",
+    "run_long_command",
+    "search_results",
+    "search_start",
+    "search_stop",
+    "search_text",
+    "view_image",
+    "write_file"
+  ]
+}

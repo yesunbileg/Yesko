@@ -1,46 +1,21 @@
 use serde_json::{json, Value};
+use yesko_contract::mcp;
 use yesko_verify::{
-    verify_bridge_inventory, verify_compact_inventory, verify_exact_golden, verify_mcp_error,
-    verify_status, verify_ud_inventory, VerifyError,
+    verify_compact_inventory, verify_exact_golden, verify_mcp_error, verify_status,
+    verify_web_inventory, VerifyError,
 };
 
 fn fixture(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
-fn contract() -> Value {
-    fixture(include_str!("fixtures/ud-inventory-contract.json"))
-}
-
-// This is deliberately synthetic, not the unavailable full legacy TOOLS registry.
-fn bridge() -> Vec<String> {
-    contract()["required_bridge_subset"]
+fn web_listing() -> Value {
+    let spec = fixture(include_str!("fixtures/web-inventory-contract.json"));
+    let tools: Vec<_> = spec["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|v| v.as_str().unwrap().to_owned())
-        .collect()
-}
-
-fn ud_listing() -> Value {
-    let spec = contract();
-    let mut names = bridge();
-    names.extend(
-        spec["additional_mcp_tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_owned()),
-    );
-    let tools: Vec<Value> = names
-        .iter()
-        .map(|name| {
-            let mut row = json!({"name":name});
-            if let Some(annotations) = spec["annotations"].get(name.as_str()) {
-                row["annotations"] = annotations.clone();
-            }
-            row
-        })
+        .map(|name| mcp::tools()[name.as_str().unwrap()].clone())
         .collect();
     json!({"tools": tools})
 }
@@ -75,68 +50,59 @@ fn inventory_rejects_malformed_and_duplicate_rows() {
         json!({"tools":[{"name":"act"},{"name":"act"}]}),
     ] {
         assert!(verify_compact_inventory(&bad).is_err());
+        assert!(verify_web_inventory(&bad).is_err());
     }
 }
 
 #[test]
-fn bridge_memory_and_removed_tools_fail_closed() {
-    let expected = bridge();
-    assert_eq!(verify_bridge_inventory(&expected), Ok(()));
+fn web_memory_and_removed_tools_fail_closed() {
     for bad in [
         "memory_ask",
         "memory_status",
         "memory_unknown",
         "agent_start",
+        "agent_unknown",
         "developer_settings_update",
+        "developer_settings_future",
+        "developer_route",
+        "remote_tool_history",
+        "remote_security_status",
+        "remote_security_update",
+        "workspace",
     ] {
-        let mut names = expected.clone();
-        names.push(bad.to_owned());
-        assert!(verify_bridge_inventory(&names).is_err());
+        let mut listing = web_listing();
+        listing["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":bad}));
+        assert_eq!(
+            verify_web_inventory(&listing),
+            Err(VerifyError::ForbiddenName),
+            "{bad}"
+        );
     }
-    assert!(verify_bridge_inventory(&expected[..3]).is_err());
-    let mut duplicate = expected.clone();
-    duplicate.push(expected[0].clone());
-    assert!(verify_bridge_inventory(&duplicate).is_err());
 }
 
 #[test]
-fn ud_inventory_strict_without_legacy_memory_tools() {
-    let bridge = bridge();
-    let listing = ud_listing();
-    assert_eq!(verify_ud_inventory(&listing, &bridge), Ok(()));
+fn web_inventory_requires_exact_names_and_annotations() {
+    let listing = web_listing();
+    assert_eq!(verify_web_inventory(&listing), Ok(()));
     let mut wrong = listing.clone();
-    let rows = wrong["tools"].as_array_mut().unwrap();
-    let route = rows
-        .iter_mut()
-        .find(|row| row["name"] == "developer_route")
-        .unwrap();
-    route["annotations"]["readOnlyHint"] = json!("true");
-    assert!(verify_ud_inventory(&wrong, &bridge).is_err());
-    let mut extra = listing.clone();
-    extra["tools"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"name":"memory_ask"}));
+    wrong["tools"][0]["annotations"]["readOnlyHint"] = json!("true");
     assert_eq!(
-        verify_ud_inventory(&extra, &bridge),
-        Err(VerifyError::InventoryMismatch)
+        verify_web_inventory(&wrong),
+        Err(VerifyError::AnnotationMismatch)
     );
-    let mut missing = listing;
-    missing["tools"].as_array_mut().unwrap().pop();
-    assert!(verify_ud_inventory(&missing, &bridge).is_err());
-}
-
-#[test]
-fn ud_inventory_requires_authoritative_bridge_extras() {
-    let mut names = bridge();
-    names.push("synthetic_extra".into());
-    let mut listing = ud_listing();
-    assert!(verify_ud_inventory(&listing, &names).is_err());
-    listing["tools"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"name":"synthetic_extra"}));
-    assert_eq!(verify_ud_inventory(&listing, &names), Ok(()));
+    for replacement in [None, Some(json!({"name":"synthetic_extra"}))] {
+        let mut wrong = listing.clone();
+        let rows = wrong["tools"].as_array_mut().unwrap();
+        rows.pop();
+        rows.extend(replacement);
+        assert_eq!(
+            verify_web_inventory(&wrong),
+            Err(VerifyError::InventoryMismatch)
+        );
+    }
 }
 
 #[test]
@@ -176,8 +142,17 @@ fn status_assertion_does_not_confuse_false_or_missing_values() {
 
 #[test]
 fn mcp_errors_fail_closed() {
-    let cases = fixture(include_str!("fixtures/ud-rejected-calls.json"));
-    assert_eq!(cases.as_array().unwrap().len(), 6);
+    let cases = fixture(include_str!("fixtures/web-rejected-calls.json"));
+    for case in cases.as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        assert_eq!(
+            mcp::validate_tool(name, &case["arguments"])
+                .unwrap_err()
+                .code,
+            "unsupported",
+            "{name}"
+        );
+    }
     assert_eq!(
         verify_mcp_error(&json!({"error":{"code":-32602,"message":"invalid"}})),
         Ok(())

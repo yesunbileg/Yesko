@@ -2,38 +2,21 @@
 //! Callers supply observed responses; this crate never invokes a provider.
 
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use yesko_contract::mcp::tools;
 
 const COMPACT: &[&str] = &[
     "discover", "observe", "act", "workflow", "job", "events", "artifact",
 ];
-const BRIDGE_REQUIRED: &[&str] = &[
-    "developer_route",
-    "process_start",
-    "process_sessions",
-    "search_start",
-];
-const UD_EXTRA: &[&str] = &[
-    "list_files",
-    "read_file",
-    "write_file",
-    "delete_file",
-    "run_command",
-    "view_image",
-    "get_file_info",
-    "create_directory",
-    "move_file",
-    "read_multiple_files",
-    "capture_screenshot",
-    "workspace",
-];
 const REMOVED: &[&str] = &[
-    "agent_start",
-    "agent_status",
-    "agent_send",
-    "agent_stop",
-    "developer_settings",
-    "developer_settings_update",
+    "chatgpt_agent",
+    "codex_usage",
+    "developer_route",
+    "machine_status",
+    "remote_security_status",
+    "remote_security_update",
+    "remote_tool_history",
+    "workspace",
 ];
 
 /// Errors deliberately omit input values, which may contain private material.
@@ -78,18 +61,12 @@ fn inventory(result: &Value) -> Result<BTreeMap<&str, &Value>, VerifyError> {
     Ok(by_name)
 }
 
-fn exact_names(rows: &BTreeMap<&str, &Value>, expected: BTreeSet<&str>) -> Check {
-    if rows.keys().copied().collect::<BTreeSet<_>>() == expected {
-        Ok(())
-    } else {
-        Err(VerifyError::InventoryMismatch)
-    }
-}
-
 /// Accepts a complete `tools/list` result object, not a JSON-RPC envelope.
 pub fn verify_compact_inventory(result: &Value) -> Check {
     let rows = inventory(result)?;
-    exact_names(&rows, COMPACT.iter().copied().collect())?;
+    if rows.len() != COMPACT.len() || !COMPACT.iter().all(|name| rows.contains_key(name)) {
+        return Err(VerifyError::InventoryMismatch);
+    }
     if rows
         .values()
         .any(|row| matches!(row.get("outputSchema"), Some(v) if !v.is_null()))
@@ -99,43 +76,23 @@ pub fn verify_compact_inventory(result: &Value) -> Check {
     Ok(())
 }
 
-/// Checks only the documented bridge invariants, not its unknown full inventory.
-pub fn verify_bridge_inventory(names: &[String]) -> Check {
-    let mut unique = BTreeSet::new();
-    for name in names {
-        let name = name.as_str();
-        if name.trim().is_empty() {
-            return Err(VerifyError::MalformedInventory);
-        }
-        if name.starts_with("memory_") || REMOVED.contains(&name) {
-            return Err(VerifyError::ForbiddenName);
-        }
-        if !unique.insert(name) {
-            return Err(VerifyError::DuplicateName);
-        }
+/// Check a `tools/list` result from a Web session granted the complete catalog.
+pub fn verify_web_inventory(result: &Value) -> Check {
+    let rows = inventory(result)?;
+    if rows.keys().any(|name| {
+        name.starts_with("memory_")
+            || name.starts_with("agent_")
+            || name.starts_with("developer_settings")
+            || REMOVED.contains(name)
+    }) {
+        return Err(VerifyError::ForbiddenName);
     }
-    if !BRIDGE_REQUIRED.iter().all(|name| unique.contains(name)) {
+    let expected = tools().as_object().expect("embedded Web catalog");
+    if rows.len() != expected.len() || !rows.keys().all(|name| expected.contains_key(*name)) {
         return Err(VerifyError::InventoryMismatch);
     }
-    Ok(())
-}
-
-/// The caller must supply the independently frozen full legacy bridge inventory.
-/// Passing only the documented subset cannot establish full legacy parity.
-pub fn verify_ud_inventory(result: &Value, bridge_names: &[String]) -> Check {
-    verify_bridge_inventory(bridge_names)?;
-    let rows = inventory(result)?;
-    let mut expected: BTreeSet<&str> = bridge_names.iter().map(String::as_str).collect();
-    expected.extend(UD_EXTRA.iter().copied());
-    exact_names(&rows, expected)?;
-    let checks = [("developer_route", "readOnlyHint", true)];
-    for (name, key, expected_value) in checks {
-        let observed = rows
-            .get(name)
-            .and_then(|row| row.get("annotations"))
-            .and_then(|annotations| annotations.get(key))
-            .and_then(Value::as_bool);
-        if observed != Some(expected_value) {
+    for (name, row) in rows {
+        if row.get("annotations") != expected[name].get("annotations") {
             return Err(VerifyError::AnnotationMismatch);
         }
     }

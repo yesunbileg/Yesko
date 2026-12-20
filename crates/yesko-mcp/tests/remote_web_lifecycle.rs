@@ -259,6 +259,8 @@ fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Com
             "--client",
             "b=https://client.fixture/callback",
             "--capability",
+            "capture_screenshot",
+            "--capability",
             "list_files",
             "--capability",
             "read_file",
@@ -490,6 +492,24 @@ fn executable_full_oauth_lifecycle() {
     };
     let tools = mcp(addr, &at, Some(sid), rpc(3, "tools/list", json!({}))).json();
     let advertised = tools["result"]["tools"].as_array().unwrap();
+    let screenshot = advertised
+        .iter()
+        .find(|tool| tool["name"] == "capture_screenshot")
+        .unwrap();
+    assert_eq!(
+        screenshot,
+        &yesko_contract::mcp::tools()["capture_screenshot"]
+    );
+    let invalid_capture = call(
+        0,
+        "capture_screenshot",
+        json!({"target":{"kind":"region","x":0,"y":0,"width":0,"height":1}}),
+    );
+    assert_eq!(invalid_capture.status, 200);
+    assert_eq!(
+        invalid_capture.json()["result"]["content"][0]["text"],
+        "Invalid tool arguments."
+    );
     assert!(
         advertised
             .iter()

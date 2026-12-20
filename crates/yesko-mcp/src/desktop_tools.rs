@@ -3,7 +3,7 @@ use crate::dispatch::{Registry, Tool, ToolFailure};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Mutex};
-use yesko_contract::mcp::text_result;
+use yesko_contract::mcp::{text_result, tools};
 use yesko_platform::{
     hyprland::{process_birth, CommandRunner, Hyprland, WindowAction, WindowRefs},
     image_preview::Decoder,
@@ -68,23 +68,7 @@ pub(crate) fn register_screenshot(
     let capture = ScreenshotCapture::new(Grim::screenshot());
     let decoder = worker.as_deref().map(Decoder::new);
     reg.register(Tool::new(
-        json!({
-            "name": "capture_screenshot",
-            "description": "Capture one Wayland output or a screen region as PNG.",
-            "annotations": {"readOnlyHint": true, "openWorldHint": false},
-            "inputSchema": {
-                "type": "object", "additionalProperties": false, "required": ["target"],
-                "properties": {"target": {"oneOf": [
-                    {"type": "object", "additionalProperties": false, "required": ["kind", "name"],
-                     "properties": {"kind": {"const": "output"}, "name": {"type": "string"}}},
-                    {"type": "object", "additionalProperties": false,
-                     "required": ["kind", "x", "y", "width", "height"],
-                     "properties": {"kind": {"const": "region"}, "x": {"type": "integer"},
-                         "y": {"type": "integer"}, "width": {"type": "integer", "minimum": 1},
-                         "height": {"type": "integer", "minimum": 1}}}
-                ]}}
-            }
-        }),
+        tools()["capture_screenshot"].clone(),
         |args| capture_target(args).map(|_| ()),
         move |args, ctx| {
             let target = capture_target(&args)?;

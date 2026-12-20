@@ -195,6 +195,13 @@ mod tests {
             .filter_map(|v| v["name"].as_str())
             .collect();
         assert_eq!(names, LOCAL_TOOL_IDS);
+        let web = build_web_registry(ServerConfig::new(&root, &root)).unwrap();
+        let web_screenshot = web
+            .descriptors()
+            .into_iter()
+            .find(|tool| tool["name"] == "capture_screenshot")
+            .unwrap();
+        assert_eq!(listing["result"]["tools"][0], web_screenshot);
         for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {
             assert!(
                 !names.contains(&removed),

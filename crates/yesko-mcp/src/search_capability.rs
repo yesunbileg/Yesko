@@ -1,5 +1,5 @@
 //! Bounded, local/Web shared read-only text search. No shell or background worker.
-//! This convenience tool is NOT UD's stateful search_start/search_results contract.
+//! This is the synchronous counterpart to `search_start` and `search_results`.
 use crate::{
     dispatch::{CallContext, ToolFailure},
     read_capabilities::{is_secret_path, resolve_read_target, verified_read_files},

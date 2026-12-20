@@ -46,6 +46,8 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
         "default",
         "items",
         "enum",
+        "const",
+        "oneOf",
         "minimum",
         "maximum",
         "minLength",
@@ -59,11 +61,51 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
     if rules.keys().any(|k| !SUPPORTED.contains(&k.as_str())) {
         return Err(invalid());
     }
-    let kind = schema["type"].as_str().ok_or_else(invalid)?;
+    if schema
+        .get("const")
+        .is_some_and(|expected| expected != input)
+    {
+        return Err(invalid());
+    }
     if let Some(choices) = schema.get("enum") {
         if !choices.as_array().ok_or_else(invalid)?.contains(input) {
             return Err(invalid());
         }
+    }
+    let kind = match schema.get("type") {
+        Some(kind) => kind.as_str().ok_or_else(invalid)?,
+        None => {
+            // Untyped alternatives and literals may appear as complete subschemas.
+            if rules.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "oneOf" | "const" | "enum" | "default" | "title" | "description"
+                )
+            }) {
+                return Err(invalid());
+            }
+            if let Some(branches) = schema.get("oneOf") {
+                let mut matches = branches
+                    .as_array()
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .filter_map(|branch| normalize(branch, input, utf16).ok());
+                let result = matches.next().ok_or_else(invalid)?;
+                return if matches.next().is_none() {
+                    Ok(result)
+                } else {
+                    Err(invalid())
+                };
+            }
+            return if schema.get("const").is_some() || schema.get("enum").is_some() {
+                Ok(input.clone())
+            } else {
+                Err(invalid())
+            };
+        }
+    };
+    if schema.get("oneOf").is_some() {
+        return Err(invalid());
     }
     let check_bounds = |value: f64, min: &str, max: &str| -> Result<(), Fault> {
         if let Some(bound) = schema.get(min) {
@@ -168,6 +210,19 @@ fn normalize(schema: &Value, input: &Value, utf16: bool) -> Result<Value, Fault>
         }
         "boolean" if input.is_boolean() => Ok(input.clone()),
         _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn one_of_requires_exactly_one_match() {
+        let schema = json!({"oneOf":[{"const":"exact"},{"type":"string"}]});
+        assert!(normalize(&schema, &json!("exact"), true).is_err());
+        assert!(normalize(&schema, &json!(5), true).is_err());
+        assert_eq!(normalize(&schema, &json!("other"), true).unwrap(), "other");
     }
 }
 

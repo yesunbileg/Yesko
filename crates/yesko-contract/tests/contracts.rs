@@ -56,26 +56,162 @@ fn registry_readonly_order_and_pagination() {
 }
 
 #[test]
-fn ud_workflow_schema_and_local_route() {
+fn web_defaults_and_legacy_job_ids() {
     assert_eq!(
         mcp::validate_tool("process_output", &json!({"id":"ud-p-0123456789abcdef"})).unwrap(),
         json!({"id":"ud-p-0123456789abcdef","offset":0,"limitBytes":8192})
     );
-    assert!(mcp::validate_tool("process_output", &json!({"id":"bad"})).is_err());
-    assert!(mcp::validate_tool("run_command", &json!({"command":"x","timeoutMs":60001})).is_err());
-    assert!(
-        mcp::validate_local_action(&json!({"name":"run_command","arguments":{"command":"x"}}))
-            .is_err()
-    );
     assert_eq!(
-        mcp::validate_local_action(&json!({"name":"developer_route","arguments":{"task":"x"}}))
-            .unwrap(),
-        json!({"task":"x"})
+        mcp::validate_tool("list_files", &json!({})).unwrap(),
+        json!({"path":".","limit":100,"offset":0})
     );
     assert_eq!(
         mcp::text_result("x"),
         json!({"content":[{"type":"text","text":"x"}]})
     );
+}
+
+#[test]
+fn every_web_tool_validates_arguments() {
+    let process = "yesko-p-0123456789abcdef";
+    let search = "yesko-s-0123456789abcdef";
+    let cases = [
+        (
+            "capture_screenshot",
+            json!({"target":{"kind":"output","name":"DP-1"}}),
+            json!({"target":{"kind":"window","name":"DP-1"}}),
+        ),
+        (
+            "create_directory",
+            json!({"path":"tmp"}),
+            json!({"path":""}),
+        ),
+        (
+            "delete_file",
+            json!({"path":"sample.txt"}),
+            json!({"path":42}),
+        ),
+        (
+            "edit_block",
+            json!({"path":"sample.txt","oldString":"a","newString":"b"}),
+            json!({"path":"sample.txt","oldString":"","newString":"b"}),
+        ),
+        (
+            "get_file_info",
+            json!({"path":"sample.txt"}),
+            json!({"path":"x".repeat(2049)}),
+        ),
+        (
+            "list_files",
+            json!({"pattern":"*.txt","cursor":"sample.txt"}),
+            json!({"limit":201}),
+        ),
+        ("list_searches", json!({}), json!({"offset":-1})),
+        (
+            "move_file",
+            json!({"source":"a","destination":"b"}),
+            json!({"source":"a"}),
+        ),
+        (
+            "process_input",
+            json!({"id":process,"input":"hello"}),
+            json!({"id":process,"pressEnter":"true"}),
+        ),
+        ("process_output", json!({"id":process}), json!({"id":"bad"})),
+        ("process_sessions", json!({}), json!({"extra":true})),
+        (
+            "process_start",
+            json!({"command":"printf"}),
+            json!({"command":""}),
+        ),
+        ("process_stop", json!({"id":process}), json!({"id":search})),
+        (
+            "read_file",
+            json!({"path":"sample.txt","byte_offset":128,"max_bytes":1024}),
+            json!({"path":"sample.txt","start_line":0}),
+        ),
+        (
+            "read_multiple_files",
+            json!({"paths":["a","b"]}),
+            json!({"paths":[]}),
+        ),
+        (
+            "run_command",
+            json!({"command":"printf"}),
+            json!({"command":"printf","timeoutMs":60001}),
+        ),
+        (
+            "run_long_command",
+            json!({"command":"printf","requestId":"demo"}),
+            json!({"command":"printf","requestId":"has spaces"}),
+        ),
+        (
+            "search_results",
+            json!({"id":search,"limit":2}),
+            json!({"id":search,"limit":0}),
+        ),
+        (
+            "search_start",
+            json!({"directory":".","pattern":"needle"}),
+            json!({"directory":".","pattern":"needle","searchType":"unknown"}),
+        ),
+        ("search_stop", json!({"id":search}), json!({"id":process})),
+        (
+            "search_text",
+            json!({"pattern":"needle","ignore_case":true}),
+            json!({"pattern":""}),
+        ),
+        (
+            "view_image",
+            json!({"path":"sample.png"}),
+            json!({"path":""}),
+        ),
+        (
+            "write_file",
+            json!({"path":"sample.txt","content":"a"}),
+            json!({"path":"sample.txt","content":"a","overwrite":"true"}),
+        ),
+    ];
+    assert_eq!(mcp::tools().as_object().unwrap().len(), cases.len());
+    for (name, valid, invalid) in cases {
+        assert_eq!(mcp::tools()[name]["name"], name);
+        assert!(mcp::validate_tool(name, &valid).is_ok(), "{name}");
+        assert_eq!(
+            mcp::validate_tool(name, &invalid).unwrap_err().code,
+            "invalid_params",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn screenshot_variants_and_revision_cursor_are_strict() {
+    let region = json!({"target":{"kind":"region","x":-40,"y":0,"width":80,"height":60}});
+    assert_eq!(
+        mcp::validate_tool("capture_screenshot", &region).unwrap(),
+        region
+    );
+    for target in [
+        json!({"name":"DP-1"}),
+        json!({"kind":"output","name":"DP-1","width":100}),
+        json!({"kind":"region","x":0,"y":0,"width":0,"height":20}),
+    ] {
+        assert!(mcp::validate_tool("capture_screenshot", &json!({"target":target})).is_err());
+    }
+    let cursor = "r1:0123456789abcdef0123456789abcdef";
+    let page = mcp::validate_tool("list_files", &json!({"revision_cursor":cursor})).unwrap();
+    assert_eq!(
+        page,
+        json!({"path":".","limit":100,"revision_cursor":cursor})
+    );
+    assert_eq!(mcp::validate_tool("list_files", &page).unwrap(), page);
+    for args in [
+        json!({"revision_cursor":cursor,"offset":0}),
+        json!({"revision_cursor":cursor,"cursor":"sample.txt"}),
+        json!({"revision_cursor":"invalid"}),
+    ] {
+        assert!(mcp::validate_tool("list_files", &args).is_err());
+    }
 }
 
 #[test]
@@ -118,7 +254,7 @@ fn mcp_line_codec() {
 }
 
 #[test]
-fn all_omni_operations_and_ud_boundaries() {
+fn all_compact_operations() {
     for (op, params) in [
         ("discover", json!({})),
         ("observe", json!({"action":"x"})),
@@ -132,17 +268,25 @@ fn all_omni_operations_and_ud_boundaries() {
         request["op"] = json!(op);
         assert_eq!(omni::validate(&request).unwrap()["readonly"], false);
     }
-    assert_eq!(mcp::tools().as_object().unwrap().len(), 23);
-    assert!(
-        mcp::validate_tool("remote_security_update", &json!({"allowedDirectories":[]})).is_err()
-    );
-    assert!(mcp::validate_tool("developer_route", &json!({"task":"x","kind":"unknown"})).is_err());
-    assert!(mcp::validate_tool(
-        "write_file",
-        &json!({"path":"x","content":"a","overwrite":"true"})
-    )
-    .is_err());
-    assert!(mcp::validate_tool("missing_tool", &json!({})).is_err());
+}
+
+#[test]
+fn removed_or_local_only_tools_have_no_web_contract() {
+    for name in [
+        "developer_route",
+        "remote_security_update",
+        "remote_security_status",
+        "remote_tool_history",
+        "workspace",
+        "desktop_snapshot",
+        "window_action",
+        "memory_ask",
+    ] {
+        assert_eq!(
+            mcp::validate_tool(name, &json!({})).unwrap_err().code,
+            "unsupported"
+        );
+    }
 }
 
 #[test]

@@ -59,7 +59,7 @@ fn text_payload(row: &Value) -> Value {
 }
 
 #[test]
-fn discovery_advertises_implemented_tools_and_search_contracts() {
+fn discovery_advertises_the_complete_web_contract() {
     let dir = tempfile::tempdir().unwrap();
     let replies = exchange(dir.path(), &[("tools/list", json!({}))]);
     let listing = &result(&replies, 2)["result"]["tools"];
@@ -100,6 +100,23 @@ fn discovery_advertises_implemented_tools_and_search_contracts() {
     for prohibited in ["machine_status", "memory_status", "memory_ask"] {
         assert!(!names.contains(&prohibited), "unexpected {prohibited}");
     }
+    let contract = yesko_contract::mcp::tools();
+    assert_eq!(
+        listing.as_array().unwrap().len(),
+        contract.as_object().unwrap().len()
+    );
+    for descriptor in listing.as_array().unwrap() {
+        let name = descriptor["name"].as_str().unwrap();
+        assert_eq!(
+            descriptor["inputSchema"], contract[name]["inputSchema"],
+            "{name}"
+        );
+        assert_eq!(
+            descriptor["annotations"], contract[name]["annotations"],
+            "{name}"
+        );
+        assert!(descriptor["description"].is_string(), "{name}");
+    }
     for name in [
         "create_directory",
         "delete_file",
@@ -117,9 +134,6 @@ fn discovery_advertises_implemented_tools_and_search_contracts() {
             .iter()
             .find(|t| t["name"] == name)
             .unwrap();
-        let contract = &yesko_contract::mcp::tools()[name];
-        assert_eq!(descriptor["inputSchema"], contract["inputSchema"]);
-        assert_eq!(descriptor["annotations"], contract["annotations"]);
         assert!(descriptor["title"].is_string());
     }
 }
@@ -145,7 +159,7 @@ fn paging_is_sorted_and_bounded() {
 }
 
 #[test]
-fn get_file_info_matches_ud_metadata_contract_and_denies_unsafe_paths() {
+fn get_file_info_preserves_metadata_contract_and_denies_unsafe_paths() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("workspace");

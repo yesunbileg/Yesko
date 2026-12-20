@@ -1,4 +1,38 @@
 {
+  "capture_screenshot": {
+    "name": "capture_screenshot",
+    "description": "Capture one Wayland output or a screen region as PNG.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target"],
+      "properties": {
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "name"],
+              "properties": {"kind": {"const": "output"}, "name": {"type": "string"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "x", "y", "width", "height"],
+              "properties": {
+                "kind": {"const": "region"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "width": {"type": "integer", "minimum": 1},
+                "height": {"type": "integer", "minimum": 1}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "annotations": {"readOnlyHint": true, "openWorldHint": false}
+  },
   "run_long_command": {
     "name": "run_long_command",
     "inputSchema": {
@@ -348,74 +382,6 @@
       "destructiveHint": true
     }
   },
-  "remote_tool_history": {
-    "name": "remote_tool_history",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 100,
-          "default": 30
-        }
-      },
-      "required": [],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "readOnlyHint": true,
-      "openWorldHint": false,
-      "destructiveHint": false
-    }
-  },
-  "remote_security_status": {
-    "name": "remote_security_status",
-    "inputSchema": {
-      "type": "object",
-      "properties": {},
-      "required": [],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "readOnlyHint": true,
-      "openWorldHint": false,
-      "destructiveHint": false
-    }
-  },
-  "remote_security_update": {
-    "name": "remote_security_update",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "allowedDirectories": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 2048
-          },
-          "minItems": 1,
-          "maxItems": 8
-        },
-        "blockedCommands": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,99}$"
-          },
-          "maxItems": 64
-        }
-      },
-      "required": [],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "readOnlyHint": false,
-      "openWorldHint": false,
-      "destructiveHint": true
-    }
-  },
   "list_files": {
     "name": "list_files",
     "inputSchema": {
@@ -423,6 +389,7 @@
       "properties": {
         "path": {
           "type": "string",
+          "maxLength": 2048,
           "default": "."
         },
         "limit": {
@@ -436,13 +403,91 @@
           "minimum": 0,
           "maximum": 9007199254740991,
           "default": 0
+        },
+        "pattern": {"type": "string", "minLength": 1, "maxLength": 256},
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Legacy filename continuation (best effort). Prefer revision_cursor."
+        },
+        "revision_cursor": {
+          "type": "string",
+          "minLength": 35,
+          "maxLength": 35,
+          "pattern": "^r1:[0-9a-f]{32}$",
+          "description": "Opaque nextRevisionCursor from this registry session; same path and pattern; no offset or cursor. Restart on stale_cursor."
         }
       },
-      "required": [],
       "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  "read_file": {
+    "name": "read_file",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "start_line": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "line_count": {"type": "integer", "minimum": 1, "maximum": 1000},
+        "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144},
+        "byte_offset": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  "read_multiple_files": {
+    "name": "read_multiple_files",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {"type": "string", "minLength": 1, "maxLength": 2048}
+        }
+      },
+      "required": ["paths"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  "search_text": {
+    "name": "search_text",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "maxLength": 2048, "default": "."},
+        "pattern": {"type": "string", "minLength": 1, "maxLength": 256},
+        "ignore_case": {"type": "boolean", "default": false},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}
+      },
+      "required": ["pattern"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
       "openWorldHint": false
     }
   },
@@ -454,7 +499,7 @@
         "path": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 4096
+          "maxLength": 2048
         }
       },
       "required": [
@@ -464,8 +509,9 @@
     },
     "annotations": {
       "readOnlyHint": true,
-      "openWorldHint": false,
-      "destructiveHint": false
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   "view_image": {
@@ -486,8 +532,9 @@
     },
     "annotations": {
       "readOnlyHint": true,
-      "openWorldHint": false,
-      "destructiveHint": false
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   "write_file": {
@@ -618,38 +665,6 @@
       "readOnlyHint": false,
       "openWorldHint": true,
       "destructiveHint": true
-    }
-  },
-  "developer_route": {
-    "name": "developer_route",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "task": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4000
-        },
-        "kind": {
-          "type": "string",
-          "enum": [
-            "ui",
-            "ux",
-            "visual",
-            "research",
-            "documentation",
-            "code"
-          ]
-        }
-      },
-      "required": [
-        "task"
-      ],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "readOnlyHint": true,
-      "openWorldHint": false
     }
   }
 }

@@ -10,20 +10,28 @@ pub fn tools() -> &'static Value {
     })
 }
 
-/// Strict validation of the known subset. Workspace tags and schemas imported
-/// from absent modules must be added by the integrator, not guessed here.
+/// Validate advertised Web arguments and apply schema defaults. Ingress and
+/// backend validators still enforce byte budgets, native types and runtime state.
 pub fn validate_tool(name: &str, arguments: &Value) -> Result<Value, Fault> {
     let tool = tools().get(name).ok_or_else(unsupported)?;
-    normalize(&tool["inputSchema"], arguments, true)
-}
-
-/// Only the body contract. Caller must enforce token, method, origin and host.
-pub fn validate_local_action(body: &Value) -> Result<Value, Fault> {
-    let obj = body.as_object().ok_or_else(invalid)?;
-    if obj.len() != 2 || body["name"] != "developer_route" || !obj.contains_key("arguments") {
+    let revision_page = name == "list_files" && arguments.get("revision_cursor").is_some();
+    if revision_page && (arguments.get("offset").is_some() || arguments.get("cursor").is_some()) {
         return Err(invalid());
     }
-    validate_tool("developer_route", &body["arguments"])
+    let mut validated = validate_arguments(&tool["inputSchema"], arguments)?;
+    if revision_page {
+        // A revision continuation carries its own position.
+        validated
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .remove("offset");
+    }
+    Ok(validated)
+}
+
+/// Validate a trusted MCP schema, including a legacy input projection.
+pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<Value, Fault> {
+    normalize(schema, arguments, true)
 }
 
 pub fn text_result(text: &str) -> Value {

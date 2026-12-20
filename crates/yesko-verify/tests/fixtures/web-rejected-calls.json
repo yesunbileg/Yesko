@@ -1,5 +1,9 @@
 [
   {
+    "name": "developer_route",
+    "arguments": {"task": "demo"}
+  },
+  {
     "name": "agent_start",
     "arguments": {}
   },

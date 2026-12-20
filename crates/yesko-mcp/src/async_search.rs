@@ -45,7 +45,7 @@ impl AsyncSearch {
         let store = self.store().map_err(workflow_error)?;
         let id = args["id"].as_str().unwrap_or_default();
         // JSON.parse/Zod accept integral JSON numbers such as 1.0. Bounds and
-        // integrality have already been checked by the UD schema.
+        // integrality have already been checked by the Web schema.
         let offset = args["offset"].as_f64().unwrap_or_default() as usize;
         let limit = args["limit"].as_f64().unwrap_or_default() as usize;
         if ctx.is_cancelled() {
