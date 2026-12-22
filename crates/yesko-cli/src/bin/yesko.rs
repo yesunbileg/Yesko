@@ -1,15 +1,24 @@
-//! Yesko CLI: explicit local MCP, an owner-only terminal view, and help/version.
-use std::{env, path::PathBuf, process::ExitCode};
+//! Yesko CLI: explicit Local MCP and an owner-only terminal view.
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 
 const HELP: &str = "Yesko Rust MCP
 Usage:
   Yesko mcp --root ABSOLUTE_DIRECTORY
   Yesko mcp --socket ABSOLUTE_SOCKET
+  Yesko call <tool> [--args JSON_OBJECT] [--socket ABSOLUTE_SOCKET]
   Yesko serve --root ABSOLUTE_DIRECTORY
   Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY]
   Yesko --help | --version
 
+Yesko call uses the existing Local daemon, with a read-only tool in a fresh session.
+Its default socket is $XDG_RUNTIME_DIR/yesko.sock.
 YESKO_MCP_ROOT may supply the root instead of --root.
 YESKO_SEARCH_STATE_DIR may select a private state directory outside the workspace.
 This binary does not expose agent, database, or status tools.";
@@ -20,6 +29,11 @@ enum Action {
     Version,
     Serve(PathBuf),
     Shim(PathBuf),
+    Call {
+        tool: String,
+        arguments: Value,
+        socket: Option<PathBuf>,
+    },
     Tui {
         root: PathBuf,
         web_state: Option<PathBuf>,
@@ -62,12 +76,69 @@ fn parse_tui(args: &[String]) -> Result<Action, &'static str> {
     })
 }
 
+fn parse_call(args: &[String]) -> Result<Action, &'static str> {
+    if matches!(args, [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+        return Ok(Action::Help);
+    }
+    let Some((tool, rest)) = args.split_first() else {
+        return Err("expected a Local tool name");
+    };
+    if tool.is_empty() || tool.starts_with('-') {
+        return Err("expected a Local tool name");
+    }
+    let mut socket = None;
+    let mut arguments = None;
+    let mut options = rest.iter();
+    while let Some(flag) = options.next() {
+        let value = options
+            .next()
+            .ok_or("expected a value for the call option")?;
+        match flag.as_str() {
+            "--args" if arguments.is_none() => {
+                let parsed: Value =
+                    serde_json::from_str(value).map_err(|_| "call --args must be a JSON object")?;
+                if !parsed.is_object() {
+                    return Err("call --args must be a JSON object");
+                }
+                arguments = Some(parsed);
+            }
+            "--socket" if socket.is_none() => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    return Err("Yesko socket path must be absolute");
+                }
+                socket = Some(path);
+            }
+            _ => return Err("unknown or repeated call option"),
+        }
+    }
+    Ok(Action::Call {
+        tool: tool.clone(),
+        arguments: arguments.unwrap_or_else(|| json!({})),
+        socket,
+    })
+}
+
+fn call(tool: &str, arguments: Value, socket: Option<PathBuf>) -> io::Result<bool> {
+    let socket = socket
+        .map(Ok)
+        .unwrap_or_else(yesko_mcp::daemon::default_socket)?;
+    let result = yesko_mcp::daemon::call_local(&socket, tool, arguments)?;
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    serde_json::to_writer(&mut writer, &result).map_err(io::Error::other)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(result["isError"] != true)
+}
+
 fn parse(args: &[String]) -> Result<Action, &'static str> {
     match args {
         [] => return Ok(Action::Help),
         [one] if matches!(one.as_str(), "--help" | "-h") => return Ok(Action::Help),
         [one] if one == "--version" => return Ok(Action::Version),
         [sub, rest @ ..] if sub == "tui" => return parse_tui(rest),
+        [sub, rest @ ..] if sub == "call" => return parse_call(rest),
         [sub, flag, raw] if sub == "mcp" && flag == "--socket" => {
             let path = PathBuf::from(raw);
             if !path.is_absolute() {
@@ -120,6 +191,18 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Yesko: Local socket transport unavailable: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Action::Call {
+            tool,
+            arguments,
+            socket,
+        }) => match call(&tool, arguments, socket) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("Yesko Local call: {error}");
                 ExitCode::FAILURE
             }
         },

@@ -240,7 +240,12 @@ fn three_live_shims_keep_negotiation_and_ids_isolated() {
     }
     let replies: Vec<_> = shims.iter().map(|shim| shim.recv(2)).collect();
     let reference = tool_names(&replies[0]);
-    for local in ["capture_screenshot", "desktop_snapshot", "window_action"] {
+    for local in [
+        "capture_screenshot",
+        "desktop_snapshot",
+        "desktop_zoom",
+        "window_action",
+    ] {
         assert!(reference.contains(local), "missing Local {local}");
     }
     for excluded in ["read_file", "run_command", "chatgpt_agent"] {

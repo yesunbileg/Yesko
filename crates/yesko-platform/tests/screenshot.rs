@@ -502,3 +502,25 @@ fn snapshot_refuses_duplicate_window_address() {
     );
     assert!(b.calls.is_empty());
 }
+
+#[test]
+fn desktop_zoom_captures_native_scale_under_the_existing_capture_gate() {
+    let cancel = AtomicBool::new(false);
+    let capture = ScreenshotCapture::new(fake(vec![Ok(png(600, 450, 24))]));
+    let geometry = rect(-1000, 30, 400, 300);
+    let checked = capture
+        .capture_native_region(geometry, 1.5, &cancel, |frame| {
+            assert_eq!(frame.geometry, geometry);
+            assert_eq!(frame.image, (600, 450));
+            assert_eq!(frame.scale, 1.5);
+            assert_eq!(frame.global_point(300.0, 150.0), (-800.0, 130.0));
+            // A competing capture cannot start while this frame is checked.
+            assert_eq!(
+                capture.capture(&ScreenshotTarget::Region(geometry), &cancel, Ok),
+                Err(Error::Busy)
+            );
+            Ok(frame.format)
+        })
+        .unwrap();
+    assert_eq!(checked, Format::Png);
+}

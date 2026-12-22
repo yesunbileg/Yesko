@@ -17,6 +17,8 @@ REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_catalog", "web_e2e", "
 BINS = ("Yesko", "yesko-mcp", "yesko-image-worker", "yesko-search-worker")
 WEB_BIN = "yesko-web"
 WEB_BINS = (WEB_BIN, "yesko-native-worker")
+DAEMON_BIN = "yeskod"
+DAEMON_GATE = "daemon_cohost_e2e"
 PROFILES = ("debug", "release")
 SOURCE_FILES = frozenset({
     "Cargo.toml", "Cargo.lock", "README.md", "AUDIT.md", ".gitignore",
@@ -78,20 +80,27 @@ def info(name, size, mode):
     x.uname = x.gname = ""
     return x
 
-def build_executables(repo, target, profile, include_web):
+def candidate_bins(include_web, include_daemon=False):
+    if include_daemon and not include_web:
+        raise ValueError("--include-daemon requires --include-web")
+    return BINS + (WEB_BINS if include_web else ()) + ((DAEMON_BIN,) if include_daemon else ())
+
+
+def build_executables(repo, target, profile, include_web, *, include_daemon=False):
     """Require Cargo artifact receipts for every requested bin, not stale files."""
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2")
     packages = {"yesko-cli", "yesko-exec", "yesko-mcp", "yesko-platform"}
-    names = BINS + (WEB_BINS if include_web else ())
+    names = candidate_bins(include_web, include_daemon)
     if include_web:
         meta = json.loads(command(["/usr/bin/cargo", "metadata", "--offline", "--locked",
                                    "--no-deps", "--format-version", "1"], repo, env, 15))
         members = set(meta["workspace_members"])
-        owners = [p["name"] for p in meta["packages"] if p["id"] in members
-                  for t in p["targets"] if t["name"] == WEB_BIN and "bin" in t["kind"]]
-        if len(owners) != 1:
-            raise ValueError("requested yesko-web binary must have exactly one workspace Cargo target")
-        packages.add(owners[0])
+        for name in ((WEB_BIN, DAEMON_BIN) if include_daemon else (WEB_BIN,)):
+            owners = [p["name"] for p in meta["packages"] if p["id"] in members
+                      for t in p["targets"] if t["name"] == name and "bin" in t["kind"]]
+            if len(owners) != 1:
+                raise ValueError(f"requested {name} binary must have exactly one workspace Cargo target")
+            packages.add(owners[0])
     args = ["/usr/bin/cargo", "build", "--offline", "--locked", "--message-format=json"]
     if profile == "release":
         args.append("--release")
@@ -118,7 +127,8 @@ def build_executables(repo, target, profile, include_web):
         raise ValueError("missing requested Cargo artifacts: " + str(sorted(set(names) - set(built))))
     return built
 
-def package(repo, target, output, profile='debug', include_web=False):
+def package(repo, target, output, profile='debug', include_web=False, *, include_daemon=False):
+    candidate_bins(include_web, include_daemon)
     if profile not in PROFILES:
         raise ValueError('unsupported build profile')
     repo, target, output = map(Path.resolve, (repo, target, output))
@@ -127,7 +137,7 @@ def package(repo, target, output, profile='debug', include_web=False):
     if output.exists():
         raise FileExistsError(output)
     revision, sources = source_snapshot(repo)
-    built = build_executables(repo, target, profile, include_web)
+    built = build_executables(repo, target, profile, include_web, include_daemon=include_daemon)
     if source_snapshot(repo) != (revision, sources):
         raise ValueError("source changed during build; retry on frozen tree")
     files = dict(sources)
@@ -135,7 +145,7 @@ def package(repo, target, output, profile='debug', include_web=False):
         if not p.is_file() or not os.access(p, os.X_OK):
             raise ValueError("candidate executable missing: " + name)
         files["bin/" + name] = {"sha256": file_hash(p), "size": p.stat().st_size, "mode": 0o755}
-    manifest = {"schema": 1, "revision": revision, "source_digest": digest(canonical(sources)),
+    manifest = {"schema": 2 if include_daemon else 1, "revision": revision, "source_digest": digest(canonical(sources)),
                 "files": files, "build_profile": profile}
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".yesko-rc-", delete=False) as temp:
         staging = Path(temp.name)
@@ -171,13 +181,15 @@ def unpack(archive, dest):
             raise ValueError("missing or invalid manifest")
         data = tar.extractfile(first).read()
         manifest = json.loads(data)
-        if canonical(manifest) != data or manifest.get("schema") != 1:
+        schema = manifest.get("schema") if isinstance(manifest, dict) else None
+        if canonical(manifest) != data or type(schema) is not int or schema not in (1, 2):
             raise ValueError("noncanonical manifest")
         files = manifest["files"]
         sources = {k: v for k, v in files.items() if k.startswith("source/")}
         bins = set(files) - set(sources)
-        base = {"bin/" + n for n in BINS}
-        if not sources or bins not in (base, base | {"bin/" + n for n in WEB_BINS}):
+        inventories = ((candidate_bins(False), candidate_bins(True)) if schema == 1
+                       else (candidate_bins(True, True),))
+        if not sources or not any(bins == {"bin/" + n for n in names} for names in inventories):
             raise ValueError("invalid inventory")
         if manifest.get("build_profile") not in PROFILES:
             raise ValueError("invalid build profile")
@@ -275,7 +287,7 @@ def warm_catalog(binary, base, env):
             result = call({"jsonrpc":"2.0","id":i+2,"method":"tools/list","params":{}})
             elapsed = (time.perf_counter_ns() - start) / 1e6
             if sorted(tool["name"] for tool in result["tools"]) != [
-                "capture_screenshot", "desktop_snapshot", "window_action",
+                "capture_screenshot", "desktop_snapshot", "desktop_zoom", "window_action",
             ]:
                 raise ValueError("incorrect Local catalog")
             if i >= 5:
@@ -375,7 +387,8 @@ def readiness(manifest, expected, directory):
         blockers.append("release_profile")
     if any("bin/" + name not in manifest["files"] for name in WEB_BINS):
         blockers.append("web_executable")
-    for gate in REQUIRED:
+    gates = REQUIRED + ((DAEMON_GATE,) if manifest.get("schema") == 2 else ())
+    for gate in gates:
         try:
             p = directory / (gate + ".json")
             r = json.loads(p.read_text())
@@ -404,6 +417,8 @@ def main():
     pack.add_argument("--profile", choices=PROFILES, default="debug")
     pack.add_argument("--include-web", action="store_true",
                       help="require actual yesko-web Cargo binary in candidate")
+    pack.add_argument("--include-daemon", action="store_true",
+                      help="opt in to the schema 2 yeskod candidate (requires --include-web)")
     for action in ("check", "readiness"):
         p = sub.add_parser(action)
         p.add_argument("--archive", type=Path, required=True)
@@ -415,7 +430,10 @@ def main():
             p.add_argument("--receipts", type=Path, required=True)
     args = parser.parse_args()
     if args.action == "package":
-        m = package(args.repo, args.target, args.output, args.profile, args.include_web)
+        if args.include_daemon and not args.include_web:
+            pack.error("--include-daemon requires --include-web")
+        m = package(args.repo, args.target, args.output, args.profile, args.include_web,
+                    include_daemon=args.include_daemon)
         print(json.dumps(binding(m, file_hash(args.output)), sort_keys=True))
     elif args.action == "check":
         local_check(args.archive, args.sha256, args.gate, args.receipt)

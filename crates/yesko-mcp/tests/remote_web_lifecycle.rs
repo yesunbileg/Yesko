@@ -500,6 +500,17 @@ fn executable_full_oauth_lifecycle() {
         screenshot,
         &yesko_contract::mcp::tools()["capture_screenshot"]
     );
+    assert!(
+        !advertised.iter().any(|tool| tool["name"] == "desktop_zoom"),
+        "screenshot approval does not also grant desktop_zoom"
+    );
+    let ungranted_zoom = call(999, "desktop_zoom", json!({"x":0,"y":0}));
+    assert_eq!(ungranted_zoom.status, 200);
+    assert_eq!(ungranted_zoom.json()["result"]["isError"], true);
+    assert_eq!(
+        ungranted_zoom.json()["result"]["content"][0]["text"],
+        "Request cancelled or permission required."
+    );
     let invalid_capture = call(
         0,
         "capture_screenshot",

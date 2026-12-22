@@ -1,6 +1,6 @@
 //! Direct Hyprland socket1 client. Only typed window actions and the small
 //! set of desktop inventory requests used by this adapter can reach the socket.
-use super::{Error, Provider, Runner, WindowAction, SNAPSHOT_BATCH};
+use super::{Error, Provider, Runner, WindowAction, SNAPSHOT_BATCH, ZOOM_LAYOUT_BATCH};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -96,7 +96,9 @@ impl Runner for CommandRunner {
             {
                 self.request(&format!("j/{query}"))
             }
-            [flag, batch] if flag == "--batch" && batch == SNAPSHOT_BATCH => {
+            [flag, batch]
+                if flag == "--batch" && (batch == SNAPSHOT_BATCH || batch == ZOOM_LAYOUT_BATCH) =>
+            {
                 self.request(&format!("[[BATCH]]{batch}"))
             }
             _ => Err(Error::Unsupported),

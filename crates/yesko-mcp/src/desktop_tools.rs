@@ -2,16 +2,26 @@
 use crate::dispatch::{Registry, Tool, ToolFailure};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Mutex};
-use yesko_contract::mcp::{text_result, tools};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use yesko_contract::mcp::{text_result, tools, validate_tool};
 use yesko_platform::{
-    hyprland::{process_birth, CommandRunner, Hyprland, WindowAction, WindowRefs},
-    image_preview::Decoder,
-    screenshot::{linux::Grim, Error as CaptureError, Rect, ScreenshotCapture, ScreenshotTarget},
+    hyprland::{logical_rect, process_birth, CommandRunner, Hyprland, WindowAction, WindowRefs},
+    image_preview::{Decoder, ImageContent, ImageError},
+    screenshot::{
+        linux::Grim, visible_zoom_region, Error as CaptureError, Rect, ScreenshotCapture,
+        ScreenshotTarget,
+    },
 };
 
-pub(crate) const LOCAL_TOOL_IDS: [&str; 3] =
-    ["capture_screenshot", "desktop_snapshot", "window_action"];
+pub(crate) const LOCAL_TOOL_IDS: [&str; 4] = [
+    "capture_screenshot",
+    "desktop_snapshot",
+    "desktop_zoom",
+    "window_action",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +67,78 @@ fn capture_error(error: CaptureError) -> ToolFailure {
         Budget => "Screenshot exceeds the capture limit. Use a smaller region.",
         Busy => "Screenshot capture is busy.",
         Cancelled => "Screenshot cancelled.",
+        Refused => "Desktop capture refused: screen locked, changed, or crop outside one output.",
         _ => "Screenshot capture failed.",
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZoomArgs {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn zoom_args(value: &Value) -> Result<ZoomArgs, ToolFailure> {
+    let normalized =
+        validate_tool("desktop_zoom", value).map_err(|_| ToolFailure::InvalidArguments)?;
+    parse(&normalized)
+}
+
+#[derive(Debug, PartialEq)]
+struct ZoomTarget {
+    output: String,
+    geometry: Rect,
+    scale: f64,
+}
+
+fn zoom_target(
+    args: &ZoomArgs,
+    monitors: &Value,
+    locked: bool,
+) -> Result<ZoomTarget, CaptureError> {
+    if locked {
+        return Err(CaptureError::Refused);
+    }
+    let mut names = Vec::new();
+    let mut layout = Vec::new();
+    for monitor in monitors.as_array().ok_or(CaptureError::NoDisplay)? {
+        if monitor["disabled"] == true {
+            continue;
+        }
+        let [x, y, width, height] = logical_rect(monitor).map_err(|_| CaptureError::NoDisplay)?;
+        let rect = Rect::new(
+            i32::try_from(x).map_err(|_| CaptureError::InvalidTarget)?,
+            i32::try_from(y).map_err(|_| CaptureError::InvalidTarget)?,
+            u32::try_from(width).map_err(|_| CaptureError::InvalidTarget)?,
+            u32::try_from(height).map_err(|_| CaptureError::InvalidTarget)?,
+        )?;
+        let scale = monitor["scale"]
+            .as_f64()
+            .ok_or(CaptureError::InvalidScale)?;
+        let name = monitor["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or(CaptureError::NoDisplay)?;
+        layout.push((rect, scale));
+        names.push(name);
+    }
+    let (index, geometry, scale) =
+        visible_zoom_region((args.x, args.y), (args.width, args.height), &layout)?;
+    Ok(ZoomTarget {
+        output: names[index].to_owned(),
+        geometry,
+        scale,
+    })
+}
+
+fn encode_image(decoder: &Decoder, bytes: &[u8]) -> Result<ImageContent, CaptureError> {
+    decoder.image_content(bytes).map_err(|error| match error {
+        ImageError::TooLarge => CaptureError::Budget,
+        ImageError::Busy => CaptureError::Busy,
+        _ => CaptureError::InvalidImage,
     })
 }
 
@@ -65,8 +146,10 @@ pub(crate) fn register_screenshot(
     reg: &mut Registry,
     worker: Option<PathBuf>,
 ) -> Result<(), &'static str> {
-    let capture = ScreenshotCapture::new(Grim::screenshot());
+    let capture = Arc::new(ScreenshotCapture::new(Grim::screenshot()));
     let decoder = worker.as_deref().map(Decoder::new);
+    let zoom_capture = Arc::clone(&capture);
+    let zoom_decoder = decoder.clone();
     reg.register(Tool::new(
         tools()["capture_screenshot"].clone(),
         |args| capture_target(args).map(|_| ()),
@@ -77,16 +160,57 @@ pub(crate) fn register_screenshot(
                 .ok_or(ToolFailure::External("Image decoder unavailable."))?;
             let image = capture
                 .capture(&target, ctx.cancel_flag(), |bytes| {
-                    decoder.image_content(&bytes).map_err(|e| {
-                        if e == yesko_platform::image_preview::ImageError::TooLarge {
-                            CaptureError::Budget
-                        } else {
-                            CaptureError::InvalidImage
-                        }
-                    })
+                    encode_image(decoder, &bytes)
                 })
                 .map_err(capture_error)?;
             Ok(json!({"content": [image]}))
+        },
+    )?)?;
+    reg.register(Tool::new(
+        tools()["desktop_zoom"].clone(),
+        |args| zoom_args(args).map(|_| ()),
+        move |value, ctx| {
+            let args = zoom_args(&value)?;
+            let decoder = zoom_decoder
+                .as_ref()
+                .ok_or(ToolFailure::External("Image decoder unavailable."))?;
+            if ctx.is_cancelled() {
+                return Err(capture_error(CaptureError::Cancelled));
+            }
+            let runner = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+                .ok()
+                .and_then(|session| CommandRunner::new(&session).ok())
+                .ok_or_else(|| capture_error(CaptureError::NoDisplay))?;
+            let mut hyprland = Hyprland::new(runner);
+            let (monitors, locked) = hyprland
+                .zoom_layout()
+                .map_err(|_| capture_error(CaptureError::Refused))?;
+            let target = zoom_target(&args, &monitors, locked).map_err(capture_error)?;
+            zoom_capture
+                .capture_native_region(target.geometry, target.scale, ctx.cancel_flag(), |frame| {
+                    if ctx.is_cancelled() {
+                        return Err(CaptureError::Cancelled);
+                    }
+                    // Refuse to publish bytes if the requested visible crop,
+                    // output, scale, or unlocked state no longer matches.
+                    let (monitors, locked) =
+                        hyprland.zoom_layout().map_err(|_| CaptureError::Refused)?;
+                    if zoom_target(&args, &monitors, locked)? != target {
+                        return Err(CaptureError::Refused);
+                    }
+                    let metadata = json!({
+                        "target":"zoom",
+                        "point":[args.x,args.y],
+                        "geometry":frame.geometry.geometry(),
+                        "image":frame.image,
+                        "scale":frame.scale
+                    });
+                    let image = encode_image(decoder, &frame.bytes)?;
+                    Ok(json!({
+                        "content":[{"type":"text","text":metadata.to_string()},image]
+                    }))
+                })
+                .map_err(capture_error)
         },
     )?)
 }
@@ -140,7 +264,6 @@ pub(crate) fn register_local(
     reg: &mut Registry,
     worker: Option<PathBuf>,
 ) -> Result<(), &'static str> {
-    use std::sync::Arc;
     register_screenshot(reg, worker)?;
     // One reference table for each stdio session; initialize only when a
     // desktop operation is called so MCP discovery also works headless.
@@ -201,4 +324,47 @@ pub(crate) fn register_local(
         },
     )?)?;
     Ok(())
+}
+
+// Test the crop and the selected output without inspecting a live desktop.
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn zoom_geometry_defaults_and_clamps_on_scaled_negative_monitor() {
+        let args = zoom_args(&json!({"x":-799,"y":1})).unwrap();
+        let monitors = json!([
+            {"name":"left","x":-800,"y":0,"width":1200,"height":900,"scale":1.5},
+            {"name":"right","x":0,"y":0,"width":1920,"height":1080,"scale":1.0}
+        ]);
+        let target = zoom_target(&args, &monitors, false).unwrap();
+        assert_eq!(target.output, "left");
+        assert_eq!(target.geometry.geometry(), (-800, 0, 480, 360));
+        assert_eq!(target.scale, 1.5);
+    }
+
+    #[test]
+    fn zoom_never_falls_back_to_locked_missing_or_overlapping_output() {
+        let args = zoom_args(&json!({"x":390,"y":300,"width":400,"height":200})).unwrap();
+        let left = json!({"name":"left","x":0,"y":0,"width":1000,"height":700,"scale":1.0});
+        let overlapping =
+            json!({"name":"overlap","x":500,"y":0,"width":1000,"height":700,"scale":1.0});
+        assert!(matches!(
+            zoom_target(&args, &json!([left.clone()]), true),
+            Err(CaptureError::Refused)
+        ));
+        assert!(matches!(
+            zoom_target(&args, &json!([overlapping.clone()]), false),
+            Err(CaptureError::Refused)
+        ));
+        // The point belongs to "left" only, but the resulting crop would
+        // cross into the overlapping output.
+        assert!(matches!(
+            zoom_target(&args, &json!([left, overlapping]), false),
+            Err(CaptureError::Refused)
+        ));
+        assert!(zoom_args(&json!({"x":0,"y":0,"width":2049})).is_err());
+        assert!(zoom_args(&json!({"x":0,"y":0,"window":"active"})).is_err());
+    }
 }

@@ -73,7 +73,7 @@ class RootAndRollback(unittest.TestCase):
             message = next(x for x in map(json.loads, result.stdout.splitlines())
                            if x.get("id") == 2)
             self.assertEqual({tool["name"] for tool in message["result"]["tools"]},
-                             {"capture_screenshot", "desktop_snapshot", "window_action"})
+                             {"capture_screenshot", "desktop_snapshot", "desktop_zoom", "window_action"})
 
     def test_f05_missing_binary_must_not_leave_new_plugin(self):
         with tempfile.TemporaryDirectory(prefix="yesko-rollback-") as tmp:

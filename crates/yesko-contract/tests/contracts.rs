@@ -82,6 +82,11 @@ fn every_web_tool_validates_arguments() {
             json!({"target":{"kind":"window","name":"DP-1"}}),
         ),
         (
+            "desktop_zoom",
+            json!({"x":-700,"y":20}),
+            json!({"x":-700,"y":20,"width":2049}),
+        ),
+        (
             "create_directory",
             json!({"path":"tmp"}),
             json!({"path":""}),

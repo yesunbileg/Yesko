@@ -25,9 +25,9 @@ The old AI Memory bridge providing `memory_status` and `memory_ask` has been rem
 ## Yesko: Local and Web
 
 - `Yesko` (no args): display help; `Yesko --version` displays version. `Yesko tui` opens the Linux terminal control room. MCP status tools remain removed.
-- **Local** is the `yesko` stdio server for OpenCode and Codex. It advertises `capture_screenshot`, `desktop_snapshot` and `window_action`. Agents use their client's file, search and shell tools for development.
-- **Web** is authenticated MCP over HTTP via `yesko-web`. Its selectable catalog includes file inspection (`get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `view_image`), file changes (`create_directory`, `write_file`, `edit_block`, `move_file`, `delete_file`), search (`search_text`, `search_start`, `search_results`, `search_stop`, `list_searches`), and `capture_screenshot`.
-- The [Web contract](crates/yesko-contract/schemas/web.json) defines the full 23-tool catalog, including commands and jobs. Local and Web share the screenshot contract and handler.
+- **Local** is the `yesko` stdio server for OpenCode and Codex. It advertises `capture_screenshot`, `desktop_snapshot`, `desktop_zoom` and `window_action`. Agents use their client's file, search and shell tools for development.
+- **Web** is authenticated MCP over HTTP via `yesko-web`. Its selectable catalog includes file inspection (`get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `view_image`), file changes (`create_directory`, `write_file`, `edit_block`, `move_file`, `delete_file`), search (`search_text`, `search_start`, `search_results`, `search_stop`, `list_searches`), and `capture_screenshot` plus separately granted `desktop_zoom`.
+- The [Web contract](crates/yesko-contract/schemas/web.json) defines the full 24-tool catalog, including commands and jobs. Local and Web share screenshot and bounded zoom contracts and handlers.
 - Start Local with `Yesko mcp --root /absolute/workspace` or `yesko-mcp --root /absolute/workspace`. Register Local only in OpenCode/Codex, and the Web endpoint only in the remote clients. Both advertise the name **Yesko**.
 - Web uses OAuth scope `yesko:tools`. Select each desired tool with `--capability`. Background search uses `/usr/bin/rg` and `yesko-search-worker`. Its state lives in `search/` under the private `--state-dir`, where `security-policy.json` can further restrict `allowedDirectories`.
 - An owner can explicitly use `--root /` for Web. In that case the existing private `--state-dir` must be named `.yesko-web-private`; file and search tools omit that directory. Commands run with the operating-system access of the desktop user.
@@ -104,6 +104,14 @@ daemon verify the other process's Linux user ID. With `--socket`, the shim
 relays to the already-running daemon; it never launches a fallback process or
 chooses a different workspace. Local sessions negotiate independently.
 
+For one-shot read-only Local calls from a terminal, use
+`Yesko call desktop_snapshot`. The JSON result goes to stdout; a tool or
+transport failure exits nonzero. Use `--args '{"key":"value"}'` for tool
+arguments and `--socket /absolute/private/yesko.sock` for a nondefault socket.
+This uses the running daemon, does not open Yesko Web, and does not call tools
+outside the Local profile. Stateful window actions still require a persistent
+MCP session; a window reference from a one-shot call will not carry over.
+
 To cohost Yesko Web in the same process, explicitly pass
 `--web-config /absolute/private/web.json` (owner-owned, mode `0600`). For example:
 
@@ -161,5 +169,6 @@ See [Yesko Local + Web implementation plan](packaging/docs/YESKO_IMPLEMENTATION_
 [candidate.py](packaging/release/candidate.py) writes an **uncompressed USTAR archive** (`.tar`) with `manifest.json` first. Both `check` and `readiness` require `--archive` and a pinned `--sha256`. They verify the archive digest, inventory, member metadata and regular-file hashes before evaluating the candidate.
 
 - For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate includes `Yesko`, `yesko-mcp`, `yesko-web`, `yesko-image-worker`, `yesko-search-worker`, and `yesko-native-worker`. The default debug package does not qualify.
+- An opt-in daemon candidate adds `--include-daemon` to `--include-web` for schema 2. Schema 1 stays unchanged. Schema 2 requires an additional candidate-bound `daemon_cohost_e2e.json` and matching evidence; this does not approve a live cutover.
 - Run `check --gate` separately for `codex`, `rollback`, `opencode`, `bun` and `warm_catalog`, writing each `--receipt` as `<gate>.json`. The rollback tests cover the Codex plugin installer, not a production cutover.
 - `readiness --receipts` also requires `web_e2e` and `security` receipts with matching `<gate>.evidence` files. All seven receipts must match the same candidate. `ready_for_review: true` only confirms receipt completeness. `production_approved` stays false. Independent review, user acceptance and a verified rollout and rollback plan are separate requirements.

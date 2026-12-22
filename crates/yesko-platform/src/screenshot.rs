@@ -145,6 +145,40 @@ pub fn clamp_box(x: f64, y: f64, width: u32, height: u32, bounds: Rect) -> Resul
     );
     Rect::new(x as i32, y as i32, w, h)
 }
+/// Select one explicitly addressed, non-overlapping crop. Do not fall back to
+/// the focused/first output when the supplied point belongs to no output.
+pub fn visible_zoom_region(
+    point: (i32, i32),
+    size: (u32, u32),
+    monitors: &[(Rect, f64)],
+) -> Result<(usize, Rect, f64), Error> {
+    let (x, y) = (i64::from(point.0), i64::from(point.1));
+    let mut matches = monitors.iter().enumerate().filter(|(_, (bounds, _))| {
+        let (left, top) = (i64::from(bounds.x), i64::from(bounds.y));
+        left <= x
+            && x < left + i64::from(bounds.width)
+            && top <= y
+            && y < top + i64::from(bounds.height)
+    });
+    let (index, &(bounds, scale)) = matches.next().ok_or(Error::Refused)?;
+    let crop = clamp_box(
+        f64::from(point.0),
+        f64::from(point.1),
+        size.0,
+        size.1,
+        bounds,
+    )?;
+    if matches.next().is_some()
+        || monitors
+            .iter()
+            .enumerate()
+            .any(|(other, (bounds, _))| index != other && bounds.intersects(crop))
+    {
+        return Err(Error::Refused);
+    }
+    Ok((index, crop, valid_scale(scale)?))
+}
+
 fn valid_scale(s: f64) -> Result<f64, Error> {
     if s.is_finite() && s > 0.0 && s <= 16.0 {
         Ok(s)
@@ -633,13 +667,45 @@ impl<B: Backend> ScreenshotCapture<B> {
         cancel: &AtomicBool,
         validate: impl FnOnce(Vec<u8>) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.with_backend(cancel, |backend| {
+            validate(capture_screenshot(backend, target, cancel)?)
+        })
+    }
+
+    /// Reuse the same capture permit and validation path for an explicitly
+    /// selected screen crop. Keep native scale when it fits the image budget.
+    pub fn capture_native_region<T>(
+        &self,
+        geometry: Rect,
+        base_scale: f64,
+        cancel: &AtomicBool,
+        validate: impl FnOnce(Frame) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let target = Target::Region {
+            geometry,
+            base_scale,
+        };
+        let options = Options {
+            max_bytes: SCREENSHOT_MAX_BYTES,
+            lossless: true,
+            ..Options::default()
+        };
+        self.with_backend(cancel, |backend| {
+            validate(capture_omni(backend, &target, options, cancel)?)
+        })
+    }
+
+    fn with_backend<T>(
+        &self,
+        cancel: &AtomicBool,
+        capture: impl FnOnce(&mut B) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         check_cancel(cancel)?;
         let mut backend = self.0.try_lock().map_err(|e| match e {
             std::sync::TryLockError::WouldBlock => Error::Busy,
             std::sync::TryLockError::Poisoned(_) => Error::Io,
         })?;
-        let bytes = capture_screenshot(&mut *backend, target, cancel)?;
-        let value = validate(bytes)?;
+        let value = capture(&mut backend)?;
         check_cancel(cancel)?;
         Ok(value)
     }

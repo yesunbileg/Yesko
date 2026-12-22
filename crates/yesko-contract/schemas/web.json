@@ -33,6 +33,22 @@
     },
     "annotations": {"readOnlyHint": true, "openWorldHint": false}
   },
+  "desktop_zoom": {
+    "name": "desktop_zoom",
+    "description": "Re-capture the visible Hyprland screen around one explicit global logical point. Returns the image, crop geometry, and pixel scale. No hidden windows.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": {"type":"integer","minimum":-32768,"maximum":32768},
+        "y": {"type":"integer","minimum":-32768,"maximum":32768},
+        "width": {"type":"integer","minimum":1,"maximum":2048,"default":480},
+        "height": {"type":"integer","minimum":1,"maximum":2048,"default":360}
+      }
+    },
+    "annotations": {"readOnlyHint": true, "openWorldHint": false}
+  },
   "run_long_command": {
     "name": "run_long_command",
     "inputSchema": {

@@ -75,6 +75,7 @@ fn discovery_advertises_the_complete_web_contract() {
             "capture_screenshot",
             "create_directory",
             "delete_file",
+            "desktop_zoom",
             "edit_block",
             "get_file_info",
             "list_files",

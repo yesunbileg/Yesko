@@ -271,6 +271,11 @@ fn mcp_runtime_is_still_raw_stdio_with_the_same_local_inventory() {
         .collect();
     assert_eq!(
         names,
-        ["capture_screenshot", "desktop_snapshot", "window_action"]
+        [
+            "capture_screenshot",
+            "desktop_snapshot",
+            "desktop_zoom",
+            "window_action",
+        ]
     );
 }

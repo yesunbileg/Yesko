@@ -37,6 +37,10 @@ Web AI -> authenticated transport -> loopback HTTP
 - [x] Scan 186/186 tracked text files at pinned Yesko: chatgpt_agent only appears in absence tests/removed inventory, no implementation to import. Preserve negative tests.
 - [ ] Refresh full Local/Web inventory and benchmark on final candidate; establish cold/warm startup, p95 IPC and RSS, process count. Distinguish cloud from real Hyprland.
 
+## Verified increment
+
+- [x] GitHub main `7527022d2951af4eba8d754e3d130de2f3067ff9`: 411/411 Rust tests, 25/25 packaging tests, formatting and Clippy. Own cloud compiled the code; isolated Linux validated socket and authenticated cohost fixtures. Native daemon is source-built and opt-in; live cutover remains pending.
+
 ### A. Native TUI
 - [x] Donor dashboard layout, responsive panels, shortcuts, input/signal cleanup, native Rust Yesko tui. Exact source tree passed 393/393 workspace tests and 25/25 release tests in isolated prior validation.
 - [ ] Re-verify integrated candidate TUI and its CLI/stdout contracts. Native Web approval count is not donor pairing code/tunnel start; unavailable controls remain explicit.

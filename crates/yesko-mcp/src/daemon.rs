@@ -1,6 +1,9 @@
 //! The owner-local Unix ingress and optional authenticated Web listener.
 //! Both ingress points execute inside one process. The stdio shim does not
 //! load a registry, start a backend, or interpret the MCP request stream.
+mod local_call;
+pub use local_call::call_local;
+
 use crate::{
     compact::{connect, peer_uid},
     remote_http::{self, Gateway, WebConfig},

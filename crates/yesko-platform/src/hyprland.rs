@@ -12,6 +12,7 @@ pub use socket::CommandRunner;
 
 const SNAPSHOT_BATCH: &str =
     "j/monitors ; j/workspaces ; j/clients ; j/activewindow ; j/cursorpos ; j/layers";
+const ZOOM_LAYOUT_BATCH: &str = "j/monitors ; j/locked";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -541,6 +542,15 @@ impl<R: Runner> Hyprland<R> {
         let clients = self.query("clients")?;
         validate_clients(array(&clients)?)?;
         Ok(clients)
+    }
+    /// Observe only monitor geometry and the current screen lock, not windows or titles.
+    pub fn zoom_layout(&mut self) -> Result<(Value, bool), Error> {
+        let raw = self.run(&["--batch", ZOOM_LAYOUT_BATCH])?;
+        let [monitors, lock]: [Value; 2] =
+            decode_batch(&raw, 2)?.try_into().map_err(|_| Error::Json)?;
+        array(&monitors)?;
+        let locked = lock["locked"].as_bool().ok_or(Error::Json)?;
+        Ok((monitors, locked))
     }
     fn check_session(&self, refs: &WindowRefs) -> Result<(), Error> {
         if self.runner.session() != Some(refs.session.as_str()) {

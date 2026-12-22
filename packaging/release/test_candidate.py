@@ -29,9 +29,9 @@ class CandidateTests(unittest.TestCase):
         self.sources = {"source/Cargo.toml": {"sha256": c.file_hash(p),
                                             "size": p.stat().st_size, "mode": 0o644}}
 
-    def make(self, name="candidate.tar", profile="debug", include_web=False):
+    def make(self, name="candidate.tar", profile="debug", include_web=False, *, include_daemon=False):
         archive = self.base / name
-        names = c.BINS + (c.WEB_BINS if include_web else ())
+        names = c.BINS + (c.WEB_BINS if include_web else ()) + ((c.DAEMON_BIN,) if include_daemon else ())
         folder = self.target / profile
         folder.mkdir(exist_ok=True)
         for n in names:
@@ -40,8 +40,8 @@ class CandidateTests(unittest.TestCase):
             path.chmod(0o755)
         with patch.object(c, "source_snapshot", return_value=("fixture-revision", self.sources)), \
              patch.object(c, "build_executables", return_value={n: folder / n for n in names}) as build:
-            m = c.package(self.repo, self.target, archive, profile, include_web)
-            build.assert_called_once_with(self.repo, self.target, profile, include_web)
+            m = c.package(self.repo, self.target, archive, profile, include_web, include_daemon=include_daemon)
+            build.assert_called_once_with(self.repo, self.target, profile, include_web, include_daemon=include_daemon)
         return archive, m
 
     @staticmethod
@@ -200,6 +200,40 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(c.verify_archive(a, c.file_hash(a), self.base / "unpacked"), m)
         self.assertEqual(c.file_hash(self.base / "unpacked/bin/yesko-web"),
                          m["files"]["bin/yesko-web"]["sha256"])
+
+    def test_daemon_archive_requires_web_and_bound_cohost_evidence(self):
+        # Opt-in changes inventory and receipt rules; schema 1 stays valid.
+        old, m0 = self.make("legacy.tar", "release", True)
+        self.assertEqual(m0["schema"], 1)
+        self.assertNotIn("bin/yeskod", m0["files"])
+        self.assertEqual(c.verify_archive(old, c.file_hash(old), self.base / "legacy"), m0)
+        with self.assertRaisesRegex(ValueError, "requires --include-web"):
+            c.package(self.repo, self.target, self.base / "invalid.tar", include_daemon=True)
+        archive, m = self.make("daemon.tar", "release", True, include_daemon=True)
+        sha = c.file_hash(archive)
+        self.assertEqual(m["schema"], 2)
+        self.assertEqual(c.verify_archive(archive, sha, self.base / "daemon"), m)
+        self.assertEqual(c.binding(m, sha)["executables"]["yeskod"],
+                         c.file_hash(self.base / "daemon/bin/yeskod"))
+        receipts = self.base / "daemon-receipts"
+        receipts.mkdir()
+        def write(gate):
+            r = {"gate": gate, "status": "pass", "binding": c.binding(m, sha)}
+            if gate in c.LOCAL:
+                r["details"] = self.fixture_details(gate)
+            else:
+                e = receipts / (gate + ".evidence")
+                e.write_bytes(b"synthetic fixture")
+                r["evidence_sha256"] = c.file_hash(e)
+            (receipts / (gate + ".json")).write_bytes(c.canonical(r))
+        for gate in c.REQUIRED:
+            write(gate)
+        self.assertEqual(c.readiness(m, sha, receipts)["missing_or_invalid_gates"], [c.DAEMON_GATE])
+        write(c.DAEMON_GATE)
+        self.assertTrue(c.readiness(m, sha, receipts)["ready_for_review"])
+        self.assertFalse(c.readiness(m, sha, receipts)["production_approved"])
+        (receipts / (c.DAEMON_GATE + ".evidence")).write_bytes(b"tampered")
+        self.assertEqual(c.readiness(m, sha, receipts)["missing_or_invalid_gates"], [c.DAEMON_GATE])
 
     def test_missing_gateway_target_and_stale_cargo_file(self):
         (self.target / "release").mkdir()
