@@ -17,6 +17,29 @@ pub fn state_can_be_inside_root(root: &Path, state: &Path) -> bool {
     root == Path::new("/") && is_private_web_state(state)
 }
 
+/// Keep the Local IPC endpoint outside a normal Web workspace. Filesystem-root
+/// Web has no outside path; permit only the exact directory that the Web
+/// file and search surfaces already exclude by component. This is a lexical
+/// admission rule, not a Unix permission or shell sandbox. The host must still
+/// verify owner-private, nonsymlink ancestors and the socket peer separately.
+pub fn web_allows_local_socket(workspace: &Path, socket: &Path) -> bool {
+    if !workspace.is_absolute()
+        || !socket.is_absolute()
+        || socket.file_name().is_none()
+        || [workspace, socket].iter().any(|path| {
+            path.components()
+                .any(|part| part == std::path::Component::ParentDir)
+        })
+    {
+        return false;
+    }
+    if workspace == Path::new("/") {
+        return socket.parent().and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(PRIVATE_WEB_STATE));
+    }
+    !socket.starts_with(workspace)
+}
+
 pub struct WorkspacePolicy {
     pub allowed_directories: Vec<PathBuf>,
     pub blocked_commands: Vec<String>,
@@ -76,5 +99,49 @@ impl WorkspacePolicy {
             allowed_directories,
             blocked_commands,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_web_socket_requires_the_exact_reserved_parent() {
+        let root = Path::new("/");
+        for candidate in [
+            "/run/user/1000/yesko.sock",
+            "/run/user/1000/.yesko-web-private-copy/yesko.sock",
+            "/run/user/1000/.YESKO-WEB-PRIVATE/yesko.sock",
+            "/run/user/1000/.yesko-web-private",
+            "/run/user/1000/.yesko-web-private/subdir/yesko.sock",
+            "/run/user/1000/.yesko-web-private/../yesko.sock",
+            ".yesko-web-private/yesko.sock",
+        ] {
+            assert!(!web_allows_local_socket(root, Path::new(candidate)));
+        }
+        let socket = Path::new("/run/user/1000/.yesko-web-private/yesko.sock");
+        assert!(web_allows_local_socket(root, socket));
+        assert!(is_private_web_state(socket));
+    }
+
+    #[test]
+    fn root_web_socket_keeps_narrow_workspace_disjointness() {
+        let root = Path::new("/workspace");
+        assert!(web_allows_local_socket(
+            root,
+            Path::new("/runtime/yesko.sock")
+        ));
+        for candidate in [
+            "/workspace/yesko.sock",
+            "/workspace/.yesko-web-private/yesko.sock",
+            "/other/../workspace/yesko.sock",
+        ] {
+            assert!(!web_allows_local_socket(root, Path::new(candidate)));
+        }
+        assert!(!web_allows_local_socket(
+            Path::new("workspace"),
+            Path::new("/runtime/yesko.sock"),
+        ));
     }
 }

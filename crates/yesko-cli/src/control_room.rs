@@ -1,7 +1,10 @@
 //! Application adapter for the native owner terminal.
-//! It does not start a server, run shell commands or write approval state.
+//! The local dashboard can request a verified owner-managed engine restart.
+//! It never starts an arbitrary service, runs a shell, or writes approval state.
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod lifecycle;
 #[cfg(target_os = "linux")]
 mod tty;
 

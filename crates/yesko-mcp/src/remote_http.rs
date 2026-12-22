@@ -1,13 +1,16 @@
 //! Bounded HTTP/1.1 loopback MCP gateway. Issuer is supplied by the trusted
 //! owner. Optional static-client OAuth lifecycle is provided by remote_oauth;
 //! tunnel deployment and TLS termination remain outside the process.
-use crate::dispatch::{Gate, Registry};
 use crate::http_policy::{
     remote_host::{Reply, SharedRemoteHost},
     Admission, Claims, HttpPolicy, Rejection, Request as PilotRequest, HEADER_TIMEOUT, MAX_BODY,
     MAX_HEADER, MAX_OAUTH_BODY, REQUEST_TIMEOUT, TOOLS_SCOPE, TOOL_TIMEOUT,
 };
 use crate::server::{build_web_registry, web_capability, ServerConfig};
+use crate::{
+    activity::Ledger,
+    dispatch::{Gate, Registry},
+};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
@@ -152,8 +155,13 @@ impl Gateway {
     }
     /// Cohost mode builds once after private OAuth and worker settings are
     /// finalized. Each HTTP session still owns only its own OAuth grant.
-    pub(crate) fn with_daemon_gate(mut self, gate: Arc<Gate>) -> Result<Self, &'static str> {
+    pub(crate) fn with_daemon_gate(
+        mut self,
+        gate: Arc<Gate>,
+        activity: Arc<Ledger>,
+    ) -> Result<Self, &'static str> {
         self.server.shared_gate = Some(gate);
+        self.server.activity = Some(activity);
         self.daemon_registry = Some(Arc::new(build_web_registry(self.server.clone())?));
         Ok(self)
     }

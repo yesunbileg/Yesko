@@ -13,6 +13,8 @@ use std::{
 };
 
 const MAGIC: &[u8] = b"\0YESKO-LOCAL\x01";
+const ACTIVITY_MAGIC: &[u8] = b"\0YESKO-LOCAL\x02";
+const MAX_ACTIVITY_BYTES: usize = 16 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const ACCEPTED: u8 = 1;
@@ -88,13 +90,7 @@ fn read_before(
     Ok(())
 }
 
-fn read_root(reader: &mut BufReader<UnixStream>) -> io::Result<PathBuf> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut header = [0; MAGIC.len()];
-    read_before(reader, &mut header, deadline)?;
-    if header.as_slice() != MAGIC {
-        return Err(invalid());
-    }
+fn read_root(reader: &mut BufReader<UnixStream>, deadline: Instant) -> io::Result<PathBuf> {
     let mut length = [0; 2];
     read_before(reader, &mut length, deadline)?;
     let length = usize::from(u16::from_be_bytes(length));
@@ -130,8 +126,29 @@ pub(super) fn accept(
         Some(first) if first != MAGIC[0] => return Ok(Some(cfg)),
         Some(_) => {}
     }
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut header = [0; MAGIC.len()];
+    let header_result = read_before(reader, &mut header, deadline);
+    if header_result.is_ok() && header.as_slice() == ACTIVITY_MAGIC {
+        let activity = cfg.activity.as_ref().and_then(|ledger| ledger.snapshot());
+        if let Some(activity) = activity {
+            // No request arguments, results, paths, credentials or history on disk.
+            let data = serde_json::to_vec(&activity).map_err(io::Error::other)?;
+            if data.len() <= MAX_ACTIVITY_BYTES {
+                writer.set_write_timeout(Some(remaining(deadline)?))?;
+                writer.write_all(&[ACCEPTED])?;
+                writer.write_all(&(data.len() as u32).to_be_bytes())?;
+                writer.write_all(&data)?;
+                return Ok(None);
+            }
+        }
+    }
     let admitted = (|| {
-        let root = read_root(reader)?;
+        header_result?;
+        if header.as_slice() != MAGIC {
+            return Err(invalid());
+        }
+        let root = read_root(reader, deadline)?;
         let anchor = cfg.local_root.as_ref().ok_or_else(refused)?;
         let pin = RootIdentity::pin_beneath(&root, &cfg.root, anchor).map_err(|_| refused())?;
         reader.get_ref().set_read_timeout(None)?;
@@ -141,6 +158,33 @@ pub(super) fn accept(
     })();
     writer.write_all(&[if admitted.is_ok() { ACCEPTED } else { REFUSED }])?;
     admitted.map(Some)
+}
+
+/// Read a bounded one-shot owner-local activity snapshot from a verified peer.
+/// This is a private preface, not part of the exposed MCP tool catalog.
+pub(super) fn read_activity(mut socket: UnixStream) -> io::Result<serde_json::Value> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    socket.set_write_timeout(Some(remaining(deadline)?))?;
+    socket.write_all(ACTIVITY_MAGIC)?;
+    let mut reader = BufReader::new(socket);
+    let mut status = [0];
+    read_before(&mut reader, &mut status, deadline)?;
+    if status != [ACCEPTED] {
+        return Err(refused());
+    }
+    let mut size = [0; 4];
+    read_before(&mut reader, &mut size, deadline)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if !(1..=MAX_ACTIVITY_BYTES).contains(&size) {
+        return Err(invalid());
+    }
+    let mut bytes = vec![0; size];
+    read_before(&mut reader, &mut bytes, deadline)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if !value.is_object() {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -228,6 +272,21 @@ mod tests {
         let mut remaining = Vec::new();
         reader.read_to_end(&mut remaining).unwrap();
         assert_eq!(remaining, wire);
+    }
+
+    #[test]
+    fn activity_preface_returns_bounded_aggregate_without_mcp_session() {
+        let (_dir, mut cfg) = fixture();
+        cfg.activity = Some(Arc::new(crate::activity::Ledger::default()));
+        let (client, mut reader, mut writer) = pair();
+        let server = std::thread::spawn(move || {
+            assert!(accept(&mut reader, &mut writer, cfg).unwrap().is_none());
+        });
+        let value = read_activity(client).unwrap();
+        assert_eq!(value["requests"], 0);
+        assert_eq!(value["active"], 0);
+        assert_eq!(value["events"], serde_json::json!([]));
+        server.join().unwrap();
     }
 
     #[test]

@@ -15,6 +15,7 @@ fn control_room_keeps_donor_panels_and_shortcuts_at_each_width() {
         "events": [{"tool": "run_command", "reason": "command_timeout",
           "status": "timedOut", "durationMs": 1483, "mayHavePartiallyCompleted": true}],
         "tunnelStatus": "ready",
+        "daemonStatus": "connected",
         "uptimeSeconds": 65,
     });
     for (width, height, panel) in [
@@ -97,4 +98,74 @@ fn web_help_points_to_the_single_foreground_daemon() {
     let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
     assert!(screen.contains("yeskod with --web-config"));
     assert!(!screen.contains("run yesko-web"));
+}
+
+#[test]
+fn compact_activity_puts_full_measured_counts_and_duration_on_screen() {
+    let stats = json!({
+        "requests": 255, "succeeded": 250, "failed": 2, "blocked": 1, "interrupted": 2,
+        "active": 0, "averageDurationMs": 405,
+        "events": [{
+            "tool": "very_long_synthetic_tool_name",
+            "status": "timedOut",
+            "reason": "command_timeout",
+            "durationMs": 1483,
+            "arguments": "private fixture never rendered",
+        }],
+    });
+    let frame = render(&State::default(), &stats, 80, 24);
+    for wanted in [
+        "REQUESTS 255",
+        "SUCCEEDED 250",
+        "ATTENTION 5",
+        "IN FLIGHT 0",
+        "AVG 405ms",
+    ] {
+        assert!(
+            frame.rows.iter().any(|line| line.contains(wanted)),
+            "missing {wanted}"
+        );
+    }
+    assert!(frame
+        .rows
+        .iter()
+        .any(|line| line.contains("TIMEOUT") && line.contains("1.5s")));
+    assert!(!frame.rows.join("\n").contains("private fixture"));
+    assert!(frame.rows.iter().all(|line| line.chars().count() == 80));
+}
+
+#[test]
+fn unobserved_activity_is_not_zero_activity() {
+    let state = State::default();
+    let unavailable = render(&state, &json!({}), 80, 24).rows.join("\n");
+    assert!(unavailable.contains("Activity feed not attached"));
+    assert!(!unavailable.contains("No requests yet") && !unavailable.contains("REQUESTS 0"));
+
+    let empty = json!({"requests":0, "succeeded":0, "failed":0, "blocked":0, "interrupted":0, "active":0, "events":[]});
+    let observed = render(&state, &empty, 80, 24).rows.join("\n");
+    assert!(observed.contains("REQUESTS 0") && observed.contains("No requests yet"));
+    assert!(!observed.contains("Activity feed not attached"));
+}
+
+#[test]
+fn local_and_tunnel_states_are_independent_and_actions_require_support() {
+    let state = State::default();
+    let managed = json!({
+        "daemonStatus":"offline", "tunnelStatus":"ready", "canRestartEngine":true,
+        "canStopTunnel":false,
+    });
+    let screen = render(&state, &managed, 80, 24).rows.join("\n");
+    assert!(screen.contains("LOCAL OFFLINE") && screen.contains("TUNNEL ONLINE"));
+    assert!(screen.contains("R restart engine"));
+    assert!(!screen.contains("S stop tunnel") && !screen.contains("R refresh"));
+
+    let unmanaged = json!({"daemonStatus":"unmanaged", "tunnelStatus":"unmanaged"});
+    let screen = render(&state, &unmanaged, 80, 24).rows.join("\n");
+    assert!(screen.contains("LOCAL UNMANAGED") && screen.contains("TUNNEL NOT MANAGED"));
+    assert!(screen.contains("R unavailable") && !screen.contains("R restart engine"));
+    assert!(!screen.contains("S stop tunnel") && !screen.contains("TUNNEL ONLINE"));
+
+    let unknown = render(&state, &json!({}), 80, 24).rows.join("\n");
+    assert!(unknown.contains("LOCAL NOT CHECKED") && unknown.contains("TUNNEL NOT CHECKED"));
+    assert!(!unknown.contains("TUNNEL OFFLINE") && !unknown.contains("CONNECTED DEVICE"));
 }

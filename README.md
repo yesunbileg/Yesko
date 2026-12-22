@@ -61,11 +61,11 @@ continue to work as before.
   /private/existing/state` it shows only the count of still-pending owner
   approvals from the native Web host. Review the individual requests
   outside the TUI using `yesko-web pending`. No code is issued or copied.
-- `R`: refresh the Local view and optional approval count. `S` explains that tunnel
-  lifecycle is managed separately. The view never starts or stops a
-  tunnel, and it shows unavailable request counts instead of pretending
-  that no traffic occurred. No request arguments, secrets, or file data
-  are collected. Set `NO_COLOR=1` to disable color.
+- `R`: restart the verified, owner-managed `yesko-native.service` engine; a new
+  process identity and owner Local MCP handshake must succeed. An unattached
+  dashboard never restarts unrelated services. Managed Local/Web tool dispatch
+  counts and the most recent sixteen calls are RAM-only. No tool arguments,
+  results, secrets, or file data are retained. Set `NO_COLOR=1` to disable color.
 
 ## Codex and OpenCode plugin QA
 
@@ -94,11 +94,11 @@ python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-cli -
 target/debug/yeskod --root /absolute/workspace
 # In a separate MCP client configuration:
 # command: /absolute/checkout/target/debug/Yesko
-# args: mcp --socket /run/user/<owner-uid>/yesko.sock
+# args: mcp --socket /run/user/<owner-uid>/.yesko-web-private/yesko.sock
 # Optionally append: --root /absolute/workspace/my-project
 ```
 
-The default socket lives at `$XDG_RUNTIME_DIR/yesko.sock`. An explicit
+The default socket lives at `$XDG_RUNTIME_DIR/.yesko-web-private/yesko.sock`. An explicit
 `yeskod --socket /absolute/private/yesko.sock` requires an existing owner-private
 directory. The socket is private to the daemon's user, and both the shim and
 daemon verify the other process's Linux user ID. With `--socket`, the shim
@@ -132,8 +132,7 @@ To cohost Yesko Web in the same process, explicitly pass
 }
 ```
 
-Use an existing private state directory outside the Web workspace and keep the
-Local socket outside that workspace. The existing Yesko Web owner approval,
+Use existing owner-private state and keep the Local socket outside a normal Web workspace. For the personal Web root `/`, use only the reserved `.yesko-web-private` directory for config, state and the owner socket. Typed file/search tools exclude that component; authorized owner shell commands are not isolated by path filters. The existing Yesko Web owner approval,
 PKCE, client allowlist, exact HTTPS resource, and capability scoping still
 apply. The loopback Web address is written to stderr only. Existing
 `yesko-web pending` and `yesko-web decide` commands can manage pending approval

@@ -41,14 +41,56 @@ fn metric(snapshot: &Value, key: &str) -> String {
         .map_or_else(|| "--".into(), |v| v.to_string())
 }
 
-fn status(snapshot: &Value) -> (&'static str, Tone) {
+fn tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
     match snapshot["tunnelStatus"].as_str() {
         Some("ready") => ("TUNNEL ONLINE", Tone::Good),
         Some("starting") => ("TUNNEL STARTING", Tone::Notice),
+        Some("offline" | "stopped") => ("TUNNEL OFFLINE", Tone::Notice),
+        Some("unavailable") => ("TUNNEL UNAVAILABLE", Tone::Notice),
         Some("unmanaged") => ("TUNNEL NOT MANAGED", Tone::Muted),
-        None => ("WAITING FOR SERVER", Tone::Notice),
-        _ => ("TUNNEL OFFLINE", Tone::Notice),
+        _ => ("TUNNEL NOT CHECKED", Tone::Muted),
     }
+}
+
+fn daemon_status(snapshot: &Value) -> (&'static str, Tone) {
+    match snapshot["daemonStatus"].as_str() {
+        Some("connected") => ("LOCAL CONNECTED", Tone::Good),
+        Some("offline" | "disconnected") => ("LOCAL OFFLINE", Tone::Notice),
+        Some("starting") => ("LOCAL STARTING", Tone::Notice),
+        Some("unmanaged") => ("LOCAL UNMANAGED", Tone::Muted),
+        Some("unverified") => ("LOCAL NOT VERIFIED", Tone::Muted),
+        _ => ("LOCAL NOT CHECKED", Tone::Muted),
+    }
+}
+
+fn can_restart_engine(snapshot: &Value) -> bool {
+    snapshot["canRestartEngine"] == true
+}
+
+fn can_stop_tunnel(snapshot: &Value) -> bool {
+    snapshot["canStopTunnel"] == true
+}
+
+fn footer_actions(back: &str, snapshot: &Value, width: usize) -> String {
+    let restart = if can_restart_engine(snapshot) {
+        "R restart engine"
+    } else {
+        "R unavailable"
+    };
+    let mut actions = back.to_owned();
+    for action in [
+        Some(restart),
+        can_stop_tunnel(snapshot).then_some("S stop tunnel"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if actions.len() + 3 + action.len() <= width {
+            actions.push_str(" | ");
+            actions.push_str(action);
+        }
+    }
+    actions
 }
 
 fn duration(value: &Value, missing: &str) -> String {
@@ -119,9 +161,44 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+fn elide(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    text.chars().take(width - 1).chain(['…']).collect()
+}
+
+fn event_line(icon: &str, tool: &str, label: &str, elapsed: &str, width: usize) -> String {
+    let full = format!("{icon} {tool}  {label}  {elapsed}");
+    if full.chars().count() <= width {
+        return full;
+    }
+    let short = match label {
+        "SUCCEEDED" => "OK".to_owned(),
+        "COMMAND TIMEOUT" | "REQUEST TIMEOUT" | "TIMED OUT" => "TIMEOUT".to_owned(),
+        "REQUEST INTERRUPTED" => "CANCELLED".to_owned(),
+        "CONNECTION ERROR" => "LINK ERROR".to_owned(),
+        "COMMAND FAILED" => "FAILED".to_owned(),
+        other => elide(other, 9),
+    };
+    let right = format!("{short} {elapsed}");
+    let remaining = width.saturating_sub(right.chars().count());
+    if remaining <= 3 {
+        return if right.chars().count() <= width {
+            right
+        } else {
+            elide(elapsed, width)
+        };
+    }
+    format!("{icon} {} {right}", elide(tool, remaining - 3))
+}
+
 fn event_rows(snapshot: &Value, width: usize, limit: usize) -> Rows {
     let Some(events) = snapshot["events"].as_array() else {
-        return wrap("Request activity not available", width)
+        return wrap("Activity feed not attached", width)
             .into_iter()
             .take(limit)
             .map(|s| row(s, Tone::Muted))
@@ -162,17 +239,21 @@ fn event_rows(snapshot: &Value, width: usize, limit: usize) -> Rows {
             )
         };
         let icon = if tone == Tone::Good { "✓" } else { "!" };
-        let detail = format!(
-            "{icon} {}  {label}  {}",
-            field(event, "tool", "Unknown tool"),
-            duration(&event["durationMs"], "running")
-        );
-        rows.extend(
-            wrap(&detail, width)
-                .into_iter()
-                .take(limit - rows.len())
-                .map(|s| row(s, tone)),
-        );
+        let missing = if matches!(event["status"].as_str(), Some("running" | "active")) {
+            "running"
+        } else {
+            "--"
+        };
+        rows.push(row(
+            event_line(
+                icon,
+                &field(event, "tool", "Unknown tool"),
+                &label,
+                &duration(&event["durationMs"], missing),
+                width,
+            ),
+            tone,
+        ));
         if event["mayHavePartiallyCompleted"].as_bool() == Some(true) && rows.len() < limit {
             let prefix = if event["tool"] == "run_command" {
                 "Command may have partially run;"
@@ -201,7 +282,7 @@ fn event_rows(snapshot: &Value, width: usize, limit: usize) -> Rows {
 
 fn tools(snapshot: &Value) -> Rows {
     let heading = if snapshot["registeredTools"].is_array() {
-        "MCP TOOL CATALOG"
+        "LOCAL TOOL CATALOG"
     } else {
         "MCP TOOL CALLS"
     };
@@ -219,13 +300,6 @@ fn tools(snapshot: &Value) -> Rows {
     } else {
         rows.push(row("No inventory attached", Tone::Muted));
     }
-    rows.push(row(
-        format!(
-            "AVG RESPONSE {}",
-            duration(&snapshot["averageDurationMs"], "--")
-        ),
-        Tone::Muted,
-    ));
     rows
 }
 
@@ -233,7 +307,6 @@ fn registered_count(snapshot: &Value) -> String {
     snapshot["registeredTools"]
         .as_array()
         .map(Vec::len)
-        .or_else(|| snapshot["toolCalls"].as_object().map(serde_json::Map::len))
         .map_or("--".into(), |n| n.to_string())
 }
 
@@ -242,18 +315,33 @@ fn content(snapshot: &Value, width: usize, height: usize) -> Rows {
     let ok = metric(snapshot, "succeeded");
     let blocked = metric(snapshot, "blocked");
     let failed = metric(snapshot, "failed");
-    let timed_out = metric(snapshot, "timedOut");
+    let interrupted = metric(snapshot, "interrupted");
     let active = metric(snapshot, "active");
     let host = field(snapshot, "host", "Waiting for device");
-    let platform = field(snapshot, "platform", "local MCP session");
-    let (connection, status_tone) = status(snapshot);
+    let platform = field(snapshot, "platform", "Local MCP");
+    let observed = snapshot["requests"].as_u64().is_some();
+    let average = duration(&snapshot["averageDurationMs"], "--");
+    let attention = ["blocked", "failed", "interrupted"]
+        .iter()
+        .try_fold(0u64, |sum, key| {
+            snapshot[key].as_u64().map(|n| sum.saturating_add(n))
+        })
+        .map_or_else(|| "--".into(), |n| n.to_string());
+    let (local, local_tone) = daemon_status(snapshot);
+    let (tunnel, tunnel_tone) = tunnel_status(snapshot);
 
     if width >= 68 && height >= 5 {
         let wide = width >= 116 && height >= 8;
         let mut rows = if wide {
-            panel("REQUEST SUMMARY", width, 3, &[row(
-                format!("TOTAL {total}   OK {ok}   BLOCKED {blocked}   FAILED {failed}   TIMED OUT {timed_out}   ACTIVE {active}"), Tone::Text
-            )])
+            let summary = if observed {
+                row(
+                    format!("TOTAL {total}   OK {ok}   BLOCKED {blocked}   FAILED {failed}   INTERRUPTED {interrupted}   ACTIVE {active}"),
+                    Tone::Text,
+                )
+            } else {
+                row("Request metrics not attached", Tone::Muted)
+            };
+            panel("REQUEST SUMMARY", width, 3, &[summary])
         } else {
             Vec::new()
         };
@@ -261,28 +349,44 @@ fn content(snapshot: &Value, width: usize, height: usize) -> Rows {
         let left = if wide { 27 } else { width * 3 / 10 };
         let center = if wide { 31 } else { width * 3 / 10 };
         let right = width - left - center - 2;
-        let mut calls = tools(snapshot);
-        if !wide {
-            let attention = ["blocked", "failed", "timedOut"]
-                .iter()
-                .try_fold(0u64, |sum, key| {
-                    snapshot[key].as_u64().map(|n| sum.saturating_add(n))
-                })
-                .map_or_else(|| "--".into(), |n| n.to_string());
-            let mut summary = vec![
-                row(format!("REQUESTS {total}  OK {ok}"), Tone::Text),
+        let mut calls = if wide {
+            if observed {
+                vec![row(format!("AVG RESPONSE {average}"), Tone::Text)]
+            } else {
+                Vec::new()
+            }
+        } else if observed {
+            vec![
+                row(format!("REQUESTS {total}"), Tone::Text),
+                row(format!("SUCCEEDED {ok}"), Tone::Text),
                 row(format!("ATTENTION {attention}"), Tone::Notice),
                 row(format!("IN FLIGHT {active}"), Tone::Text),
-            ];
-            summary.append(&mut calls);
-            calls = summary;
-        }
+                row(format!("AVG {average}"), Tone::Text),
+            ]
+        } else {
+            vec![row("NO REQUEST METRICS", Tone::Muted)]
+        };
+        calls.extend(tools(snapshot));
         let devices = [
+            row(local, local_tone),
+            row(tunnel, tunnel_tone),
+            row(
+                if snapshot["webListening"] == true {
+                    "WEB LISTENING"
+                } else if snapshot["webListening"] == false {
+                    "WEB OFF"
+                } else {
+                    "WEB NOT CHECKED"
+                },
+                if snapshot["webListening"] == true {
+                    Tone::Good
+                } else {
+                    Tone::Muted
+                },
+            ),
             row(host, Tone::Text),
             row(platform, Tone::Muted),
-            row("CONNECTION", Tone::Gold),
-            row(connection, status_tone),
-            row("LOCAL VIEW ONLY", Tone::Muted),
+            row("WORKSPACE", Tone::Gold),
             row(
                 field(snapshot, "workspace", "Files stay on this device"),
                 Tone::Muted,
@@ -294,7 +398,12 @@ fn content(snapshot: &Value, width: usize, height: usize) -> Rows {
             height,
             &calls,
         );
-        let center = panel("CONNECTED DEVICE", center, height, &devices);
+        let device_heading = if snapshot["daemonStatus"] == "connected" {
+            "CONNECTED DEVICE"
+        } else {
+            "LOCAL DEVICE"
+        };
+        let center = panel(device_heading, center, height, &devices);
         let right = panel(
             "RECENT ACTIVITY",
             right,
@@ -302,24 +411,32 @@ fn content(snapshot: &Value, width: usize, height: usize) -> Rows {
             &event_rows(snapshot, right - 4, height - 2),
         );
         rows.extend(left.into_iter().zip(center).zip(right).map(
-            |(((l, tone), (c, _)), (r, event_tone))| {
-                row(
-                    format!("{l} {c} {r}"),
-                    if tone == Tone::Text { event_tone } else { tone },
-                )
+            |(((l, tone), (c, device_tone)), (r, event_tone))| {
+                let tone = if matches!(device_tone, Tone::Good | Tone::Notice) {
+                    device_tone
+                } else if matches!(event_tone, Tone::Good | Tone::Notice) {
+                    event_tone
+                } else {
+                    tone
+                };
+                row(format!("{l} {c} {r}"), tone)
             },
         ));
         return rows;
     }
 
     let mut rows = vec![
-        row(format!("DEVICE {host} / {platform}"), Tone::Text),
+        row(format!("{local} | {host} / {platform}"), local_tone),
+        if observed {
+            row(
+                format!("REQUESTS {total}  OK {ok}  ACTIVE {active}"),
+                Tone::Text,
+            )
+        } else {
+            row("Request metrics not attached", Tone::Muted)
+        },
         row(
-            format!("REQUESTS {total}  OK {ok}  ACTIVE {active}"),
-            Tone::Text,
-        ),
-        row(
-            format!("REGISTERED TOOLS {}", registered_count(snapshot)),
+            format!("LOCAL CATALOG {}", registered_count(snapshot)),
             Tone::Muted,
         ),
         row("RECENT ACTIVITY", Tone::Gold),
@@ -331,7 +448,7 @@ fn content(snapshot: &Value, width: usize, height: usize) -> Rows {
             .take(limit),
     );
     if rows.len() < height {
-        rows.push(row("TOOL COUNTS", Tone::Gold));
+        rows.push(row("TOOLS", Tone::Gold));
         rows.extend(tools(snapshot).into_iter().skip(1));
     }
     rows.truncate(height);
@@ -352,8 +469,9 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
             "REMOTE DESKTOP",
             vec![
                 format!(
-                    "Tunnel: {}   Registered tools: {}",
-                    status(snapshot).0,
+                    "{} | {} | Local catalog {}",
+                    daemon_status(snapshot).0,
+                    tunnel_status(snapshot).0,
                     registered_count(snapshot)
                 ),
                 "Local: open the Yesko MCP session from your AI client.".into(),
@@ -386,8 +504,16 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
             "KEYBOARD HELP",
             vec![
                 "Q or Ctrl+C closes the control room, not the tunnel.".into(),
-                "R refreshes native connection information.".into(),
-                "S explains why this view cannot stop an external tunnel.".into(),
+                if can_restart_engine(snapshot) {
+                    "R restarts the managed Yesko engine.".into()
+                } else {
+                    "R is unavailable: this view does not manage the engine.".into()
+                },
+                if can_stop_tunnel(snapshot) {
+                    "S stops the managed Web tunnel.".into()
+                } else {
+                    "External Web tunnels must be managed at their source.".into()
+                },
                 "Space opens modules; D opens Developer Tools from the dashboard.".into(),
                 "C opens Web connection information; ? or H opens this guide.".into(),
                 "Esc/Q returns to the control room; Tab advances a page.".into(),
@@ -528,20 +654,24 @@ fn small(state: &State, snapshot: &Value, width: usize, height: usize) -> Frame 
     } else {
         "Esc/Q back"
     };
+    let (local, local_tone) = daemon_status(snapshot);
+    let (tunnel, tunnel_tone) = tunnel_status(snapshot);
     let mut rows = vec![
         row("YESKO  LOCAL CONTROL ROOM", Tone::Gold),
-        row(status(snapshot).0, Tone::Muted),
+        row(local, local_tone),
+        row(tunnel, tunnel_tone),
     ];
-    if height > 3 {
+    let available = height.saturating_sub(rows.len() + 1);
+    if available > 0 {
         let panel = match state.page() {
-            Page::Connection => connection(state, snapshot, width, height - 3).0,
-            Page::Dashboard => content(snapshot, width, height - 3),
-            _ => overlay(state, snapshot, width, height - 3),
+            Page::Connection => connection(state, snapshot, width, available).0,
+            Page::Dashboard => content(snapshot, width, available),
+            _ => overlay(state, snapshot, width, available),
         };
         rows.extend(panel);
     }
     rows.truncate(height - 1);
-    rows.push(row(back, Tone::Gold));
+    rows.push(row(footer_actions(back, snapshot, width), Tone::Gold));
     for (s, tone) in rows {
         frame.push(pad(&s, width), tone);
     }
@@ -560,7 +690,7 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
     let mut frame = Frame::default();
     let inner = w - 4;
     let body = h - 10;
-    let (status, tone) = status(snapshot);
+    let (status, tone) = tunnel_status(snapshot);
     frame.push(border(w, '╭', '╮'), Tone::Gold);
     frame.push(inside("◉─◇─◉  YESKO", w), Tone::Gold);
     frame.push(
@@ -600,10 +730,23 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
     }
     frame.push(border(w, '├', '┤'), Tone::Border);
     let notice = field(snapshot, "notice", "");
-    let seconds = snapshot["uptimeSeconds"].as_u64();
+    let engine_seconds = snapshot["engineUptimeSeconds"].as_u64();
+    let seconds = engine_seconds.or_else(|| snapshot["uptimeSeconds"].as_u64());
+    let clock_label = if engine_seconds.is_some() {
+        "ENGINE UPTIME"
+    } else {
+        "VIEW UPTIME"
+    };
     let clock = seconds.map_or_else(
-        || "SESSION UPTIME --".to_owned(),
-        |s| format!("UPTIME {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+        || format!("{clock_label} --"),
+        |s| {
+            format!(
+                "{clock_label} {:02}:{:02}:{:02}",
+                s / 3600,
+                s / 60 % 60,
+                s % 60
+            )
+        },
     );
     let clock_width = clock.chars().count().min(inner);
     let text = format!(
@@ -620,12 +763,15 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
         },
     );
     frame.push(border(w, '├', '┤'), Tone::Border);
-    let action = if state.page() == Page::Dashboard {
-        "Q close dashboard | R refresh | S tunnel"
+    let back = if state.page() == Page::Dashboard {
+        "Q close dashboard"
     } else {
-        "Esc/Q back | R refresh | S tunnel"
+        "Esc/Q back"
     };
-    frame.push(inside(action, w), Tone::Gold);
+    frame.push(
+        inside(&footer_actions(back, snapshot, inner), w),
+        Tone::Gold,
+    );
     frame.push(
         inside("Space modules | C connect | ? help | Tab page", w),
         Tone::Text,

@@ -1,6 +1,10 @@
 //! MCP JSON-RPC stdio transport; backend tools and authorization are injected.
 //! This module does not grant access to desktop operations.
-use crate::{modern_mcp, session_core::SessionBinding};
+use crate::{
+    activity::{Ledger, Outcome},
+    modern_mcp,
+    session_core::SessionBinding,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
@@ -140,6 +144,7 @@ pub struct Registry {
     tools: BTreeMap<String, Tool>,
     session: Option<SessionBinding>,
     shared_gate: Option<Arc<Gate>>,
+    activity: Option<Arc<Ledger>>,
 }
 impl Registry {
     pub fn new() -> Self {
@@ -150,6 +155,10 @@ impl Registry {
             shared_gate: gate,
             ..Self::default()
         }
+    }
+    pub(crate) fn with_activity(mut self, activity: Option<Arc<Ledger>>) -> Self {
+        self.activity = activity;
+        self
     }
     pub fn register(&mut self, tool: Tool) -> Result<(), &'static str> {
         let name = tool.descriptor["name"]
@@ -235,6 +244,35 @@ impl Registry {
         wait: bool,
     ) -> Result<Value, ToolFailure> {
         let tool = self.tools.get(name).ok_or(ToolFailure::InvalidArguments)?;
+        let measurement = self
+            .activity
+            .as_ref()
+            .and_then(|activity| activity.begin(name));
+        let result = self.invoke_registered(tool, name, args, context, wait);
+        if let Some(measurement) = measurement {
+            let outcome = match &result {
+                Ok(value) if value.get("isError").and_then(Value::as_bool) == Some(true) => {
+                    Outcome::Failed
+                }
+                Ok(_) => Outcome::Succeeded,
+                Err(ToolFailure::PermissionRequired) => Outcome::Blocked,
+                Err(ToolFailure::PossiblyCompleted | ToolFailure::DirectoriesPartiallyCreated) => {
+                    Outcome::Interrupted
+                }
+                Err(_) => Outcome::Failed,
+            };
+            measurement.finish(outcome);
+        }
+        result
+    }
+    fn invoke_registered(
+        &self,
+        tool: &Tool,
+        name: &str,
+        args: Value,
+        context: &CallContext,
+        wait: bool,
+    ) -> Result<Value, ToolFailure> {
         if context.is_cancelled() {
             return Err(ToolFailure::PossiblyCompleted);
         }

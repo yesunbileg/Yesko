@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+mod activity;
 mod command_tools;
 pub mod compact;
 pub mod compact_cli;

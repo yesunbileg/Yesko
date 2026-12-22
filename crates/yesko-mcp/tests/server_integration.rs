@@ -824,3 +824,72 @@ fn view_image_returns_verified_png_and_rejects_unsafe_inputs() {
         );
     }
 }
+
+#[test]
+fn root_web_socket_subtree_hidden_and_ancestors_not_mutable() {
+    use std::os::unix::{
+        fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
+        net::UnixListener,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let ancestor = fixture.path().join("runtime");
+    let private = ancestor.join(yesko_exec::workspace_policy::PRIVATE_WEB_STATE);
+    fs::create_dir(&ancestor).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+    let socket = private.join("yesko.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let socket_inode = fs::symlink_metadata(&socket).unwrap().ino();
+    let protected = private.join("notes.txt");
+    fs::write(&protected, b"fixture-private-marker\n").unwrap();
+    let ordinary = ancestor.join("allowed.txt");
+    fs::write(&ordinary, b"fixture-private-marker\n").unwrap();
+    let alias = fixture.path().join("alias");
+    symlink(&private, &alias).unwrap();
+    let calls = [
+        ("get_file_info", json!({"path": socket})),
+        ("read_file", json!({"path": protected})),
+        ("read_file", json!({"path": alias.join("notes.txt")})),
+        ("list_files", json!({"path": private})),
+        (
+            "write_file",
+            json!({"path": protected, "content":"changed","overwrite":true}),
+        ),
+        (
+            "create_directory",
+            json!({"path": private.join("subdirectory")}),
+        ),
+        ("delete_file", json!({"path": socket})),
+        ("delete_file", json!({"path": ancestor})),
+        (
+            "move_file",
+            json!({"source": ancestor, "destination": fixture.path().join("moved")}),
+        ),
+        (
+            "move_file",
+            json!({"source": ordinary, "destination": private.join("moved.txt")}),
+        ),
+        ("list_files", json!({"path": ancestor})),
+        (
+            "search_text",
+            json!({"path": ancestor, "pattern":"fixture-private-marker"}),
+        ),
+    ];
+    let rows = exchange(Path::new("/"), &calls);
+    for id in 2..=11 {
+        assert_eq!(result(&rows, id)["result"]["isError"], true, "request {id}");
+    }
+    assert_eq!(
+        text_payload(result(&rows, 12))["entries"],
+        json!([{"name":"allowed.txt", "kind":"file"}])
+    );
+    let matched = text_payload(result(&rows, 13));
+    assert_eq!(matched["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        matched["matches"][0]["path"],
+        ordinary.strip_prefix("/").unwrap().to_str().unwrap()
+    );
+    assert_eq!(fs::read(protected).unwrap(), b"fixture-private-marker\n");
+    assert_eq!(fs::symlink_metadata(socket).unwrap().ino(), socket_inode);
+}

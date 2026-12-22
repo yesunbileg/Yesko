@@ -1,9 +1,10 @@
 //! One-shot Local MCP client. Use the daemon's owner-checked socket and
 //! advertised profile, not an in-process executor or the Web registry.
-use super::connect_local;
-use crate::dispatch::MAX_FRAME_BYTES;
+use super::{connect_local, connect_local_peer};
+use crate::{dispatch::MAX_FRAME_BYTES, server::local_tool_ids};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     io::{self, BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::Path,
@@ -15,10 +16,12 @@ const PROTOCOL: &str = "2025-06-18";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 // A packed screenshot can be larger than the 1 MiB request budget.
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROBE_REPLY: usize = 64 * 1024;
 
 struct Client {
     stream: BufReader<UnixStream>,
     deadline: Instant,
+    reply_limit: usize,
 }
 
 impl Client {
@@ -59,10 +62,10 @@ impl Client {
             }
             let newline = bytes.iter().position(|&byte| byte == b'\n');
             let length = newline.map_or(bytes.len(), |i| i + 1);
-            if length > MAX_REPLY_BYTES - line.len() {
+            if length > self.reply_limit - line.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Local MCP reply exceeds 4 MiB",
+                    "Local MCP reply exceeds its byte budget",
                 ));
             }
             line.extend_from_slice(&bytes[..length]);
@@ -71,7 +74,7 @@ impl Client {
                 break;
             }
         }
-        let mut envelope = decode_line(&line, MAX_REPLY_BYTES).map_err(|_| invalid())?;
+        let mut envelope = decode_line(&line, self.reply_limit).map_err(|_| invalid())?;
         if envelope.get("method").is_some() || envelope["id"] != id {
             return Err(invalid());
         }
@@ -111,6 +114,7 @@ pub fn call_local(socket: &Path, name: &str, arguments: Value) -> io::Result<Val
     let mut client = Client {
         stream: BufReader::new(stream),
         deadline: Instant::now() + CALL_TIMEOUT,
+        reply_limit: MAX_REPLY_BYTES,
     };
     client.send(&frame(&json!({
         "jsonrpc":"2.0", "id":1, "method":"initialize",
@@ -162,4 +166,145 @@ pub fn call_local(socket: &Path, name: &str, arguments: Value) -> io::Result<Val
         ));
     }
     Ok(result)
+}
+
+/// Readiness receipt for an already authenticated owner daemon PID. This
+/// checks MCP metadata only and never executes a desktop or file tool.
+pub fn probe_local(socket: &Path, expected_pid: u32, deadline: Instant) -> io::Result<()> {
+    let stream = connect_local_peer(socket, expected_pid, deadline)?;
+    let mut client = Client {
+        stream: BufReader::new(stream),
+        deadline,
+        reply_limit: MAX_PROBE_REPLY,
+    };
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Yesko Local readiness receipt",
+        )
+    };
+    client.send(&frame(&json!({
+        "jsonrpc":"2.0", "id":1, "method":"initialize",
+        "params":{"protocolVersion":PROTOCOL, "capabilities":{},
+                  "clientInfo":{"name":"Yesko readiness","version":env!("CARGO_PKG_VERSION")}}
+    }))?)?;
+    let initialized = client.result(1)?;
+    if initialized["protocolVersion"] != PROTOCOL
+        || initialized["serverInfo"]["name"] != "Yesko"
+        || !initialized["capabilities"]["tools"].is_object()
+    {
+        return Err(invalid());
+    }
+    client.send(&frame(
+        &json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+    )?)?;
+    client.send(&frame(
+        &json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}),
+    )?)?;
+    let catalog = client.result(2)?;
+    let tools = catalog["tools"].as_array().ok_or_else(invalid)?;
+    let expected = local_tool_ids();
+    let mut seen = BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().ok_or_else(invalid)?;
+        if (!expected.contains(&name) && name != "clipboard_write") || !seen.insert(name) {
+            return Err(invalid());
+        }
+    }
+    if !expected.iter().all(|name| seen.contains(name)) {
+        return Err(invalid());
+    }
+    client.send(&frame(&json!({"jsonrpc":"2.0", "id":3, "method":"ping"}))?)?;
+    if client.result(3)? != json!({}) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        thread,
+    };
+
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, UnixListener) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().canonicalize().unwrap().join("native.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        (dir, path, listener)
+    }
+
+    #[test]
+    fn valid_expected_peer_probes_constrained_metadata_without_calling_tools() {
+        let (_dir, socket, listener) = fixture();
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut source = BufReader::new(stream.try_clone().unwrap());
+            let mut write = stream;
+            let allowed = [
+                (
+                    "initialize",
+                    Some(json!({
+                        "protocolVersion":PROTOCOL,"serverInfo":{"name":"Yesko"},
+                        "capabilities":{"tools":{}}
+                    })),
+                ),
+                ("notifications/initialized", None),
+                (
+                    "tools/list",
+                    Some(json!({"tools":[
+                        {"name":"capture_screenshot"},{"name":"desktop_snapshot"},
+                        {"name":"desktop_zoom"},{"name":"window_action"}
+                    ]})),
+                ),
+                ("ping", Some(json!({}))),
+            ];
+            for (name, result) in allowed {
+                let mut line = String::new();
+                source.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["method"], name);
+                if let Some(result) = result {
+                    writeln!(
+                        &mut write,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":req["id"],"result":result})
+                    )
+                    .unwrap();
+                }
+            }
+            let mut line = String::new();
+            assert_eq!(source.read_line(&mut line).unwrap(), 0);
+        });
+        probe_local(
+            &socket,
+            std::process::id(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wrong_peer_identity_is_rejected_before_sending_any_mcp_bytes() {
+        let (_dir, socket, listener) = fixture();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            probe_local(&socket, i32::MAX as u32, deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        use std::io::Read;
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 }

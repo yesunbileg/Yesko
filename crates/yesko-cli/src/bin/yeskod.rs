@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use yesko_mcp::{
-    daemon::{default_socket, Daemon},
+    daemon::{prepare_default_socket, Daemon},
     server::{admit_mcp_root, ServerConfig},
 };
 
@@ -14,7 +14,7 @@ const HELP: &str = "Yesko native daemon
 Usage: yeskod --root ABSOLUTE_DIRECTORY [--socket ABSOLUTE_SOCKET] [--web-config PRIVATE_JSON] [--clipboard-config PRIVATE_JSON]
 The optional clipboard config requires native-clipboard at build time and enables only Local write.
 Local only unless Web config is supplied; Web remains authenticated and loopback-only.
-Default Local socket: $XDG_RUNTIME_DIR/yesko.sock.";
+Default Local socket: $XDG_RUNTIME_DIR/.yesko-web-private/yesko.sock.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -66,7 +66,7 @@ fn run() -> Result<(), String> {
     let root = admit_mcp_root(&root.ok_or(HELP)?)?;
     let socket = match socket {
         Some(path) => path,
-        None => default_socket().map_err(|e| e.to_string())?,
+        None => prepare_default_socket().map_err(|e| e.to_string())?,
     };
     install_stop_handlers().map_err(|e| e.to_string())?;
     let config = ServerConfig::local(root);

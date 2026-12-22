@@ -20,7 +20,7 @@ Usage:
   Yesko --help | --version
 
 Yesko call uses the existing Local daemon, with a read-only tool in a fresh session.
-Its default socket is $XDG_RUNTIME_DIR/yesko.sock.
+Its default socket is $XDG_RUNTIME_DIR/.yesko-web-private/yesko.sock.
 A socket session uses the daemon root unless explicitly given a canonical descendant.
 YESKO_MCP_ROOT may supply the root for non-socket commands.
 YESKO_SEARCH_STATE_DIR may select a private state directory outside the workspace.

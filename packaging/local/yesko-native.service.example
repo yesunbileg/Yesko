@@ -1,0 +1,17 @@
+[Unit]
+Description=Yesko native Local and Web engine
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/yeskod --root %h --web-config %h/.local/state/yesko/.yesko-web-private/yeskod-config.json
+RuntimeDirectory=.yesko-web-private
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+UMask=0077
+KillMode=control-group
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=1s
+
+[Install]
+WantedBy=default.target

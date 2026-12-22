@@ -1,3 +1,4 @@
+use super::lifecycle::{self, ManagedDaemon, RestartError};
 use crate::{
     terminal::{dispatch_input, render, Decoder, Frame, Input, Tone},
     tui::{Effect, Page, State},
@@ -8,6 +9,7 @@ use std::{
     mem::{size_of, MaybeUninit},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
+    sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 use yesko_mcp::{remote_http::owner_pending, server::local_tool_ids};
@@ -16,6 +18,7 @@ const INPUT: libc::c_int = libc::STDIN_FILENO;
 const OUTPUT: libc::c_int = libc::STDOUT_FILENO;
 const ESCAPE_WAIT: Duration = Duration::from_millis(50);
 const REFRESH: Duration = Duration::from_secs(1);
+const ENGINE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h";
 const LEAVE: &[u8] = b"\x1b[0m\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
 
@@ -206,11 +209,24 @@ fn hostname() -> String {
     String::from_utf8_lossy(&name[..len]).into_owned()
 }
 
+enum EngineEvent {
+    Probe(Result<(ManagedDaemon, Option<Value>), RestartError>),
+    Restart(Result<(), RestartError>),
+}
+
 struct App<'a> {
     snapshot: Value,
     state: State,
     web_state: Option<&'a Path>,
     notice_until: Option<Instant>,
+    engine_job: Option<Receiver<EngineEvent>>,
+    next_probe: Instant,
+    restart_queued: bool,
+    restarting: bool,
+    engine_attached: bool,
+    managed_daemon: Option<ManagedDaemon>,
+    restart_selected: Option<ManagedDaemon>,
+    dashboard_started: Instant,
 }
 
 impl<'a> App<'a> {
@@ -221,12 +237,23 @@ impl<'a> App<'a> {
                 "platform": format!("{}/{} · Local MCP", std::env::consts::OS, std::env::consts::ARCH),
                 "workspace": root.to_string_lossy(),
                 "tunnelStatus": "unmanaged",
+                "daemonStatus": "unmanaged",
+                "canRestartEngine": false,
+                "canStopTunnel": false,
                 "registeredTools": local_tool_ids(),
                 "webApprovalNote": "Native Web uses owner-approved OAuth.",
             }),
             state: State::default(),
             web_state,
             notice_until: None,
+            engine_job: None,
+            next_probe: Instant::now(),
+            restart_queued: false,
+            restarting: false,
+            engine_attached: false,
+            managed_daemon: None,
+            restart_selected: None,
+            dashboard_started: Instant::now(),
         }
     }
 
@@ -250,12 +277,178 @@ impl<'a> App<'a> {
         self.notice_until = Some(Instant::now() + Duration::from_secs(5));
     }
 
+    fn clear_activity(&mut self) {
+        // Do not present stale metrics from an old process generation.
+        for key in [
+            "requests",
+            "succeeded",
+            "blocked",
+            "failed",
+            "interrupted",
+            "active",
+            "averageDurationMs",
+            "webListening",
+            "engineUptimeSeconds",
+            "toolCalls",
+            "events",
+        ] {
+            self.snapshot[key] = Value::Null;
+        }
+    }
+
+    fn start_probe(&mut self) {
+        if self.engine_job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.engine_job = Some(rx);
+        std::thread::spawn(move || {
+            let probe = lifecycle::probe_managed().map(|daemon| {
+                let activity = yesko_mcp::daemon::default_socket()
+                    .and_then(|socket| yesko_mcp::daemon::activity_snapshot(&socket, daemon.pid))
+                    .ok();
+                (daemon, activity)
+            });
+            let _ = tx.send(EngineEvent::Probe(probe));
+        });
+    }
+
+    fn begin_restart(&mut self) {
+        if !self.engine_attached || self.restarting {
+            return;
+        }
+        if self.restart_selected.is_none() {
+            self.restart_selected = self.managed_daemon.clone();
+        }
+        if self.engine_job.is_some() {
+            self.restart_queued = true;
+            return;
+        }
+        let Some(selected) = self.restart_selected.take() else {
+            return;
+        };
+        self.restart_queued = false;
+        self.restarting = true;
+        self.engine_attached = false;
+        self.snapshot["canRestartEngine"] = json!(false);
+        self.snapshot["daemonStatus"] = json!("starting");
+        self.clear_activity();
+        self.notice("Restarting Yesko engine; Local and cohosted Web sessions may end.");
+        let (tx, rx) = mpsc::channel();
+        self.engine_job = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(EngineEvent::Restart(lifecycle::restart_managed(&selected)));
+        });
+    }
+
+    fn poll_engine(&mut self) -> bool {
+        let pending = self.engine_job.as_ref().map(Receiver::try_recv);
+        match pending {
+            Some(Ok(event)) => {
+                self.engine_job = None;
+                self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
+                match event {
+                    EngineEvent::Probe(Ok((daemon, activity))) => {
+                        self.managed_daemon = Some(daemon);
+                        self.engine_attached = true;
+                        self.snapshot["daemonStatus"] = json!("connected");
+                        self.snapshot["canRestartEngine"] = json!(true);
+                        self.clear_activity();
+                        if let Some(activity) = activity {
+                            // Only these aggregate fields cross into the renderable snapshot.
+                            for key in [
+                                "requests",
+                                "succeeded",
+                                "blocked",
+                                "failed",
+                                "interrupted",
+                                "active",
+                                "averageDurationMs",
+                                "toolCalls",
+                                "events",
+                            ] {
+                                self.snapshot[key] = activity[key].clone();
+                            }
+                            self.snapshot["webListening"] = activity["webListening"].clone();
+                            self.snapshot["engineUptimeSeconds"] =
+                                activity["uptimeSeconds"].clone();
+                        }
+                        if self.restart_queued {
+                            self.begin_restart();
+                        }
+                    }
+                    EngineEvent::Probe(Err(_)) => {
+                        self.managed_daemon = None;
+                        self.restart_selected = None;
+                        if self.restart_queued {
+                            self.notice("Restart not performed: managed Yesko engine unavailable.");
+                        }
+                        self.restart_queued = false;
+                        self.engine_attached = false;
+                        self.snapshot["daemonStatus"] = json!("unverified");
+                        self.snapshot["canRestartEngine"] = json!(false);
+                        self.clear_activity();
+                    }
+                    EngineEvent::Restart(result) => {
+                        self.managed_daemon = None;
+                        self.restart_selected = None;
+                        self.restarting = false;
+                        self.restart_queued = false;
+                        self.clear_activity();
+                        self.snapshot["daemonStatus"] = json!("unreachable");
+                        self.snapshot["canRestartEngine"] = json!(false);
+                        if result.is_ok() {
+                            self.state = State::default();
+                            self.dashboard_started = Instant::now();
+                            self.notice(
+                                "Yesko engine restarted and new Local connection verified.",
+                            );
+                        } else {
+                            self.notice("Restart not confirmed. Check the managed Yesko service.");
+                        }
+                        self.next_probe = Instant::now();
+                    }
+                }
+                true
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.engine_job = None;
+                self.managed_daemon = None;
+                self.restart_selected = None;
+                self.restarting = false;
+                self.restart_queued = false;
+                self.engine_attached = false;
+                self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
+                self.snapshot["daemonStatus"] = json!("unreachable");
+                self.snapshot["canRestartEngine"] = json!(false);
+                self.clear_activity();
+                self.notice("Managed engine status unavailable.");
+                true
+            }
+            Some(Err(TryRecvError::Empty)) => false,
+            None => {
+                if Instant::now() >= self.next_probe {
+                    self.start_probe();
+                }
+                false
+            }
+        }
+    }
+
     fn update(&mut self, frame: &Frame, input: Input) -> Effect {
         let effect = dispatch_input(&mut self.state, frame, input);
         match effect {
-            Effect::Reconnect => {
-                self.refresh_web();
-                self.notice("Local view refreshed. Tunnel is managed externally.");
+            Effect::RestartEngine => {
+                if self.restarting || self.restart_queued {
+                    self.notice("Restart already in progress.");
+                } else if self.engine_attached {
+                    self.begin_restart();
+                    if self.restart_queued {
+                        self.notice("Restart queued; waiting for the verified engine probe.");
+                    }
+                } else {
+                    self.notice("Managed Yesko engine unavailable; no restart performed.");
+                }
             }
             Effect::StopTunnel => {
                 self.notice("External tunnel unchanged. Manage it at its source.")
@@ -270,7 +463,7 @@ impl<'a> App<'a> {
         effect
     }
 
-    fn render(&mut self, started: Instant) -> Frame {
+    fn render(&mut self) -> Frame {
         if self
             .notice_until
             .is_some_and(|until| Instant::now() >= until)
@@ -278,7 +471,7 @@ impl<'a> App<'a> {
             self.notice_until = None;
             self.snapshot["notice"] = Value::Null;
         }
-        self.snapshot["uptimeSeconds"] = json!(started.elapsed().as_secs());
+        self.snapshot["uptimeSeconds"] = json!(self.dashboard_started.elapsed().as_secs());
         let (width, height) = screen_size();
         render(&self.state, &self.snapshot, width, height)
     }
@@ -310,6 +503,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
     loop {
         let now = Instant::now();
         let tick = now >= next_tick;
+        dirty |= app.poll_engine();
         if tick {
             // No polling unless the owner explicitly selected private Web
             // state and is currently looking at the connection panel.
@@ -319,7 +513,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
             next_tick = now + REFRESH;
         }
         if tick || dirty {
-            frame = app.render(started);
+            frame = app.render();
             terminal.draw(&frame)?;
             dirty = false;
         }

@@ -139,7 +139,7 @@ fn dashboard_and_overlay_keys_are_distinct() {
     assert_eq!(state.key('4'), Effect::Redraw);
     assert_eq!(state.page(), Page::Tools);
     assert_eq!(state.key('S'), Effect::StopTunnel);
-    assert_eq!(state.key('R'), Effect::Reconnect);
+    assert_eq!(state.key('R'), Effect::RestartEngine);
     assert_eq!(state.key('q'), Effect::Redraw);
     assert_eq!(state.page(), Page::Dashboard);
     assert_eq!(state.key('q'), Effect::ExitDashboard);

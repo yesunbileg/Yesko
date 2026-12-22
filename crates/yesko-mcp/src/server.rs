@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 use crate::{
+    activity::Ledger,
     command_tools,
     desktop_tools::{self, LOCAL_TOOL_IDS},
     dispatch::{serve, serve_until_shutdown, Gate, Registry},
@@ -43,6 +44,7 @@ pub struct ServerConfig {
     pub(crate) jobs: Arc<Mutex<Option<Runtime>>>,
     pub(crate) local_root: Option<Arc<RootIdentity>>,
     pub(crate) shared_gate: Option<Arc<Gate>>,
+    pub(crate) activity: Option<Arc<Ledger>>,
     #[cfg(feature = "native-clipboard")]
     pub(crate) local_clipboard: Option<Arc<crate::desktop_clipboard::LocalClipboard>>,
 }
@@ -67,6 +69,7 @@ impl ServerConfig {
             jobs: Arc::default(),
             local_root: None,
             shared_gate: None,
+            activity: None,
             #[cfg(feature = "native-clipboard")]
             local_clipboard: None,
         }
@@ -114,7 +117,8 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     }
     let root = cfg.root.clone();
     let session = SessionBinding::local(&root, &WEB_TOOL_IDS)?;
-    let mut reg = Registry::with_shared_gate(cfg.shared_gate.clone());
+    let mut reg =
+        Registry::with_shared_gate(cfg.shared_gate.clone()).with_activity(cfg.activity.clone());
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
     command_tools::register(&mut reg, &root, &cfg)?;
     let backups = BackupStore::new(cfg.backup_dir, root.clone(), cfg.state_dir.clone());
@@ -148,7 +152,7 @@ pub fn build_local_registry(cfg: ServerConfig) -> Result<Registry, &'static str>
         tools
     };
     let session = SessionBinding::local_with_root(&root, &tools, cfg.local_root)?;
-    let mut reg = Registry::with_shared_gate(cfg.shared_gate);
+    let mut reg = Registry::with_shared_gate(cfg.shared_gate).with_activity(cfg.activity);
     desktop_tools::register_local(&mut reg, cfg.image_worker)?;
     #[cfg(feature = "native-clipboard")]
     if let Some(clipboard) = cfg.local_clipboard {
@@ -302,6 +306,68 @@ mod tests {
             assert_eq!(reply["error"]["message"], "Unknown tool");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_and_web_registry_dispatch_share_activity_without_private_data() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state_dir = root.join("ledger-test-unused-state");
+        let filename = "fixture-ledger-private.txt";
+        let content = "fixture-content-not-in-activity";
+        fs::write(root.join(filename), content).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        let mut config = ServerConfig::new(&root, &state_dir);
+        config.activity = Some(Arc::clone(&ledger));
+        let web = build_web_registry(config.clone()).unwrap();
+        let reply = web
+            .invoke_tool(
+                "read_file",
+                json!({"path": filename}),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        assert!(reply.to_string().contains(content));
+
+        let requests = [
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":"ledger-fixture-request-id","method":"tools/call",
+                "params":{"name":"capture_screenshot","arguments":{"unrecognized":"argument-secret-marker"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"forged-tool-name","arguments":{}}}),
+        ];
+        let input = format!("{INIT}{}", requests.map(|p| format!("{p}\n")).concat());
+        let mut replies = Vec::new();
+        serve_rw(Cursor::new(input.as_bytes()), &mut replies, config).unwrap();
+        let replies = std::str::from_utf8(&replies).unwrap();
+        assert!(replies.contains("Invalid tool arguments."));
+        assert!(replies.contains("Unknown tool"));
+        assert!(!state_dir.exists());
+
+        let snapshot = serde_json::to_value(ledger.snapshot().unwrap()).unwrap();
+        assert_eq!(snapshot["requests"], 2);
+        assert_eq!(snapshot["succeeded"], 1);
+        assert_eq!(snapshot["failed"], 1);
+        assert_eq!(snapshot["active"], 0);
+        assert_eq!(
+            snapshot["toolCalls"],
+            json!({"read_file":1,"capture_screenshot":1})
+        );
+        assert_eq!(snapshot["events"][0]["tool"], "capture_screenshot");
+        assert_eq!(snapshot["events"][0]["status"], "failed");
+        assert_eq!(snapshot["events"][1]["tool"], "read_file");
+        assert_eq!(snapshot["events"][1]["status"], "succeeded");
+        let serialized = snapshot.to_string();
+        for forbidden in [
+            filename,
+            content,
+            "argument-secret-marker",
+            "forged-tool-name",
+            "ledger-fixture-request-id",
+        ] {
+            assert!(!serialized.contains(forbidden));
+        }
     }
 
     #[test]

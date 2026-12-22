@@ -3,7 +3,7 @@
 //! load a registry, start a backend, or interpret the MCP request stream.
 mod local_call;
 mod local_context;
-pub use local_call::call_local;
+pub use local_call::{call_local, probe_local};
 
 use crate::{
     compact::{connect, peer_uid},
@@ -52,7 +52,25 @@ pub fn default_socket() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| invalid("set XDG_RUNTIME_DIR or pass an absolute --socket path"))?;
-    Ok(runtime.join("yesko.sock"))
+    Ok(runtime
+        .join(yesko_exec::workspace_policy::PRIVATE_WEB_STATE)
+        .join("yesko.sock"))
+}
+
+/// Prepare only the default owner runtime directory; clients use the
+/// read-only default_socket() and cannot implicitly create anything.
+pub fn prepare_default_socket() -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let socket = default_socket()?;
+    let parent = socket.parent().ok_or_else(denied)?;
+    verify_private_parent(parent)?;
+    match fs::DirBuilder::new().mode(0o700).create(parent) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    verify_private_parent(&socket)?;
+    Ok(socket)
 }
 
 fn socket_file(path: &Path) -> io::Result<fs::Metadata> {
@@ -71,12 +89,54 @@ fn verify_peer(stream: &UnixStream) -> io::Result<()> {
 }
 
 fn connect_local(path: &Path) -> io::Result<UnixStream> {
+    connect_local_before(path, Instant::now() + CONNECT_TIMEOUT)
+}
+
+fn connect_local_before(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     verify_private_parent(path)?;
     if socket_file(path)?.mode() & 0o777 != 0o600 {
         return Err(denied());
     }
-    let stream = connect(path, Instant::now() + CONNECT_TIMEOUT)?;
+    let stream = connect(path, deadline)?;
     verify_peer(&stream)?;
+    Ok(stream)
+}
+
+/// Verify this exact owner socket connection belongs to the managed daemon's
+/// OS process. Do not trust a PID claimed in a request or protocol response.
+pub(super) fn connect_local_peer(
+    path: &Path,
+    expected_pid: u32,
+    deadline: Instant,
+) -> io::Result<UnixStream> {
+    use std::{mem::size_of, os::fd::AsRawFd};
+    let stream = connect_local_before(path, deadline)?;
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let expected_size = size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = expected_size;
+    // SAFETY: peer and len are writable initialized storage for SO_PEERCRED,
+    // and the stream owns an already connected Unix socket.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if result != 0
+        || len != expected_size
+        || peer.uid != owner()
+        || peer.pid <= 0
+        || u32::try_from(peer.pid).ok() != Some(expected_pid)
+    {
+        return Err(denied());
+    }
     Ok(stream)
 }
 
@@ -93,6 +153,13 @@ fn pump(mut reader: impl Read, mut writer: impl Write) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Owner-dashboard metadata only. This preface never enters MCP dispatch
+/// and cannot be called through Web. Verify the PID on this exact stream.
+pub fn activity_snapshot(path: &Path, expected_pid: u32) -> io::Result<serde_json::Value> {
+    let stream = connect_local_peer(path, expected_pid, Instant::now() + CONNECT_TIMEOUT)?;
+    local_context::read_activity(stream)
 }
 
 /// Relay a whole independent MCP session. EOF from the calling client's
@@ -268,12 +335,24 @@ impl WebFile {
             return Err(invalid("Web config path must be absolute"));
         }
         let f = open_private_file(path, libc::O_RDONLY, 0o600)?;
+        if f.metadata()?.nlink() != 1 {
+            return Err(invalid("Web config must not be hard-linked"));
+        }
         let mut data = Vec::new();
         f.take(MAX_WEB_CONFIG + 1).read_to_end(&mut data)?;
         if data.len() as u64 > MAX_WEB_CONFIG {
             return Err(invalid("Web config is too large"));
         }
-        serde_json::from_slice(&data).map_err(|_| invalid("invalid Web config"))
+        let config: Self =
+            serde_json::from_slice(&data).map_err(|_| invalid("invalid Web config"))?;
+        if config.root == Path::new("/")
+            && !yesko_exec::workspace_policy::is_private_web_state(path)
+        {
+            return Err(invalid(
+                "Full-root Web config must be in the reserved private directory",
+            ));
+        }
+        Ok(config)
     }
 
     fn loopback_address(&self) -> io::Result<SocketAddr> {
@@ -289,8 +368,16 @@ impl WebFile {
 
     fn validate_network(&self, socket: &Path) -> io::Result<SocketAddr> {
         let addr = self.loopback_address()?;
+        // Full-filesystem Web is the existing owner-shell profile. Its typed
+        // file and search tools exclude the reserved private component.
+        // This is not OS isolation from owner-authorized arbitrary commands.
+        if !yesko_exec::workspace_policy::web_allows_local_socket(&self.root, socket) {
+            return Err(invalid(
+                "Web workspace must not contain an exposed Local socket",
+            ));
+        }
         if socket.starts_with(&self.root) {
-            return Err(invalid("Web workspace must not contain the Local socket"));
+            verify_private_parent(socket)?;
         }
         Ok(addr)
     }
@@ -351,6 +438,8 @@ impl Daemon {
         }
         config.local_root = Some(Arc::new(RootIdentity::pin(&config.root).map_err(invalid)?));
         let gate = Arc::new(RwLock::new(()));
+        let activity = Arc::new(crate::activity::Ledger::default());
+        config.activity = Some(Arc::clone(&activity));
         config.shared_gate = Some(Arc::clone(&gate));
         let local = LocalListener::bind(socket)?;
         let web = if let Some(path) = web_file {
@@ -360,8 +449,9 @@ impl Daemon {
             listener.set_nonblocking(true)?;
             let gateway = file
                 .into_gateway()?
-                .with_daemon_gate(gate)
+                .with_daemon_gate(gate, Arc::clone(&activity))
                 .map_err(invalid)?;
+            activity.set_web_listening();
             Some((listener, Arc::new(gateway)))
         } else {
             None
@@ -519,6 +609,18 @@ mod tests {
             capabilities: Vec::new(),
         };
         assert!(config.validate_network(&socket).is_err());
+        config.root = PathBuf::from("/");
+        assert!(config.validate_network(&socket).is_err());
+        let private = base.join(yesko_exec::workspace_policy::PRIVATE_WEB_STATE);
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let reserved = private.join("yesko.sock");
+        assert!(config.validate_network(&reserved).is_ok());
+        config.root = base.clone();
+        assert!(config.validate_network(&reserved).is_err());
+        config.root = PathBuf::from("/");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(config.validate_network(&reserved).is_err());
         config.root = PathBuf::from("/some-other-workspace");
         config.listen = "0.0.0.0:18790".into();
         assert!(config.validate_network(&socket).is_err());

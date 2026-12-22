@@ -17,7 +17,7 @@ pub enum Effect {
     None,
     Redraw,
     ExitDashboard,
-    Reconnect,
+    RestartEngine,
     StopTunnel,
     GenerateCode(u64),
     ToggleReveal(u64),
@@ -89,7 +89,7 @@ impl State {
                 self.open(Page::Dashboard);
                 return Effect::ExitDashboard;
             }
-            'r' => return Effect::Reconnect,
+            'r' => return Effect::RestartEngine,
             's' => return Effect::StopTunnel,
             'c' => {
                 if self.pending {

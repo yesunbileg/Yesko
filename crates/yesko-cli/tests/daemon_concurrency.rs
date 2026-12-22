@@ -358,19 +358,53 @@ fn web_mcp(
 
 #[test]
 fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
+    assert_cohosted_profiles(false);
+}
+
+#[test]
+fn filesystem_root_web_and_private_local_socket_share_one_daemon() {
+    assert_cohosted_profiles(true);
+}
+
+fn assert_cohosted_profiles(filesystem_root: bool) {
     const RESOURCE: &str = "https://yesko.fixture/mcp";
     const REDIRECT: &str = "https://client.fixture/callback";
     // RFC PKCE example values, never used with an external endpoint.
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-    let fixture = Fixture::new();
-    let base = fixture.root.parent().unwrap();
-    let web_root = base.join("web");
-    let web_state = base.join("web-state");
-    private_dir(&web_root);
+    const PUBLIC_MARKER: &str = "cohost public fixture content";
+    const PRIVATE_MARKER: &str = "never return this private fixture content";
+    let mut fixture = Fixture::new();
+    let base = fixture.root.parent().unwrap().to_owned();
+    let web_files = base.join("web");
+    let web_state = base.join(if filesystem_root {
+        ".yesko-web-private"
+    } else {
+        "web-state"
+    });
+    let web_root = if filesystem_root {
+        Path::new("/")
+    } else {
+        &web_files
+    };
+    let capabilities: &[&str] = if filesystem_root {
+        &["list_files", "read_file"]
+    } else {
+        &["list_files"]
+    };
+    private_dir(&web_files);
     private_dir(&web_state);
-    fs::write(web_root.join("from-web.txt"), b"fixture only").unwrap();
-    let config = base.join("web.json");
+    let public = web_files.join("from-web.txt");
+    fs::write(&public, PUBLIC_MARKER).unwrap();
+    let config = if filesystem_root {
+        let runtime = fixture.socket.parent().unwrap().join(".yesko-web-private");
+        private_dir(&runtime);
+        fs::write(runtime.join("private-marker.txt"), PRIVATE_MARKER).unwrap();
+        fixture.socket = runtime.join("yesko.sock");
+        web_state.join("web.json")
+    } else {
+        base.join("web.json")
+    };
     let out = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -382,11 +416,11 @@ fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
         &json!({
             "listen": "127.0.0.1:0", "resource": RESOURCE,
             "scope": TOOLS_SCOPE, "root": web_root, "state_dir": web_state,
-            "clients": [["fixture-client", REDIRECT]], "capabilities": ["list_files"]
+            "clients": [["fixture-client", REDIRECT]], "capabilities": capabilities
         }),
     )
     .unwrap();
-    let (_daemon, addr) = fixture.daemon(Some(&config));
+    let (daemon, addr) = fixture.daemon(Some(&config));
     let addr = addr.expect("Web cohost enabled");
 
     let mut local = Shim::spawn(fixture.shim());
@@ -411,7 +445,7 @@ fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
     let pending = owner_pending(&web_state).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].workspace, web_root);
-    assert_eq!(pending[0].capabilities, vec!["list_files".to_owned()]);
+    assert_eq!(pending[0].capabilities, capabilities);
     owner_decide(&web_state, &pending[0].id, true).unwrap();
     let approved = http(addr, "GET", &authorize, "", "");
     assert_eq!(approved.status, 302);
@@ -452,7 +486,10 @@ fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
     );
     let web_list = web_mcp(addr, Some(token), session, tools_list(2));
     assert_eq!(web_list.status, 200);
-    assert_eq!(tool_names(&web_list.json()), BTreeSet::from(["list_files"]));
+    assert_eq!(
+        tool_names(&web_list.json()),
+        capabilities.iter().copied().collect::<BTreeSet<_>>()
+    );
     assert_eq!(http(addr, "GET", "/utcp", "", "").status, 401);
     let discovery = http(
         addr,
@@ -463,19 +500,32 @@ fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
     );
     assert_eq!(discovery.status, 200);
     let manual = discovery.json();
-    assert_eq!(manual["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(manual["tools"][0]["name"], "yesko.list_files");
-    assert_eq!(
-        manual["tools"][0]["inputs"],
-        web_list.json()["result"]["tools"][0]["inputSchema"]
-    );
+    let templates = manual["tools"].as_array().unwrap();
+    assert_eq!(templates.len(), capabilities.len());
+    let tools = web_list.json();
+    for name in capabilities {
+        let qualified = format!("yesko.{name}");
+        let template = templates.iter().find(|t| t["name"] == qualified).unwrap();
+        let descriptor = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == *name)
+            .unwrap();
+        assert_eq!(template["inputs"], descriptor["inputSchema"]);
+    }
+    let list_target = if filesystem_root {
+        web_files.as_path()
+    } else {
+        Path::new(".")
+    };
     let listed = web_mcp(
         addr,
         Some(token),
         session,
         json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "list_files", "arguments": {"path": "."}}
+            "params": {"name": "list_files", "arguments": {"path": list_target}}
         }),
     );
     assert_eq!(listed.status, 200);
@@ -488,8 +538,72 @@ fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
     local.send(tools_list(2));
     let local_list = local.recv(2);
     let local_tools = tool_names(&local_list);
-    assert!(local_tools.contains("desktop_snapshot"));
-    assert!(!local_tools.contains("list_files"));
+    assert_eq!(
+        local_tools,
+        BTreeSet::from([
+            "capture_screenshot",
+            "desktop_snapshot",
+            "desktop_zoom",
+            "window_action",
+        ])
+    );
+
+    if filesystem_root {
+        let call = |id: u64, name: &str, path: &Path| {
+            let reply = web_mcp(
+                addr,
+                Some(token),
+                session,
+                json!({
+                    "jsonrpc":"2.0", "id":id, "method":"tools/call",
+                    "params":{"name":name,"arguments":{"path":path}}
+                }),
+            );
+            assert_eq!(reply.status, 200);
+            let message = reply.json();
+            assert_eq!(message["id"], id);
+            message["result"].clone()
+        };
+        let read = call(4, "read_file", &public);
+        assert_ne!(read["isError"], true);
+        let contents: Value =
+            serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(contents["content"], PUBLIC_MARKER);
+
+        let private_dir = fixture.socket.parent().unwrap();
+        let private = call(5, "read_file", &private_dir.join("private-marker.txt"));
+        assert_eq!(private["isError"], true);
+        assert!(!private.to_string().contains(PRIVATE_MARKER));
+        let parent = call(6, "list_files", private_dir.parent().unwrap());
+        assert_ne!(parent["isError"], true);
+        assert!(!parent.to_string().contains(".yesko-web-private"));
+
+        // Invalid parameters are recorded but cannot touch a real compositor.
+        local.send(json!({
+            "jsonrpc":"2.0", "id":3, "method":"tools/call",
+            "params":{"name":"capture_screenshot","arguments":{"invalid_fixture_marker":true}}
+        }));
+        assert_eq!(local.recv(3)["result"]["isError"], true);
+        let activity = yesko_mcp::daemon::activity_snapshot(&fixture.socket, daemon.0.id())
+            .expect("same-UID, exact spawned daemon PID");
+        assert_eq!(activity["active"], 0);
+        assert_eq!(
+            activity["toolCalls"],
+            json!({"capture_screenshot":1,"list_files":2,"read_file":2})
+        );
+        assert!(yesko_mcp::daemon::activity_snapshot(&fixture.socket, std::process::id()).is_err());
+        let receipt = activity.to_string();
+        for forbidden in [
+            public.to_str().unwrap(),
+            PUBLIC_MARKER,
+            PRIVATE_MARKER,
+            token,
+            "fixture-client",
+            "invalid_fixture_marker",
+        ] {
+            assert!(!receipt.contains(forbidden));
+        }
+    }
 }
 
 // Wire acceptance for the final 2026-07-28 revision. Keep the legacy tests

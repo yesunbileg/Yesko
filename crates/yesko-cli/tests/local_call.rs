@@ -127,7 +127,10 @@ fn local_call_returns_snapshot_over_owner_socket() {
             .unwrap();
     });
 
-    let socket = fixture.runtime.join("yesko.sock");
+    let private = fixture.runtime.join(".yesko-web-private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = private.join("yesko.sock");
     let _daemon = fixture.daemon(&socket, Some(signature));
     let output = fixture.call(&["call", "desktop_snapshot"]);
     assert!(
