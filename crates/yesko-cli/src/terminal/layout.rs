@@ -1,6 +1,6 @@
 //! UD control room layout adapted to Yesko's native Local/Web split.
 //! No I/O, runtime actions or terminal control sequences in this module.
-use super::{Frame, Hit, Tone};
+use super::{Frame, Hit, PairingSlot, Tone, PAIRING_CODE_LEN};
 use crate::tui::{Page, State};
 use serde_json::Value;
 
@@ -772,6 +772,7 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                 },
                 "Space opens modules; D opens Developer Tools from the dashboard.".into(),
                 "C opens Web connection information; ? or H opens this guide.".into(),
+                "In C, P creates or cancels a one-use Claude pairing code.".into(),
                 "Esc/Q returns to the control room; Tab advances a page.".into(),
                 "Run Yesko tui to open this view; Yesko mcp stays on stdio.".into(),
             ],
@@ -820,6 +821,8 @@ struct ConnectionView {
     rows: Lines,
     hits: Vec<Hit>,
     approval_actions_visible: bool,
+    pairing_actions_visible: bool,
+    pairing_slot: Option<PairingSlot>,
 }
 
 impl ConnectionView {
@@ -1016,6 +1019,35 @@ fn connection_body(
             width,
         );
     }
+    // Keep the complete review and the URL controls ahead of the pairing
+    // action. Never arm from a card too small to show the full code.
+    const CODE_LABEL: &str = "Code: ";
+    if state.connection_available()
+        && url.is_some()
+        && snapshot["canPairWeb"] == true
+        && available.saturating_sub(view.rows.len()) >= 2
+        && width >= CODE_LABEL.len() + PAIRING_CODE_LEN
+    {
+        view.pairing_actions_visible = true;
+        match snapshot["pairingExpiresInSeconds"].as_u64() {
+            Some(remaining @ 1..=600) => {
+                view.text(
+                    format!(
+                        "[P] Cancel code · expires {:02}:{:02}",
+                        remaining / 60,
+                        remaining % 60
+                    ),
+                    Tone::Notice,
+                );
+                view.pairing_slot = Some(PairingSlot {
+                    x: CODE_LABEL.len() + 1,
+                    y: view.rows.len() + 1,
+                });
+                view.text(CODE_LABEL, Tone::Text);
+            }
+            _ => view.text("[P] Create one-time code", Tone::Primary),
+        }
+    }
     view.rows.truncate(available);
     view.hits.retain(|hit| hit.y <= available);
     view.approval_actions_visible = selected_visible;
@@ -1078,6 +1110,10 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
         target.x1 += indent + 2;
         target.x2 += indent + 2;
         target.y += top + 1;
+    }
+    if let Some(slot) = &mut view.pairing_slot {
+        slot.x += indent + 2;
+        slot.y += top + 1;
     }
     view
 }
@@ -1172,6 +1208,11 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
             let view = connection(state, snapshot, inner, body);
             frame.generation = state.connection_generation();
             frame.approval_actions_visible = view.approval_actions_visible;
+            frame.pairing_actions_visible = view.pairing_actions_visible;
+            frame.pairing_slot = view.pairing_slot.map(|slot| PairingSlot {
+                x: slot.x + 2,
+                y: slot.y + 4,
+            });
             frame.hits = view
                 .hits
                 .into_iter()

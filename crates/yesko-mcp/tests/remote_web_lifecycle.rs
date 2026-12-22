@@ -366,8 +366,11 @@ fn command(root: &std::path::Path, state: &std::path::Path, listen: &str) -> Com
     cmd
 }
 fn start(root: &std::path::Path, state: &std::path::Path) -> (Running, SocketAddr) {
+    start_command(command(root, state, "127.0.0.1:0"))
+}
+fn start_command(mut command: Command) -> (Running, SocketAddr) {
     let mut child = Running(
-        command(root, state, "127.0.0.1:0")
+        command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1195,4 +1198,406 @@ mod modern_web {
             tools["tools"]
         );
     }
+}
+
+const CLAUDE_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
+const REGISTRATION_METADATA: &str = "/.well-known/oauth-authorization-server";
+
+fn start_claude_pairing(root: &std::path::Path, state: &std::path::Path) -> (Running, SocketAddr) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yesko-web"));
+    cmd.args(["serve", "--root"])
+        .arg(root)
+        .arg("--state-dir")
+        .arg(state)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--resource",
+            RESOURCE,
+            "--scope",
+            yesko_mcp::http_policy::TOOLS_SCOPE,
+            "--client",
+            "existing-claude=https://claude.ai/api/mcp/auth_callback",
+            "--capability",
+            "list_files",
+            "--loopback-only",
+        ]);
+    start_command(cmd)
+}
+
+fn claude_workspace() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = tmp.path().join("workspace");
+    let state = tmp.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    fs::write(root.join("claude-pairing-fixture.txt"), b"fixture").unwrap();
+    (tmp, root, state)
+}
+
+fn register_claude(addr: SocketAddr, callback: &str) -> Response {
+    register_claude_with_grants(addr, callback, &["authorization_code"])
+}
+
+fn register_claude_with_grants(addr: SocketAddr, callback: &str, grants: &[&str]) -> Response {
+    request(
+        addr,
+        "POST",
+        "/register",
+        "Content-Type: application/json\r\n",
+        &json!({
+            "client_name": "Claude fixture",
+            "redirect_uris": [callback],
+            "token_endpoint_auth_method": "none",
+            "grant_types": grants,
+            "response_types": ["code"]
+        })
+        .to_string(),
+    )
+}
+
+#[test]
+fn claude_registration_is_only_advertised_and_available_while_armed() {
+    let (_tmp, root, state) = claude_workspace();
+    let (_server, addr) = start_claude_pairing(&root, &state);
+    let metadata = request(addr, "GET", REGISTRATION_METADATA, "", "");
+    assert_eq!(metadata.status, 200);
+    assert!(metadata.json().get("registration_endpoint").is_none());
+    let closed = register_claude(addr, CLAUDE_CALLBACK);
+    assert_eq!(closed.status, 403);
+    assert!(closed.json().get("client_id").is_none());
+    let _pairing = yesko_mcp::remote_http::owner_arm_pairing(&state).unwrap();
+    let armed = request(addr, "GET", REGISTRATION_METADATA, "", "");
+    assert_eq!(armed.status, 200);
+    assert_eq!(
+        armed.json()["registration_endpoint"],
+        "https://fixture.example/register"
+    );
+}
+
+#[test]
+fn preconfigured_claude_client_keeps_the_original_local_approval() {
+    let (_tmp, root, state) = claude_workspace();
+    let (_server, addr) = start_claude_pairing(&root, &state);
+    let client_id = "existing-claude";
+    let accepted = approve(addr, &state, &claude_authorization(client_id), "--allow");
+    let issued = claude_token(addr, client_id, &code(&accepted), VERIFIER);
+    assert_eq!(issued.status, 200);
+    assert!(issued.json().get("refresh_token").is_none());
+}
+
+#[test]
+fn armed_registration_does_not_accept_an_unconfigured_redirect() {
+    let (_tmp, root, state) = claude_workspace();
+    let (_server, addr) = start_claude_pairing(&root, &state);
+    let _pairing = yesko_mcp::remote_http::owner_arm_pairing(&state).unwrap();
+    let rejected = register_claude(addr, "https://fixture.example/unconfigured");
+    assert_eq!(rejected.status, 400);
+    assert!(rejected.json().get("client_id").is_none());
+}
+
+fn claude_authorization(client_id: &str) -> String {
+    format!(
+        "/authorize?{}",
+        form(&[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", CLAUDE_CALLBACK),
+            ("resource", RESOURCE),
+            ("scope", yesko_mcp::http_policy::TOOLS_SCOPE),
+            ("state", "fixture-oauth-state"),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+        ])
+    )
+}
+
+fn claude_token(addr: SocketAddr, client_id: &str, code: &str, verifier: &str) -> Response {
+    request(
+        addr,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("redirect_uri", CLAUDE_CALLBACK),
+            ("resource", RESOURCE),
+        ]),
+    )
+}
+
+fn claude_list_only(addr: SocketAddr, token: &str) {
+    let init = mcp(addr, token, None, init());
+    assert_eq!(init.status, 200);
+    let sid = init.header("mcp-session-id");
+    assert!(sid.is_some());
+    let ready = mcp(
+        addr,
+        token,
+        sid,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    );
+    assert_eq!(ready.status, 202);
+    let list = mcp(addr, token, sid, rpc(2, "tools/list", json!({})));
+    assert_eq!(list.status, 200);
+    let list = list.json();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["list_files"]);
+    let call = mcp(
+        addr,
+        token,
+        sid,
+        rpc(
+            3,
+            "tools/call",
+            json!({"name": "list_files", "arguments": {"path": "."}}),
+        ),
+    );
+    assert_eq!(call.status, 200);
+    let call = call.json();
+    assert_ne!(call["result"]["isError"], true);
+    let payload: Value =
+        serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["entries"][0]["name"], "claude-pairing-fixture.txt");
+}
+
+// Consent HTML is a browser-facing contract. Read its real form rather than
+// hard-coding backend request IDs or duplicating its route/field naming.
+struct PairingForm<'a> {
+    action: &'a str,
+    hidden: Vec<(&'a str, &'a str)>,
+    password_field: &'a str,
+    cookie: Option<&'a str>,
+}
+
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    tag.split_ascii_whitespace().find_map(|piece| {
+        let (key, value) = piece.split_once('=')?;
+        (key == name).then(|| value.trim_matches(['"', '\'']))
+    })
+}
+
+fn read_pairing_form(page: &Response) -> PairingForm<'_> {
+    let (_, form) = page.body.split_once("<form ").unwrap();
+    let (tag, fields) = form.split_once('>').unwrap();
+    let (fields, _) = fields.split_once("</form>").unwrap();
+    assert!(attribute(tag, "method")
+        .unwrap()
+        .eq_ignore_ascii_case("post"));
+    let action = attribute(tag, "action").unwrap();
+    assert_eq!(action, "/pairing/authorize");
+    let mut hidden = Vec::new();
+    let mut password_field = None;
+    for input in fields.split("<input ").skip(1) {
+        let (input, _) = input.split_once('>').unwrap();
+        match attribute(input, "type") {
+            Some("hidden") => hidden.push((
+                attribute(input, "name").unwrap(),
+                attribute(input, "value").unwrap(),
+            )),
+            Some("password") => {
+                assert!(password_field.is_none());
+                password_field = attribute(input, "name");
+            }
+            _ => {}
+        }
+    }
+    assert!(!hidden.is_empty());
+    PairingForm {
+        action,
+        hidden,
+        password_field: password_field.unwrap(),
+        cookie: page.header("set-cookie").and_then(|v| v.split(';').next()),
+    }
+}
+
+fn post_claude_pairing(
+    addr: SocketAddr,
+    page: &PairingForm<'_>,
+    pairing_code: &str,
+    origin: &str,
+) -> Response {
+    let mut headers =
+        format!("Content-Type: application/x-www-form-urlencoded\r\nOrigin: {origin}\r\n");
+    if let Some(cookie) = page.cookie {
+        headers.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    let mut fields = page.hidden.clone();
+    fields.push((page.password_field, pairing_code));
+    request(addr, "POST", page.action, &headers, &form(&fields))
+}
+
+#[test]
+fn one_use_claude_pairing_reaches_only_the_configured_read_tool() {
+    use yesko_mcp::remote_http::{owner_arm_pairing, owner_pairing_active};
+
+    let (_tmp, root, state) = claude_workspace();
+    let (_server, addr) = start_claude_pairing(&root, &state);
+    let pairing = owner_arm_pairing(&state).unwrap();
+    assert!(owner_pairing_active(&state, &pairing).unwrap());
+    let registered = register_claude(addr, CLAUDE_CALLBACK);
+    assert_eq!(registered.status, 201);
+    let registration = registered.json();
+    assert_eq!(registration["redirect_uris"], json!([CLAUDE_CALLBACK]));
+    let client_id = registration["client_id"].as_str().unwrap();
+    assert!(!client_id.is_empty() && client_id != "existing-claude");
+
+    let waiting = request(addr, "GET", &claude_authorization(client_id), "", "");
+    assert_eq!(waiting.status, 200);
+    assert!(waiting.header("location").is_none());
+    assert!(!waiting.body.contains(pairing.code.as_str()));
+    assert!(waiting
+        .header("cache-control")
+        .unwrap()
+        .contains("no-store"));
+    assert!(waiting
+        .header("content-security-policy")
+        .unwrap()
+        .contains("form-action 'self'"));
+    assert_eq!(waiting.header("referrer-policy"), Some("strict-origin"));
+    let page = read_pairing_form(&waiting);
+
+    let blocked_origin = post_claude_pairing(addr, &page, &pairing.code, "https://other.fixture");
+    assert_eq!(blocked_origin.status, 403);
+    assert!(blocked_origin.header("location").is_none());
+    let wrong_code = if pairing.code.starts_with('0') {
+        "1".repeat(pairing.code.len())
+    } else {
+        "0".repeat(pairing.code.len())
+    };
+    let mistaken = post_claude_pairing(addr, &page, &wrong_code, "https://fixture.example");
+    assert!((400..500).contains(&mistaken.status));
+    assert!(mistaken.header("location").is_none());
+    assert!(owner_pairing_active(&state, &pairing).unwrap());
+
+    let approved = post_claude_pairing(addr, &page, &pairing.code, "https://fixture.example");
+    assert_eq!(approved.status, 303);
+    let redirect = url::Url::parse(approved.header("location").unwrap()).unwrap();
+    let authorization_code = redirect
+        .query_pairs()
+        .find(|(name, _)| name == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    assert_eq!(redirect.origin().ascii_serialization(), "https://claude.ai");
+    assert_eq!(redirect.path(), "/api/mcp/auth_callback");
+    assert!(redirect
+        .query_pairs()
+        .any(|(name, value)| name == "state" && value == "fixture-oauth-state"));
+    let used = post_claude_pairing(addr, &page, &pairing.code, "https://fixture.example");
+    assert!((400..500).contains(&used.status));
+    assert!(used.header("location").is_none());
+    assert!(!owner_pairing_active(&state, &pairing).unwrap());
+    let closed_metadata = request(addr, "GET", REGISTRATION_METADATA, "", "");
+    assert_eq!(closed_metadata.status, 200);
+    assert!(closed_metadata
+        .json()
+        .get("registration_endpoint")
+        .is_none());
+
+    assert_eq!(
+        claude_token(addr, client_id, &authorization_code, &"x".repeat(43)).status,
+        400
+    );
+    let issued = claude_token(addr, client_id, &authorization_code, VERIFIER);
+    assert_eq!(issued.status, 200);
+    let tokens = issued.json();
+    // No rotation was requested for this registration. It is access-only.
+    assert_eq!(tokens["expires_in"], 300);
+    assert!(tokens.get("refresh_token").is_none());
+    let access_token = tokens["access_token"].as_str().unwrap();
+    assert!(!access_token.is_empty());
+    assert_eq!(
+        claude_token(addr, client_id, &authorization_code, VERIFIER).status,
+        400
+    );
+    claude_list_only(addr, access_token);
+}
+
+fn claude_refresh(addr: SocketAddr, client_id: &str, refresh: &str) -> Response {
+    request(
+        addr,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", refresh),
+            ("resource", RESOURCE),
+        ]),
+    )
+}
+
+#[test]
+fn public_claude_refresh_replay_after_restart_revokes_the_paired_family() {
+    use yesko_mcp::remote_http::{owner_arm_pairing, owner_pairing_active};
+
+    let (_tmp, root, state) = claude_workspace();
+    let (server, addr) = start_claude_pairing(&root, &state);
+    let pairing = owner_arm_pairing(&state).unwrap();
+    let registration = register_claude_with_grants(
+        addr,
+        CLAUDE_CALLBACK,
+        &["authorization_code", "refresh_token"],
+    );
+    assert_eq!(registration.status, 201);
+    let registration = registration.json();
+    assert_eq!(registration["token_endpoint_auth_method"], "none");
+    assert_eq!(
+        registration["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    let client_id = registration["client_id"].as_str().unwrap();
+    let waiting = request(addr, "GET", &claude_authorization(client_id), "", "");
+    assert_eq!(waiting.status, 200);
+    let approved = post_claude_pairing(
+        addr,
+        &read_pairing_form(&waiting),
+        &pairing.code,
+        "https://fixture.example",
+    );
+    assert_eq!(approved.status, 303);
+    let redirect = url::Url::parse(approved.header("location").unwrap()).unwrap();
+    let code = redirect
+        .query_pairs()
+        .find(|(name, _)| name == "code")
+        .unwrap()
+        .1;
+    assert!(!owner_pairing_active(&state, &pairing).unwrap());
+
+    let first = claude_token(addr, client_id, &code, VERIFIER);
+    assert_eq!(first.status, 200);
+    let first = first.json();
+    let old_refresh = first["refresh_token"].as_str().unwrap();
+    let old_access = first["access_token"].as_str().unwrap();
+    let renewed = claude_refresh(addr, client_id, old_refresh);
+    assert_eq!(renewed.status, 200);
+    let renewed = renewed.json();
+    let new_refresh = renewed["refresh_token"].as_str().unwrap();
+    let new_access = renewed["access_token"].as_str().unwrap();
+    // No token values are printed even if a comparison fails.
+    assert!(old_refresh != new_refresh && old_access != new_access);
+    claude_list_only(addr, new_access);
+
+    drop(server);
+    let (_server, addr) = start_claude_pairing(&root, &state);
+    claude_list_only(addr, new_access);
+    let replayed = claude_refresh(addr, client_id, old_refresh);
+    assert_eq!(replayed.status, 400);
+    assert_eq!(replayed.json()["error"], "invalid_grant");
+    assert_eq!(mcp(addr, old_access, None, init()).status, 401);
+    assert_eq!(mcp(addr, new_access, None, init()).status, 401);
+    let revoked = claude_refresh(addr, client_id, new_refresh);
+    assert_eq!(revoked.status, 400);
+    assert_eq!(revoked.json()["error"], "invalid_grant");
 }

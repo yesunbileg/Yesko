@@ -47,7 +47,8 @@ mod remote_oauth;
 #[path = "remote_utcp.rs"]
 mod remote_utcp;
 pub use remote_oauth::{
-    owner_decide, owner_decide_reviewed, owner_pending, OwnerRequest, WebConfig,
+    owner_arm_pairing, owner_decide, owner_decide_reviewed, owner_disarm_pairing,
+    owner_pairing_active, owner_pending, OwnerPairing, OwnerRequest, WebConfig,
 };
 pub(crate) use remote_oauth::{valid_owner_request_id, verify_owner_issuer_binding};
 
@@ -203,6 +204,10 @@ impl Gateway {
     }
     fn allowed(&self, id: &str) -> bool {
         self.allowed.contains(id)
+            || self
+                .oauth_routes
+                .as_ref()
+                .is_some_and(|r| r.browser_client_allowed(self, id))
     }
     fn handle(
         &self,
@@ -463,9 +468,15 @@ async fn request(
         let Ok(policy) = g.policy(bound) else {
             return failure(503, "policy_unavailable");
         };
-        if policy.check_peer_and_host(peer.ip(), get("host")).is_err()
-            || parts.headers.contains_key("origin")
-        {
+        let pairing_submit = parts.method.as_str() == "POST" && path == "/pairing/authorize";
+        let acceptable_origin = if pairing_submit {
+            g.oauth_routes
+                .as_ref()
+                .is_some_and(|r| r.browser_form_origin(parts.method.as_str(), path, get("origin")))
+        } else {
+            !parts.headers.contains_key("origin")
+        };
+        if policy.check_peer_and_host(peer.ip(), get("host")).is_err() || !acceptable_origin {
             return failure(403, "forbidden");
         }
         if parts.uri.path() == "/mcp" {

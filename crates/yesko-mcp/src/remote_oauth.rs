@@ -1,6 +1,5 @@
-//! Static PKCE clients; local owner approval only. No network endpoint
-//! can make a consent decision. The owner reviews the exact request in a
-//! private state directory and explicitly permits or denies its random ID.
+//! Static PKCE with local owner approval, plus explicitly armed, one-use
+//! browser pairing for the configured Claude callback.
 use super::{clock, failure, response, Gateway, HttpResponse, OAuthRequest};
 use hyper::{body::Bytes, header::HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -21,6 +20,12 @@ use yesko_auth::{
     grants::{AuthMethod, Client, Config, Error as GrantError, OAuth, Pairing},
     private_paths::{atomic_write_private, open_private_file},
     session::Capability,
+};
+
+#[path = "remote_pairing.rs"]
+mod browser_pairing;
+pub use browser_pairing::{
+    owner_arm_pairing, owner_disarm_pairing, owner_pairing_active, OwnerPairing,
 };
 
 const MAX_PENDING: usize = 16;
@@ -254,6 +259,7 @@ pub(super) struct OAuthRoutes {
     issuer_url: String,
     client_expirations: BTreeMap<String, u64>,
     pending: Mutex<Vec<Pending>>,
+    browser: browser_pairing::BrowserPairing,
     limiter: OAuthAdmission,
 }
 impl OAuthRoutes {
@@ -332,8 +338,23 @@ impl OAuthRoutes {
             issuer_url,
             client_expirations,
             pending: Mutex::new(Vec::new()),
-            limiter: OAuthAdmission::new(limit(1), limit(40), limit(40), limit(40)),
+            browser: browser_pairing::BrowserPairing::new(clients),
+            limiter: OAuthAdmission::new(limit(5), limit(40), limit(40), limit(40)),
         })
+    }
+    pub(super) fn browser_client_allowed(&self, g: &Gateway, id: &str) -> bool {
+        self.browser.approved(g, id)
+    }
+    pub(super) fn browser_form_origin(
+        &self,
+        method: &str,
+        path: &str,
+        origin: Option<&str>,
+    ) -> bool {
+        self.browser.enabled()
+            && method == "POST"
+            && path == browser_pairing::FORM_PATH
+            && origin == Some(self.issuer_url.as_str())
     }
     fn client_is_current(&self, client: &str, now: u64) -> bool {
         self.client_expirations
@@ -488,10 +509,36 @@ impl OAuthRoutes {
                 } else {
                     &["none", "client_secret_post"][..]
                 };
-                json_response(
-                    200,
-                    json!({"issuer":self.issuer_url,"authorization_endpoint":format!("{}/authorize",self.issuer_url),"token_endpoint":format!("{}/token",self.issuer_url),"revocation_endpoint":format!("{}/revoke",self.issuer_url),"response_types_supported":["code"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":methods,"revocation_endpoint_auth_methods_supported":methods,"code_challenge_methods_supported":["S256"],"scopes_supported":[g.oauth_scope],"authorization_response_iss_parameter_supported":true}),
-                )
+                let mut document = json!({"issuer":self.issuer_url,"authorization_endpoint":format!("{}/authorize",self.issuer_url),"token_endpoint":format!("{}/token",self.issuer_url),"revocation_endpoint":format!("{}/revoke",self.issuer_url),"response_types_supported":["code"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":methods,"revocation_endpoint_auth_methods_supported":methods,"code_challenge_methods_supported":["S256"],"scopes_supported":[g.oauth_scope],"authorization_response_iss_parameter_supported":true});
+                if self.browser.enabled() {
+                    document["grant_types_supported"] =
+                        json!(["authorization_code", "refresh_token"]);
+                    document["token_endpoint_auth_methods_supported"] =
+                        json!(["none", "client_secret_post"]);
+                    document["revocation_endpoint_auth_methods_supported"] =
+                        json!(["none", "client_secret_post"]);
+                }
+                if self.browser.armed(&self.dir, t) {
+                    document["registration_endpoint"] =
+                        json!(format!("{}/register", self.issuer_url));
+                }
+                json_response(200, document)
+            }
+            ("POST", "/register") if query.is_none() && self.browser.enabled() => {
+                if !self.browser.armed(&self.dir, t) {
+                    return failure(403, "registration_closed");
+                }
+                if let Some(r) = self.limit(OAuthRoute::Register) {
+                    return r;
+                }
+                self.browser
+                    .register(&self.dir, &g.oauth_scope, content_type, data, t)
+            }
+            ("POST", browser_pairing::FORM_PATH) if query.is_none() && self.browser.enabled() => {
+                if let Some(r) = self.limit(OAuthRoute::Authorize) {
+                    return r;
+                }
+                self.browser.finish(self, g, content_type, data, t)
             }
             ("GET", "/authorize") if data.is_empty() => {
                 if let Some(r) = self.limit(OAuthRoute::Authorize) {
@@ -527,14 +574,25 @@ impl OAuthRoutes {
                 ) else {
                     return failure(400, "invalid_request");
                 };
-                if !g.allowed(client)
-                    || !self.client_is_current(client, t)
+                if !self.client_is_current(client, t)
                     || state.len() > 512
                     || challenge.len() != 43
                     || !challenge
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 {
+                    return failure(400, "invalid_request");
+                }
+                let q = AuthQuery {
+                    client: client.into(),
+                    redirect: redirect.into(),
+                    state: state.into(),
+                    challenge: challenge.into(),
+                };
+                if !g.allowed.contains(client) && browser_pairing::is_browser_client_id(client) {
+                    return self.browser.begin(self, g, q, t);
+                }
+                if !g.allowed.contains(client) {
                     return failure(400, "invalid_request");
                 }
                 // Never redirect a malformed or unregistered request.
@@ -547,16 +605,7 @@ impl OAuthRoutes {
                 if !valid {
                     return failure(400, "invalid_request");
                 }
-                self.approve(
-                    g,
-                    AuthQuery {
-                        client: client.into(),
-                        redirect: redirect.into(),
-                        state: state.into(),
-                        challenge: challenge.into(),
-                    },
-                    t,
-                )
+                self.approve(g, q, t)
             }
             ("POST", "/token") | ("POST", "/revoke") if query.is_none() => {
                 if let Some(r) = self.limit(if path == "/token" {
@@ -601,6 +650,42 @@ impl OAuthRoutes {
                         Err(e) => oauth_error(e),
                     };
                 }
+                let refresh_enabled = !g.allowed.contains(client)
+                    && o.get_client(client)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| browser_pairing::supports_refresh(&c));
+                if field(&f, "grant_type") == Some("refresh_token") && refresh_enabled {
+                    if !only(
+                        &f,
+                        &[
+                            "grant_type",
+                            "client_id",
+                            "client_secret",
+                            "refresh_token",
+                            "scope",
+                            "resource",
+                        ],
+                    ) || field(&f, "scope").is_some_and(|scope| scope != g.oauth_scope)
+                        || field(&f, "resource").is_some_and(|resource| resource != g.resource)
+                    {
+                        return failure(400, "invalid_request");
+                    }
+                    let Some(token) = field(&f, "refresh_token") else {
+                        return failure(400, "invalid_request");
+                    };
+                    return match o.exchange_refresh_rotating(
+                        client,
+                        secret,
+                        token,
+                        &[&g.oauth_scope],
+                        Some(&g.resource),
+                        t,
+                    ) {
+                        Ok(v) => refresh_response(v),
+                        Err(e) => oauth_error(e),
+                    };
+                }
                 if field(&f, "grant_type") != Some("authorization_code") {
                     return failure(400, "unsupported_grant_type");
                 }
@@ -626,6 +711,20 @@ impl OAuthRoutes {
                 ) else {
                     return failure(400, "invalid_request");
                 };
+                if refresh_enabled {
+                    return match o.exchange_code(
+                        client,
+                        secret,
+                        code,
+                        verifier,
+                        redirect,
+                        Some(&g.resource),
+                        t,
+                    ) {
+                        Ok(v) => refresh_response(v),
+                        Err(e) => oauth_error(e),
+                    };
+                }
                 match o.exchange_code_access_only(
                     client,
                     secret,
@@ -678,6 +777,15 @@ fn harden(mut r: HttpResponse) -> HttpResponse {
 }
 fn json_response(status: u16, v: Value) -> HttpResponse {
     harden(response(status, Bytes::from(v.to_string())))
+}
+fn refresh_response(v: yesko_auth::grants::Tokens) -> HttpResponse {
+    json_response(
+        200,
+        json!({
+            "access_token": v.access_token, "refresh_token": v.refresh_token,
+            "token_type": v.token_type, "expires_in": v.expires_in, "scope": v.scope
+        }),
+    )
 }
 fn pending_page(id: &str) -> HttpResponse {
     let html=format!("<!doctype html><meta charset=utf-8><title>Yesko owner consent</title><h1>Local owner approval required</h1><p>Request ID: <code>{id}</code></p><p>The local owner must review and approve or deny this request using yesko-web pending / decide. Reload this page after the decision.</p>");

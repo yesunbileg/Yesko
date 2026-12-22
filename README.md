@@ -59,10 +59,13 @@ continue to work as before.
   `Ctrl+C`: quit without stopping other services.
 - `C`: the installed Web endpoint and live OAuth owner requests. Use `Tab`
   to select an exact visible request, `A` to approve or `D` to deny, and `U`
-  to explicitly copy the public URL. The legacy donor's pairing code is not
-  an OAuth credential; Yesko sends the client through its existing approved
-  PKCE flow. No pairing proof, token, or grant secret is printed or copied.
-  A non-managed `--web-state-dir` is a read-only count view only.
+  to explicitly copy the public URL. On the managed connection card, press
+  `P` to create a one-use Claude pairing code. Add the public URL in Claude,
+  choose Connect, and enter the code only on the Yesko consent page. The code
+  is visible in this terminal only, expires within ten minutes, and is never
+  copied with `U`. While visible, press `P` again to cancel it. Leaving the
+  card hides it; a new `P` replaces the old code. A non-managed
+  `--web-state-dir` is a read-only count view only.
 - `R`: restart the verified, owner-managed `yesko-native.service` engine; a new
   process identity and owner Local MCP handshake must succeed. An unattached
   dashboard never restarts unrelated services. Managed Local/Web tool dispatch

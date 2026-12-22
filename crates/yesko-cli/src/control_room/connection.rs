@@ -1,11 +1,14 @@
-//! Native owner-only connection view. Never starts a tunnel or issues a code.
+//! Native owner-only connection view. Never starts or changes a tunnel.
 use std::{
     env, io,
     path::{Path, PathBuf},
 };
 use yesko_mcp::{
     daemon::{owner_web_config, OwnerWebConfig},
-    remote_http::{owner_decide_reviewed, owner_pending, OwnerRequest},
+    remote_http::{
+        owner_arm_pairing, owner_decide_reviewed, owner_disarm_pairing, owner_pairing_active,
+        owner_pending, OwnerPairing, OwnerRequest,
+    },
 };
 
 const MANAGED_CONFIG: &str = ".local/state/yesko/.yesko-web-private/yeskod-config.json";
@@ -34,6 +37,28 @@ impl Connection {
         &self.pending
     }
 
+    pub(super) fn arm_pairing(&self) -> io::Result<OwnerPairing> {
+        self.verify_unchanged()?;
+        owner_arm_pairing(&self.config.state_dir)
+    }
+
+    pub(super) fn disarm_pairing(&self, pairing: &OwnerPairing) -> io::Result<()> {
+        self.verify_unchanged()?;
+        owner_disarm_pairing(&self.config.state_dir, pairing)
+    }
+
+    pub(super) fn pairing_active(&self, pairing: &OwnerPairing) -> bool {
+        self.verify_unchanged().is_ok()
+            && owner_pairing_active(&self.config.state_dir, pairing).unwrap_or(false)
+    }
+
+    fn verify_unchanged(&self) -> io::Result<()> {
+        if owner_web_config(&self.config_path)? != self.config {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     /// Called only for an explicit A/D selection by the terminal owner.
     /// The exact old summary is checked again under the consent lock.
     pub(super) fn decide(&self, exact_id: &str, allow: bool) -> io::Result<()> {
@@ -42,9 +67,7 @@ impl Connection {
             .iter()
             .find(|req| req.id == exact_id)
             .ok_or_else(changed)?;
-        if owner_web_config(&self.config_path)? != self.config {
-            return Err(changed());
-        }
+        self.verify_unchanged()?;
         owner_decide_reviewed(&self.config.state_dir, reviewed, allow)
     }
 }

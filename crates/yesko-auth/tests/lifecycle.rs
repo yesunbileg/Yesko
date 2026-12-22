@@ -268,3 +268,128 @@ fn pairing_is_private_single_use_and_expires() {
     p.disarm().unwrap();
     assert!(!p.active(100).unwrap());
 }
+
+#[test]
+fn public_refresh_rotates_and_durable_replay_revokes_only_its_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issuer.json");
+    let mut owner = OAuth::open(config(), Some(path.clone()), vec![], 100).unwrap();
+    let mut public = client("paired-public");
+    public.client_secret = None;
+    public.token_endpoint_auth_method = AuthMethod::None;
+    owner.register(public, 100).unwrap();
+    owner.register(client("independent"), 100).unwrap();
+    let other = login(&mut owner, "independent", 100);
+    let auth = owner
+        .authorize(
+            "paired-public",
+            REDIRECT,
+            CHALLENGE,
+            Some(RESOURCE),
+            &[],
+            100,
+            |_| true,
+        )
+        .unwrap();
+    let first = owner
+        .exchange_code(
+            "paired-public",
+            None,
+            &auth,
+            VERIFIER,
+            REDIRECT,
+            Some(RESOURCE),
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        owner
+            .exchange_refresh_rotating(
+                "paired-public",
+                None,
+                &first.refresh_token,
+                &[],
+                Some("https://wrong.example/mcp"),
+                101,
+            )
+            .err(),
+        Some(Error::InvalidGrant)
+    );
+    let next = owner
+        .exchange_refresh_rotating(
+            "paired-public",
+            None,
+            &first.refresh_token,
+            &["yesko:tools"],
+            Some(RESOURCE),
+            101,
+        )
+        .unwrap();
+    assert_ne!(first.refresh_token, next.refresh_token);
+    assert_ne!(first.access_token, next.access_token);
+    let raw = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["version"],
+        2
+    );
+    for secret in [
+        &first.refresh_token,
+        &next.refresh_token,
+        &first.access_token,
+        &next.access_token,
+    ] {
+        assert!(!raw.contains(secret.as_str()));
+    }
+    drop(owner);
+    let mut owner = OAuth::open(config(), Some(path), vec![], 102).unwrap();
+    assert!(owner.verify_access(&next.access_token, 102).is_ok());
+    assert_eq!(
+        owner
+            .exchange_refresh_rotating(
+                "independent",
+                Some("synthetic-independent"),
+                &first.refresh_token,
+                &[],
+                Some(RESOURCE),
+                102,
+            )
+            .err(),
+        Some(Error::InvalidGrant)
+    );
+    assert!(owner.verify_access(&next.access_token, 102).is_ok());
+    assert_eq!(
+        owner
+            .exchange_refresh_rotating(
+                "paired-public",
+                None,
+                &first.refresh_token,
+                &[],
+                Some(RESOURCE),
+                102,
+            )
+            .err(),
+        Some(Error::InvalidGrant)
+    );
+    assert_eq!(
+        owner.verify_access(&next.access_token, 102).err(),
+        Some(Error::InvalidToken)
+    );
+    assert_eq!(
+        owner.verify_access(&first.access_token, 102).err(),
+        Some(Error::InvalidToken)
+    );
+    assert_eq!(
+        owner
+            .exchange_refresh_rotating(
+                "paired-public",
+                None,
+                &next.refresh_token,
+                &[],
+                Some(RESOURCE),
+                102,
+            )
+            .err(),
+        Some(Error::InvalidGrant)
+    );
+    assert!(owner.verify_access(&other.access_token, 102).is_ok());
+}

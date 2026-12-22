@@ -4,7 +4,9 @@ use super::{
     tunnel,
 };
 use crate::{
-    terminal::{dispatch_input, render, Decoder, Frame, Input, Tone},
+    terminal::{
+        dispatch_input, render, Decoder, Frame, Input, PairingSlot, Tone, PAIRING_CODE_LEN,
+    },
     tui::{Effect, Page, State},
 };
 use serde_json::{json, Value};
@@ -17,7 +19,10 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use yesko_mcp::{remote_http::owner_pending, server::local_tool_ids};
+use yesko_mcp::{
+    remote_http::{owner_pending, OwnerPairing},
+    server::local_tool_ids,
+};
 
 const INPUT: libc::c_int = libc::STDIN_FILENO;
 const OUTPUT: libc::c_int = libc::STDOUT_FILENO;
@@ -32,6 +37,7 @@ struct Terminal<W: Write> {
     original: libc::termios,
     color: bool,
     mouse: bool,
+    sensitive: bool,
 }
 
 impl<W: Write> Terminal<W> {
@@ -55,6 +61,7 @@ impl<W: Write> Terminal<W> {
             original,
             color,
             mouse: false,
+            sensitive: false,
         };
         // From here on Drop restores the mode even if the writer refuses output.
         terminal.writer.write_all(ENTER)?;
@@ -62,7 +69,7 @@ impl<W: Write> Terminal<W> {
         Ok(terminal)
     }
 
-    fn draw(&mut self, frame: &Frame) -> io::Result<()> {
+    fn draw(&mut self, frame: &Frame, pairing_code: Option<&str>) -> io::Result<()> {
         let requested_mouse = !frame.hits.is_empty();
         let mut out = Vec::with_capacity(4096);
         if requested_mouse != self.mouse {
@@ -96,8 +103,42 @@ impl<W: Write> Terminal<W> {
         }
         out.extend_from_slice(b"\x1b[J");
         self.writer.write_all(&out)?;
+        self.sensitive = false;
+        if let (Some(slot), Some(code)) = (
+            frame.pairing_slot,
+            pairing_code.filter(|c| valid_pairing_code(c)),
+        ) {
+            // The secret is never in the JSON snapshot, a debug-renderable
+            // frame, the general draw buffer, argv, or a clipboard.
+            self.sensitive = true;
+            write_pairing_code(&mut self.writer, slot, code, self.color)?;
+        }
         self.writer.flush()
     }
+}
+
+fn valid_pairing_code(code: &str) -> bool {
+    code.len() == PAIRING_CODE_LEN
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn write_pairing_code(
+    writer: &mut impl Write,
+    slot: PairingSlot,
+    code: &str,
+    color: bool,
+) -> io::Result<()> {
+    write!(writer, "\x1b[{};{}H", slot.y, slot.x)?;
+    if color {
+        writer.write_all(tone_color(Tone::Pale))?;
+    }
+    writer.write_all(code.as_bytes())?;
+    if color {
+        writer.write_all(b"\x1b[0m")?;
+    }
+    Ok(())
 }
 
 fn tone_color(tone: Tone) -> &'static [u8] {
@@ -120,6 +161,9 @@ impl<W: Write> Drop for Terminal<W> {
     fn drop(&mut self) {
         // SAFETY: original was saved from stdin. Restore it even on write failure.
         unsafe { libc::tcsetattr(INPUT, libc::TCSAFLUSH, &self.original) };
+        if self.sensitive {
+            let _ = self.writer.write_all(b"\x1b[H\x1b[2J");
+        }
         let _ = self.writer.write_all(LEAVE);
         let _ = self.writer.flush();
     }
@@ -242,7 +286,12 @@ fn consume_painted_approval(
 
 #[cfg(test)]
 mod approval_input_tests {
-    use super::consume_painted_approval;
+    use super::{
+        consume_painted_approval, dispatch_input, render, valid_pairing_code, write_pairing_code,
+        Effect, Input, State,
+    };
+    use serde_json::json;
+
     #[test]
     fn only_the_painted_request_and_generation_can_be_decided_once() {
         let mut receipt = Some(("request-a".into(), 4));
@@ -253,6 +302,51 @@ mod approval_input_tests {
         receipt = Some(("request-a".into(), 4));
         assert!(consume_painted_approval(&mut receipt, "request-a", 4));
         assert!(!consume_painted_approval(&mut receipt, "request-a", 4));
+    }
+
+    #[test]
+    fn pairing_slot_is_safe_and_matches_terminal_coordinates() {
+        let mut state = State::default();
+        let Effect::RefreshConnection(id) = state.key('c') else {
+            panic!("opening C must refresh connection")
+        };
+        state.connection_finished(id, true);
+        let snapshot = json!({
+            "webUrl": "https://owner.example.ts.net/mcp",
+            "canPairWeb": true,
+            "pairingExpiresInSeconds": 540
+        });
+        let code = "00112233445566778899aabbccddeeff";
+        assert!(valid_pairing_code(code));
+        assert!(!valid_pairing_code("\x1b[20;20H778899aabbccddeeff001122"));
+        for (width, height) in [(118, 28), (80, 24), (54, 20)] {
+            let frame = render(&state, &snapshot, width, height);
+            let slot = frame.pairing_slot.expect("reserved code slot");
+            let row = &frame.rows[slot.y - 1];
+            assert!(row
+                .chars()
+                .take(slot.x - 1)
+                .collect::<String>()
+                .ends_with("Code: "));
+            assert_eq!(
+                row.chars()
+                    .skip(slot.x - 1)
+                    .take(code.len())
+                    .collect::<String>(),
+                " ".repeat(code.len()),
+            );
+            assert!(!format!("{frame:?}").contains(code));
+            let mut typed = Vec::new();
+            write_pairing_code(&mut typed, slot, code, false).unwrap();
+            assert_eq!(
+                typed,
+                format!("\x1b[{};{}H{code}", slot.y, slot.x).as_bytes()
+            );
+            assert_eq!(
+                dispatch_input(&mut state, &frame, Input::Key('p')),
+                Effect::TogglePairing(id),
+            );
+        }
     }
 }
 
@@ -268,6 +362,8 @@ struct App<'a> {
     connection: Option<Connection>,
     approval_index: Option<usize>,
     painted_approval: Option<(String, u64)>,
+    pairing: Option<OwnerPairing>,
+    painted_pairing: Option<u64>,
     notice_until: Option<Instant>,
     engine_job: Option<Receiver<EngineEvent>>,
     next_probe: Instant,
@@ -298,6 +394,8 @@ impl<'a> App<'a> {
             connection: None,
             approval_index: None,
             painted_approval: None,
+            pairing: None,
+            painted_pairing: None,
             notice_until: None,
             engine_job: None,
             next_probe: Instant::now(),
@@ -312,6 +410,7 @@ impl<'a> App<'a> {
 
     fn refresh_web(&mut self) {
         self.painted_approval = None;
+        self.painted_pairing = None;
         let selected = self
             .approval_index
             .and_then(|index| {
@@ -325,11 +424,13 @@ impl<'a> App<'a> {
         self.snapshot["approvalRows"] = json!([]);
         self.snapshot["canResolveApprovals"] = json!(false);
         self.snapshot["canCopyWebUrl"] = json!(false);
+        self.snapshot["canPairWeb"] = json!(false);
         self.snapshot["webApprovalNote"] = Value::Null;
         if let Some(dir) = self.web_state {
             // Legacy explicit state view remains count-only. Only the verified
             // installed config may authorize mutations of the living issuer.
             self.connection = None;
+            self.clear_pairing();
             if let Ok(requests) = owner_pending(dir) {
                 self.snapshot["pendingApprovals"] = json!(requests.len());
             }
@@ -345,11 +446,27 @@ impl<'a> App<'a> {
         } else {
             self.approval_index = None;
         }
+        if self.pairing.as_ref().is_some_and(|pairing| {
+            !self
+                .connection
+                .as_ref()
+                .is_some_and(|view| view.pairing_active(pairing))
+        }) {
+            self.clear_pairing();
+        }
         self.render_connection_fields();
+    }
+
+    fn web_mutations_ready(&self) -> bool {
+        self.engine_attached
+            && self.snapshot["webListening"] == true
+            && !self.restarting
+            && !self.restart_queued
     }
 
     fn render_connection_fields(&mut self) {
         self.painted_approval = None;
+        self.painted_pairing = None;
         if let Some(view) = &self.connection {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -365,14 +482,57 @@ impl<'a> App<'a> {
                        "expiresInSeconds":request.expires_at.saturating_sub(now)}))
                 .collect::<Vec<_>>());
             self.snapshot["approvalIndex"] = json!(self.approval_index);
-            self.snapshot["canResolveApprovals"] = json!(
-                self.engine_attached
-                    && self.snapshot["webListening"] == true
-                    && self.approval_index.is_some()
-                    && !self.restarting
-                    && !self.restart_queued
-            );
+            self.snapshot["canResolveApprovals"] =
+                json!(self.web_mutations_ready() && self.approval_index.is_some());
+            self.snapshot["canPairWeb"] = json!(self.web_mutations_ready());
             self.snapshot["canCopyWebUrl"] = json!(Path::new("/usr/bin/wl-copy").is_file());
+        }
+    }
+
+    fn clear_pairing(&mut self) {
+        self.pairing = None;
+        self.painted_pairing = None;
+        self.snapshot["pairingExpiresInSeconds"] = Value::Null;
+    }
+
+    fn pairing_code(&self) -> Option<&str> {
+        let pairing = self.pairing.as_ref()?;
+        (self.state.page() == Page::Connection
+            && self.web_mutations_ready()
+            && pairing_expiry(pairing.expires_at).is_some())
+        .then_some(pairing.code.as_str())
+    }
+
+    fn toggle_pairing(&mut self, generation: u64) {
+        // A second key event in the same paste/read burst cannot toggle a
+        // newly armed/cancelled code from the previous painted frame.
+        if self.painted_pairing.take() != Some(generation)
+            || !self.web_mutations_ready()
+            || self.snapshot["canPairWeb"] != true
+        {
+            return;
+        }
+        let Some(view) = &self.connection else {
+            return;
+        };
+        if let Some(pairing) = &self.pairing {
+            if view.disarm_pairing(pairing).is_ok() {
+                self.clear_pairing();
+                self.notice("Pairing code cancelled.");
+            } else {
+                self.notice("Could not cancel the code; it still expires automatically.");
+            }
+        } else {
+            match view.arm_pairing() {
+                Ok(pairing)
+                    if valid_pairing_code(&pairing.code)
+                        && pairing_expiry(pairing.expires_at).is_some() =>
+                {
+                    self.pairing = Some(pairing);
+                    self.notice("Enter this code only on the Yesko consent page.");
+                }
+                _ => self.notice("Pairing unavailable for the verified Web configuration."),
+            }
         }
     }
 
@@ -471,6 +631,7 @@ impl<'a> App<'a> {
             "engineUptimeSeconds",
             "toolCalls",
             "events",
+            "canPairWeb",
         ] {
             self.snapshot[key] = Value::Null;
         }
@@ -570,6 +731,7 @@ impl<'a> App<'a> {
                         }
                     }
                     EngineEvent::Probe(Err(_)) => {
+                        self.clear_pairing();
                         self.managed_daemon = None;
                         self.restart_selected = None;
                         if self.restart_queued {
@@ -584,6 +746,7 @@ impl<'a> App<'a> {
                         self.clear_activity();
                     }
                     EngineEvent::Restart(result) => {
+                        self.clear_pairing();
                         self.managed_daemon = None;
                         self.restart_selected = None;
                         self.restarting = false;
@@ -606,6 +769,7 @@ impl<'a> App<'a> {
                 true
             }
             Some(Err(TryRecvError::Disconnected)) => {
+                self.clear_pairing();
                 self.engine_job = None;
                 self.managed_daemon = None;
                 self.restart_selected = None;
@@ -635,10 +799,13 @@ impl<'a> App<'a> {
         let effect = dispatch_input(&mut self.state, frame, input);
         if self.state.page() != Page::Connection {
             self.painted_approval = None;
+            self.clear_pairing();
         }
         match effect {
             Effect::RestartEngine => {
                 self.painted_approval = None;
+                self.clear_pairing();
+                self.snapshot["canPairWeb"] = json!(false);
                 self.snapshot["canResolveApprovals"] = json!(false);
                 if self.restarting || self.restart_queued {
                     self.notice("Restart already in progress.");
@@ -680,6 +847,9 @@ impl<'a> App<'a> {
                 }
             }
             Effect::CopyUrl(_id) => self.copy_web_url(),
+            Effect::TogglePairing(id) if matches!(input, Input::Key('p' | 'P')) => {
+                self.toggle_pairing(id)
+            }
             Effect::ApproveConnection(id)
                 if frame.approval_actions_visible() && matches!(input, Input::Key('a' | 'A')) =>
             {
@@ -707,8 +877,21 @@ impl<'a> App<'a> {
             self.snapshot["notice"] = Value::Null;
         }
         self.snapshot["uptimeSeconds"] = json!(self.dashboard_started.elapsed().as_secs());
+        let expiry = self
+            .pairing
+            .as_ref()
+            .and_then(|code| pairing_expiry(code.expires_at));
+        if self.pairing.is_some() && expiry.is_none() {
+            self.clear_pairing();
+        }
+        self.snapshot["pairingExpiresInSeconds"] = json!(expiry);
         let (width, height) = screen_size();
         let frame = render(&self.state, &self.snapshot, width, height);
+        self.painted_pairing = if frame.pairing_actions_visible() {
+            self.state.connection_generation()
+        } else {
+            None
+        };
         self.painted_approval = if frame.approval_actions_visible() {
             self.state.connection_generation().and_then(|generation| {
                 self.approval_index.and_then(|index| {
@@ -724,6 +907,12 @@ impl<'a> App<'a> {
         };
         frame
     }
+}
+
+fn pairing_expiry(expires_at: u64) -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let remaining = expires_at.checked_sub(now)?;
+    (1..=600).contains(&remaining).then_some(remaining)
 }
 
 pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
@@ -763,7 +952,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
         }
         if tick || dirty {
             frame = app.render();
-            terminal.draw(&frame)?;
+            terminal.draw(&frame, app.pairing_code())?;
             dirty = false;
         }
         let deadline = escape_at.map_or(next_tick, |at| next_tick.min(at));
@@ -797,6 +986,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
                 return Ok(());
             }
             app.painted_approval = None;
+            app.painted_pairing = None;
             dirty = true;
         }
         let inputs = if fds[0].revents & libc::POLLIN != 0 {

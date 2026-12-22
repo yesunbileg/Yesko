@@ -21,6 +21,7 @@ pub enum Effect {
     StopTunnel,
     RefreshConnection(u64),
     CopyUrl(u64),
+    TogglePairing(u64),
     NextApproval,
     ApproveConnection(u64),
     DenyConnection(u64),
@@ -126,6 +127,9 @@ impl State {
             '4' if self.page == Page::Home => self.open(Page::Tools),
             'u' if self.page == Page::Connection && self.available => {
                 Effect::CopyUrl(self.generation)
+            }
+            'p' if self.page == Page::Connection && self.available => {
+                Effect::TogglePairing(self.generation)
             }
             'a' if self.page == Page::Connection && self.available => {
                 Effect::ApproveConnection(self.generation)

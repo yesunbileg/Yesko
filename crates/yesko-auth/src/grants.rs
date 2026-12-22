@@ -20,6 +20,10 @@ const CLIENT_LIMIT: usize = 32;
 const CODE_LIMIT: usize = 64;
 const REFRESH_LIMIT: usize = 64;
 const ACCESS_LIMIT: usize = 256;
+// Enough for 30 days of 5-minute refreshes for three simultaneous typical
+// families. Exhaustion rejects renewal rather than forgetting older replay evidence.
+const REPLAY_LIMIT: usize = 32768;
+const ISSUER_STORE_LIMIT: usize = 12 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -228,6 +232,8 @@ struct Disk {
     clients: Vec<(String, Client)>,
     access: Vec<(String, Grant)>,
     refresh: Vec<(String, Grant)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refresh_used: Vec<(String, Grant)>,
 }
 #[derive(Serialize)]
 pub struct Tokens {
@@ -253,10 +259,12 @@ pub struct OAuth {
     config: Config,
     path: Option<PathBuf>,
     failed: bool,
+    disk_version: u32,
     clients: BTreeMap<String, Client>,
     codes: BTreeMap<String, Code>,
     access: BTreeMap<String, Grant>,
     refresh: BTreeMap<String, Grant>,
+    refresh_used: BTreeMap<String, Grant>,
 }
 fn unique<T>(v: Vec<(String, T)>, limit: usize) -> Result<BTreeMap<String, T>> {
     let len = v.len();
@@ -280,27 +288,41 @@ impl OAuth {
             config,
             path,
             failed: false,
+            disk_version: 1,
             clients: BTreeMap::new(),
             codes: BTreeMap::new(),
             access: BTreeMap::new(),
             refresh: BTreeMap::new(),
+            refresh_used: BTreeMap::new(),
         };
         if let Some(p) = &o.path {
             store::prepare(p)?;
-            if let Some(d) = store::load::<Disk>(p, 1024 * 1024)? {
-                if d.version != 1 || d.resource != o.config.resource || d.scope != o.config.scope {
+            if let Some(d) = store::load::<Disk>(p, ISSUER_STORE_LIMIT)? {
+                if !matches!(d.version, 1 | 2)
+                    || (d.version == 1 && !d.refresh_used.is_empty())
+                    || d.resource != o.config.resource
+                    || d.scope != o.config.scope
+                {
                     return Err(Error::Storage);
                 }
+                o.disk_version = d.version;
                 o.clients = unique(d.clients, CLIENT_LIMIT)?;
                 o.access = unique(d.access, ACCESS_LIMIT)?;
                 o.refresh = unique(d.refresh, REFRESH_LIMIT)?;
+                o.refresh_used = unique(d.refresh_used, REPLAY_LIMIT)?;
+                if o.refresh_used
+                    .keys()
+                    .any(|k| o.refresh.contains_key(k) || o.access.contains_key(k))
+                {
+                    return Err(Error::Storage);
+                }
                 if o.clients
                     .iter()
                     .any(|(id, c)| id != &c.client_id || !c.valid(&o.config))
                 {
                     return Err(Error::Storage);
                 }
-                for m in [&o.access, &o.refresh] {
+                for m in [&o.access, &o.refresh, &o.refresh_used] {
                     if m.iter().any(|(k, g)| {
                         !hex_shape(k, 64)
                             || !o.clients.contains_key(&g.client_id)
@@ -312,7 +334,12 @@ impl OAuth {
                 }
                 // Each family must belong to only one client, even in imported snapshots.
                 let mut families = BTreeMap::new();
-                for g in o.access.values().chain(o.refresh.values()) {
+                for g in o
+                    .access
+                    .values()
+                    .chain(o.refresh.values())
+                    .chain(o.refresh_used.values())
+                {
                     if families
                         .insert(&g.family, &g.client_id)
                         .is_some_and(|id| id != &g.client_id)
@@ -340,14 +367,15 @@ impl OAuth {
         self.check()?;
         if let Some(p) = &self.path {
             let d = Disk {
-                version: 1,
+                version: self.disk_version,
                 resource: self.config.resource.clone(),
                 scope: self.config.scope.clone(),
                 clients: self.clients.clone().into_iter().collect(),
                 access: self.access.clone().into_iter().collect(),
                 refresh: self.refresh.clone().into_iter().collect(),
+                refresh_used: self.refresh_used.clone().into_iter().collect(),
             };
-            if store::save(p, &d, 1024 * 1024).is_err() {
+            if store::save(p, &d, ISSUER_STORE_LIMIT).is_err() {
                 self.failed = true;
                 return Err(Error::Storage);
             }
@@ -359,6 +387,7 @@ impl OAuth {
         self.codes.retain(|_, c| c.expires_at > now);
         self.access.retain(|_, g| g.expires_at > now as f64);
         self.refresh.retain(|_, g| g.expires_at > now as f64);
+        self.refresh_used.retain(|_, g| g.expires_at > now as f64);
         Ok(())
     }
     fn insert_client(&mut self, c: Client) -> Result<()> {
@@ -518,13 +547,18 @@ impl OAuth {
         let rk = digest(&rt);
         let ak = digest(&at);
         if (issue_refresh
-            && (rk == ak || self.refresh.contains_key(&rk) || self.access.contains_key(&rk)))
+            && (rk == ak
+                || self.refresh.contains_key(&rk)
+                || self.access.contains_key(&rk)
+                || self.refresh_used.contains_key(&rk)))
             || self.access.contains_key(&ak)
             || self.refresh.contains_key(&ak)
+            || self.refresh_used.contains_key(&ak)
             || self
                 .access
                 .values()
                 .chain(self.refresh.values())
+                .chain(self.refresh_used.values())
                 .any(|g| g.family == family)
         {
             return Err(Error::Entropy);
@@ -581,7 +615,10 @@ impl OAuth {
         }
         let at = random()?;
         let ak = digest(&at);
-        if self.access.contains_key(&ak) || self.refresh.contains_key(&ak) {
+        if self.access.contains_key(&ak)
+            || self.refresh.contains_key(&ak)
+            || self.refresh_used.contains_key(&ak)
+        {
             return Err(Error::Entropy);
         }
         g.expires_at = now.checked_add(REFRESH_TTL).ok_or(Error::InvalidGrant)? as f64;
@@ -594,6 +631,94 @@ impl OAuth {
         self.persist()?;
         Ok(self.tokens(at, token.into()))
     }
+    /// Rotate an explicitly enabled client's refresh token. A used-token
+    /// tombstone is durable for its family lifetime and replay revokes the
+    /// family. Do not use the legacy nonrotating API for these clients.
+    pub fn exchange_refresh_rotating(
+        &mut self,
+        id: &str,
+        secret: Option<&str>,
+        token: &str,
+        scopes: &[&str],
+        resource: Option<&str>,
+        now: u64,
+    ) -> Result<Tokens> {
+        self.prune(now)?;
+        self.authenticate(id, secret)?;
+        if !token_shape(token)
+            || !self.config.valid_resource(resource)
+            || !self
+                .clients
+                .get(id)
+                .is_some_and(|c| c.grant_types.iter().any(|g| g == "refresh_token"))
+        {
+            return Err(Error::InvalidGrant);
+        }
+        if !self.config.valid_scope(scopes) {
+            return Err(Error::InvalidScope);
+        }
+        let key = digest(token);
+        if let Some(family) = self
+            .refresh_used
+            .get(&key)
+            .filter(|g| g.client_id == id)
+            .map(|g| g.family.clone())
+        {
+            self.drop_family(&family);
+            self.persist()?;
+            return Err(Error::InvalidGrant);
+        }
+        let grant = self
+            .refresh
+            .get(&key)
+            .filter(|g| g.client_id == id)
+            .cloned()
+            .ok_or(Error::InvalidGrant)?;
+        if self.refresh_used.len() >= REPLAY_LIMIT || self.access.len() >= ACCESS_LIMIT {
+            return Err(Error::InvalidGrant);
+        }
+        let access = random()?;
+        let refresh = random()?;
+        let ak = digest(&access);
+        let rk = digest(&refresh);
+        if ak == rk
+            || [&ak, &rk].iter().any(|k| {
+                self.access.contains_key(*k)
+                    || self.refresh.contains_key(*k)
+                    || self.refresh_used.contains_key(*k)
+            })
+        {
+            return Err(Error::Entropy);
+        }
+        // Keep the original family's fixed expiry; rotation does not extend it.
+        let access_expiry = now
+            .checked_add(ACCESS_TTL)
+            .ok_or(Error::InvalidGrant)?
+            .min(grant.expires_at as u64);
+        self.refresh.remove(&key);
+        // A v1 executable must fail closed rather than drop used-token evidence.
+        self.disk_version = 2;
+        self.refresh_used.insert(key, grant.clone());
+        self.refresh.insert(rk, grant.clone());
+        self.access.insert(
+            ak,
+            Grant {
+                expires_at: access_expiry as f64,
+                ..grant
+            },
+        );
+        self.persist()?;
+        let mut tokens = self.tokens(access, refresh);
+        tokens.expires_in = access_expiry - now;
+        Ok(tokens)
+    }
+
+    fn drop_family(&mut self, family: &str) {
+        self.access.retain(|_, g| g.family != family);
+        self.refresh.retain(|_, g| g.family != family);
+        self.refresh_used.retain(|_, g| g.family != family);
+    }
+
     pub fn verify_access(&mut self, token: &str, now: u64) -> Result<Access> {
         self.prune(now)?;
         let a = self.access.get(&digest(token)).ok_or(Error::InvalidToken)?;
@@ -611,13 +736,13 @@ impl OAuth {
             .refresh
             .get(&key)
             .or_else(|| self.access.get(&key))
+            .or_else(|| self.refresh_used.get(&key))
             .filter(|g| g.client_id == id)
         else {
             return Ok(());
         };
         let family = g.family.clone();
-        self.access.retain(|_, g| g.family != family);
-        self.refresh.retain(|_, g| g.family != family);
+        self.drop_family(&family);
         self.persist()
     }
 }
@@ -633,7 +758,13 @@ struct PairRecord {
 }
 impl Pairing {
     pub fn open(dir: PathBuf) -> Result<Self> {
-        let path = dir.join("pairing.json");
+        Self::open_file(dir.join("pairing.json"))
+    }
+    /// Keep browser-visible owner codes independent of internal A/D proofs.
+    pub fn open_browser(dir: PathBuf) -> Result<Self> {
+        Self::open_file(dir.join("web-browser-pairing.json"))
+    }
+    fn open_file(path: PathBuf) -> Result<Self> {
         store::prepare(&path)?;
         Ok(Self { path })
     }

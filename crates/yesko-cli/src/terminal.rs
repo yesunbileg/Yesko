@@ -145,8 +145,18 @@ pub struct Frame {
     pub rows: Vec<String>,
     pub(crate) styles: Vec<Vec<Span>>,
     approval_actions_visible: bool,
+    pairing_actions_visible: bool,
+    pub(crate) pairing_slot: Option<PairingSlot>,
     pub hits: Vec<Hit>,
     generation: Option<u64>,
+}
+pub(crate) const PAIRING_CODE_LEN: usize = 32;
+
+/// One-based terminal coordinates. Never carries the actual code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PairingSlot {
+    pub x: usize,
+    pub y: usize,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
@@ -198,10 +208,20 @@ impl Frame {
     pub fn approval_actions_visible(&self) -> bool {
         self.approval_actions_visible
     }
+
+    pub(crate) fn pairing_actions_visible(&self) -> bool {
+        self.pairing_actions_visible
+    }
 }
 
 pub fn dispatch_input(state: &mut State, frame: &Frame, input: Input) -> Effect {
     match input {
+        Input::Key('p' | 'P')
+            if !frame.pairing_actions_visible
+                || frame.generation != state.connection_generation() =>
+        {
+            Effect::None
+        }
         Input::Key(key) => state.key(key),
         Input::Click { x, y }
             if state.page() == Page::Connection
@@ -210,7 +230,7 @@ pub fn dispatch_input(state: &mut State, frame: &Frame, input: Input) -> Effect 
             frame
                 .hits
                 .iter()
-                .find(|hit| hit.y == y && (hit.x1..=hit.x2).contains(&x))
+                .find(|hit| hit.key != 'p' && hit.y == y && (hit.x1..=hit.x2).contains(&x))
                 .map_or(Effect::None, |hit| state.key(hit.key))
         }
         _ => Effect::None,

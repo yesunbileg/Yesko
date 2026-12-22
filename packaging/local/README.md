@@ -42,11 +42,23 @@ counts and the last 16 tool names/outcomes/durations are RAM-only, reset on
 engine restart, and exposed only through the private owner-socket preface.
 There is no new MCP tool, HTTP telemetry route, or activity log on disk.
 
-The installed owner's dashboard connection panel shows the actual configured
-Web HTTPS resource and current local OAuth approval requests. `A`/`D` are
-explicit local actions against only the selected, still-valid request (the
-client's PKCE callback receives its authorization code); no donor pairing code
-or token is issued through the TUI. The public URL can be copied via `U` when
-`wl-copy` is installed. A bounded read-only Tailscale Funnel mapping check
-compares the configured HTTPS resource and loopback listener; it never changes
-Funnel or the external UD/GPT service.
+Open `C` in the installed owner's dashboard to see the configured Web HTTPS
+resource and current local OAuth requests. `A`/`D` still act only on the
+selected, fully visible, unexpired request. The client's PKCE callback
+receives its authorization code; the terminal does not show OAuth tokens.
+
+For Claude using the configured Tailscale Funnel URL, press `P` on the
+verified managed connection card to create a one-use pairing code. Add the
+public URL in Claude, choose **Connect**, and enter the code only on the Yesko
+consent page. The code is displayed in the local terminal, expires within ten
+minutes, and is not copied by `U`. Press `P` again while the code is visible to
+cancel it. Leaving the card hides the code; creating a new one replaces it.
+`U` explicitly copies only the public URL when `wl-copy` is installed.
+
+Tailscale Funnel and OpenAI Secure MCP Tunnel are different transports.
+The dashboard checks the configured Funnel URL and loopback mapping without
+changing them. Reusing the existing UD Secure Tunnel for Yesko means pointing
+that tunnel at the Yesko MCP listener instead of UD. It does not require a
+second permanent tunnel, but does require a separate operator cutover and an
+end-to-end client check. This dashboard neither switches that service nor
+confirms the Secure Tunnel is connected to Yesko.

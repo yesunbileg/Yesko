@@ -345,3 +345,75 @@ fn donor_sized_connection_can_review_the_full_owner_web_profile() {
     values["approvalIndex"] = serde_json::Value::Null;
     assert!(!render(&state, &values, 118, 28).approval_actions_visible());
 }
+
+#[test]
+fn pairing_requires_visible_connection_and_explicit_key() {
+    use yesko_cli::terminal::{dispatch_input, Input};
+
+    let mut state = State::default();
+    let snapshot = json!({
+        "webUrl": "https://owner.example.ts.net/mcp",
+        "pendingApprovals": 0,
+        "canCopyWebUrl": true,
+        "canPairWeb": true
+    });
+    let dashboard = render(&state, &snapshot, 118, 28);
+    assert_eq!(
+        dispatch_input(&mut state, &dashboard, Input::Key('p')),
+        Effect::None
+    );
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("opening C must refresh connection")
+    };
+    state.connection_finished(id, true);
+    let card = render(&state, &snapshot, 118, 28);
+    let rows = card.rows.join("\n");
+    assert!(rows.contains("[P] Create one-time code"));
+    assert!(rows.contains("[U] Copy URL"));
+    assert!(!rows.contains("Code:"));
+    assert!(!card.hits.iter().any(|hit| hit.key == 'p'));
+    assert_ne!(
+        dispatch_input(&mut state, &card, Input::Key('P')),
+        Effect::None
+    );
+
+    let small = render(&state, &snapshot, 35, 14);
+    assert!(!small.rows.join("\n").contains("[P] Create"));
+    assert_eq!(
+        dispatch_input(&mut state, &small, Input::Key('p')),
+        Effect::None
+    );
+    state.key('\u{1b}');
+    assert_eq!(
+        dispatch_input(&mut state, &card, Input::Key('p')),
+        Effect::None
+    );
+}
+
+#[test]
+fn pairing_frame_contains_only_a_slot_not_credentials() {
+    let mut state = State::default();
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("opening C must refresh connection")
+    };
+    state.connection_finished(id, true);
+    let snapshot = json!({
+        "webUrl": "https://owner.example.ts.net/mcp",
+        "pendingApprovals": 0,
+        "canPairWeb": true,
+        "pairingExpiresInSeconds": 540,
+        "pairingCode": "fixture-not-renderable-secret"
+    });
+    let card = render(&state, &snapshot, 118, 28);
+    let rows = card.rows.join("\n");
+    assert!(rows.contains("Code:"));
+    assert!(rows.contains("09:00"));
+    assert!(rows.contains("[P] Cancel code"));
+    assert!(!format!("{card:?}").contains("fixture-not-renderable-secret"));
+    let mut expired = snapshot;
+    expired["pairingExpiresInSeconds"] = json!(0);
+    assert!(!render(&state, &expired, 118, 28)
+        .rows
+        .join("\n")
+        .contains("Code:"));
+}
