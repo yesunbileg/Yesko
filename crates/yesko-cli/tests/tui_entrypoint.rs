@@ -70,6 +70,11 @@ impl Tty {
         }
         cmd.env("TERM", "xterm-256color")
             .env("NO_COLOR", "1")
+            // PTYs use the fixture, not the host's installed Yesko or clipboard.
+            .env("HOME", root)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
@@ -111,6 +116,25 @@ impl Tty {
     }
 
     fn see(&mut self, needle: &str) -> String {
+        self.read_until(needle, |output| {
+            output.contains(needle).then(|| output.to_owned())
+        })
+    }
+
+    fn see_frame(&mut self, needle: &str) -> String {
+        self.read_until(needle, |output| {
+            output
+                .split_inclusive("\x1b[J")
+                .find(|frame| frame.ends_with("\x1b[J") && frame.contains(needle))
+                .map(str::to_owned)
+        })
+    }
+
+    fn read_until(
+        &mut self,
+        needle: &str,
+        mut match_output: impl FnMut(&str) -> Option<String>,
+    ) -> String {
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -124,9 +148,8 @@ impl Tty {
                 let mut buf = [0; 8192];
                 let n = self.master.read(&mut buf).unwrap();
                 got.extend_from_slice(&buf[..n]);
-                let screen = String::from_utf8_lossy(&got);
-                if screen.contains(needle) {
-                    return screen.into_owned();
+                if let Some(screen) = match_output(&String::from_utf8_lossy(&got)) {
+                    return screen;
                 }
             }
         }
@@ -170,6 +193,12 @@ fn settings(slave: &File) -> libc::termios {
     unsafe { data.assume_init() }
 }
 
+fn assert_no_pairing_controls(screen: &str) {
+    for action in ["[U]", "[V]", "[Y]", "[B]"] {
+        assert!(!screen.contains(action), "unexpected {action} in {screen}");
+    }
+}
+
 #[test]
 fn actual_tui_handles_resize_modules_paste_copy_guard_and_clean_exit() {
     let root = tempfile::tempdir().unwrap();
@@ -181,14 +210,20 @@ fn actual_tui_handles_resize_modules_paste_copy_guard_and_clean_exit() {
     tty.see("SESSION");
     tty.resize(54, 15);
     tty.see("RECENT ACTIVITY");
-    tty.send(b"\x1b[200~qrsC\x1b[201~ ");
+    tty.send(b" ");
     tty.see("1 Remote Desktop");
-    tty.send(b"1");
+    // A real 1 only opens Remote Desktop if the paste left us in Modules.
+    tty.send(b"\x1b[200~qrsCcvyb\x1b[201~1");
     tty.see("REMOTE DESKTOP");
     tty.send(b" 4");
     tty.see("DEVELOPER TOOLS");
     tty.send(b"c");
-    tty.see("CONNECT AN AI CLIENT");
+    assert_no_pairing_controls(&tty.see_frame("CONNECT AN AI CLIENT"));
+    tty.resize(46, 11);
+    let compact = tty.see_frame("YESKO  LOCAL CONTROL ROOM");
+    assert!(compact.contains("CONNECT AN AI CLIENT") && compact.contains("Esc/Q back"));
+    assert_no_pairing_controls(&compact);
+    tty.resize(54, 15);
     tty.send(b"\x1b");
     tty.see("RECENT ACTIVITY");
     tty.send(b"\x03");
@@ -220,8 +255,22 @@ fn actual_tui_shows_only_count_of_native_pending_approvals_and_restores_on_signa
     let mut tty = Tty::run(root.path(), Some(web.path()));
     tty.see("REQUEST SUMMARY");
     tty.send(b"c");
-    let screen = tty.see("Pending owner approvals: 1");
+    let screen = tty.see_frame("Pending owner approvals: 1");
     assert!(!screen.contains("dummy-private") && !screen.contains("fixture.invalid"));
+    assert_no_pairing_controls(&screen);
+    // Help is an output barrier after these explicit presses, without sleeps.
+    tty.send(b"uvyb?");
+    let help = tty.see_frame("KEYBOARD HELP").to_ascii_lowercase();
+    for receipt in ["url copied", "code copied", "copied pairing code"] {
+        assert!(!help.contains(receipt), "{help}");
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(web.path().join("web-pending.json")).unwrap(),
+        body.to_string()
+    );
+    tty.send(b"c");
+    assert_no_pairing_controls(&tty.see_frame("Pending owner approvals: 1"));
     let replacement = web.path().join("updated-pending.json");
     let mut expired = std::fs::OpenOptions::new()
         .write(true)

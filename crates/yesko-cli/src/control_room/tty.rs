@@ -109,7 +109,7 @@ impl<W: Write> Terminal<W> {
             pairing_code.filter(|c| valid_pairing_code(c)),
         ) {
             // The secret is never in the JSON snapshot, a debug-renderable
-            // frame, the general draw buffer, argv, or a clipboard.
+            // frame or the general drawing buffer.
             self.sensitive = true;
             write_pairing_code(&mut self.writer, slot, code, self.color)?;
         }
@@ -314,12 +314,21 @@ mod approval_input_tests {
         let snapshot = json!({
             "webUrl": "https://owner.example.ts.net/mcp",
             "canPairWeb": true,
-            "pairingExpiresInSeconds": 540
+            "pairingExpiresInSeconds": 540,
+            "pairingRevealed": true
         });
         let code = "00112233445566778899aabbccddeeff";
         assert!(valid_pairing_code(code));
         assert!(!valid_pairing_code("\x1b[20;20H778899aabbccddeeff001122"));
-        for (width, height) in [(118, 28), (80, 24), (54, 20)] {
+        for (width, height) in [
+            (118, 28),
+            (80, 24),
+            (54, 20),
+            (46, 11),
+            (46, 12),
+            (46, 17),
+            (46, 18),
+        ] {
             let frame = render(&state, &snapshot, width, height);
             let slot = frame.pairing_slot.expect("reserved code slot");
             let row = &frame.rows[slot.y - 1];
@@ -343,8 +352,8 @@ mod approval_input_tests {
                 format!("\x1b[{};{}H{code}", slot.y, slot.x).as_bytes()
             );
             assert_eq!(
-                dispatch_input(&mut state, &frame, Input::Key('p')),
-                Effect::TogglePairing(id),
+                dispatch_input(&mut state, &frame, Input::Key('v')),
+                Effect::ToggleReveal(id),
             );
         }
     }
@@ -355,6 +364,18 @@ enum EngineEvent {
     Restart(Result<(), RestartError>),
 }
 
+struct PairingIntent {
+    connection_generation: u64,
+    first_fresh_probe: u64,
+}
+
+enum PairingAction {
+    Reveal,
+    CopyCode,
+    CopyBoth,
+    Cancel,
+}
+
 struct App<'a> {
     snapshot: Value,
     state: State,
@@ -362,8 +383,12 @@ struct App<'a> {
     connection: Option<Connection>,
     approval_index: Option<usize>,
     painted_approval: Option<(String, u64)>,
+    painted_connection: Option<(u64, Option<Connection>)>,
     pairing: Option<OwnerPairing>,
+    pairing_revealed: bool,
+    pairing_intent: Option<PairingIntent>,
     painted_pairing: Option<u64>,
+    probe_epoch: u64,
     notice_until: Option<Instant>,
     engine_job: Option<Receiver<EngineEvent>>,
     next_probe: Instant,
@@ -394,8 +419,12 @@ impl<'a> App<'a> {
             connection: None,
             approval_index: None,
             painted_approval: None,
+            painted_connection: None,
             pairing: None,
+            pairing_revealed: false,
+            pairing_intent: None,
             painted_pairing: None,
+            probe_epoch: 0,
             notice_until: None,
             engine_job: None,
             next_probe: Instant::now(),
@@ -430,13 +459,22 @@ impl<'a> App<'a> {
             // Legacy explicit state view remains count-only. Only the verified
             // installed config may authorize mutations of the living issuer.
             self.connection = None;
-            self.clear_pairing();
+            self.clear_pairing_context();
             if let Ok(requests) = owner_pending(dir) {
                 self.snapshot["pendingApprovals"] = json!(requests.len());
             }
             return;
         }
-        self.connection = connection::load_installed().ok();
+        let installed = connection::load_installed().ok();
+        if self.connection.as_ref().is_some_and(|previous| {
+            !installed
+                .as_ref()
+                .is_some_and(|current| previous.same_issuer(current))
+        }) {
+            self.clear_pairing_context();
+        }
+        self.connection = installed;
+        self.state.connection_observed(self.connection.is_some());
         if let Some(view) = &self.connection {
             // Never silently substitute a different client when the selected
             // request expired/disappeared. Tab or explicit C review selects anew.
@@ -491,47 +529,105 @@ impl<'a> App<'a> {
 
     fn clear_pairing(&mut self) {
         self.pairing = None;
+        self.pairing_revealed = false;
         self.painted_pairing = None;
         self.snapshot["pairingExpiresInSeconds"] = Value::Null;
     }
 
+    fn clear_pairing_context(&mut self) {
+        self.pairing_intent = None;
+        self.clear_pairing();
+    }
+
     fn pairing_code(&self) -> Option<&str> {
         let pairing = self.pairing.as_ref()?;
-        (self.state.page() == Page::Connection
+        (self.pairing_revealed
+            && self.pairing_intent.is_none()
+            && self.state.page() == Page::Connection
             && self.web_mutations_ready()
             && pairing_expiry(pairing.expires_at).is_some())
         .then_some(pairing.code.as_str())
     }
 
-    fn toggle_pairing(&mut self, generation: u64) {
-        // A second key event in the same paste/read burst cannot toggle a
-        // newly armed/cancelled code from the previous painted frame.
+    /// Consume only a C key or painted C button followed by a fresh managed
+    /// probe. Background refresh, resize and startup cannot create an intent.
+    fn apply_pairing_intent(&mut self, frame: &Frame) -> bool {
+        let Some(intent) = &self.pairing_intent else {
+            return false;
+        };
+        if self.engine_job.is_some() || self.probe_epoch < intent.first_fresh_probe {
+            return false;
+        }
+        let generation = intent.connection_generation;
+        self.pairing_intent = None;
+        if self.state.connection_generation() != Some(generation) || !self.web_mutations_ready() {
+            return true;
+        }
+        if !frame.pairing_actions_visible() {
+            self.notice("Pairing not started. Enlarge the terminal and press C.");
+            return true;
+        }
+        match self
+            .connection
+            .as_ref()
+            .and_then(|view| view.arm_pairing().ok())
+        {
+            Some(pairing)
+                if valid_pairing_code(&pairing.code)
+                    && pairing_expiry(pairing.expires_at).is_some() =>
+            {
+                self.pairing = Some(pairing);
+                self.pairing_revealed = false;
+                self.notice("One-use Claude code ready. Enter it only on the Yesko consent page.");
+            }
+            _ => self.notice("Pairing unavailable for the verified Web configuration."),
+        }
+        true
+    }
+
+    fn pairing_action(&mut self, generation: u64, action: PairingAction) {
         if self.painted_pairing.take() != Some(generation)
+            || self.pairing_intent.is_some()
             || !self.web_mutations_ready()
-            || self.snapshot["canPairWeb"] != true
         {
             return;
         }
-        let Some(view) = &self.connection else {
+        let Some((view, pairing)) = self.connection.as_ref().zip(self.pairing.as_ref()) else {
             return;
         };
-        if let Some(pairing) = &self.pairing {
-            if view.disarm_pairing(pairing).is_ok() {
-                self.clear_pairing();
-                self.notice("Pairing code cancelled.");
-            } else {
-                self.notice("Could not cancel the code; it still expires automatically.");
-            }
-        } else {
-            match view.arm_pairing() {
-                Ok(pairing)
-                    if valid_pairing_code(&pairing.code)
-                        && pairing_expiry(pairing.expires_at).is_some() =>
-                {
-                    self.pairing = Some(pairing);
-                    self.notice("Enter this code only on the Yesko consent page.");
+        if pairing_expiry(pairing.expires_at).is_none()
+            || !valid_pairing_code(&pairing.code)
+            || !view.pairing_active(pairing)
+        {
+            self.clear_pairing();
+            self.notice("Code expired or was replaced. Press C for a new code.");
+            return;
+        }
+        match action {
+            PairingAction::Reveal => self.pairing_revealed = !self.pairing_revealed,
+            PairingAction::Cancel => {
+                if view.disarm_pairing(pairing).is_ok() {
+                    self.clear_pairing();
+                    self.notice("Pairing code cancelled.");
+                } else {
+                    self.notice("Could not cancel the code; it still expires automatically.");
                 }
-                _ => self.notice("Pairing unavailable for the verified Web configuration."),
+            }
+            PairingAction::CopyCode | PairingAction::CopyBoth => {
+                if self.snapshot["canCopyWebUrl"] != true {
+                    return;
+                }
+                let parts = [view.resource().as_bytes(), b"\n", pairing.code.as_bytes()];
+                let parts = if matches!(action, PairingAction::CopyBoth) {
+                    &parts[..]
+                } else {
+                    &parts[2..]
+                };
+                self.notice(if copy_clipboard(parts, true) {
+                    "Copied pairing information. Paste it privately."
+                } else {
+                    "Sensitive clipboard unavailable. Press V to view the code."
+                });
             }
         }
     }
@@ -581,30 +677,7 @@ impl<'a> App<'a> {
         if self.snapshot["canCopyWebUrl"] != true {
             return;
         }
-        // Explicit owner U key only. Public URL through stdin, no shell or secrets.
-        let copied = Command::new("/usr/bin/wl-copy")
-            .args(["--type", "text/plain"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
-            .is_some_and(|mut child| {
-                let written = child
-                    .stdin
-                    .take()
-                    .is_some_and(|mut input| input.write_all(url.as_bytes()).is_ok());
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while written && Instant::now() < deadline {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        return status.success();
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                false
-            });
+        let copied = copy_clipboard(&[url.as_bytes()], false);
         self.notice(if copied {
             "Web URL copied."
         } else {
@@ -641,6 +714,7 @@ impl<'a> App<'a> {
         if self.engine_job.is_some() {
             return;
         }
+        self.probe_epoch = self.probe_epoch.saturating_add(1);
         let (tx, rx) = mpsc::channel();
         self.engine_job = Some(rx);
         std::thread::spawn(move || {
@@ -695,8 +769,22 @@ impl<'a> App<'a> {
             Some(Ok(event)) => {
                 self.engine_job = None;
                 self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
+                if self
+                    .pairing_intent
+                    .as_ref()
+                    .is_some_and(|intent| self.probe_epoch < intent.first_fresh_probe)
+                {
+                    self.next_probe = Instant::now();
+                }
                 match event {
                     EngineEvent::Probe(Ok((daemon, activity, tunnel_ready))) => {
+                        if self
+                            .managed_daemon
+                            .as_ref()
+                            .is_some_and(|previous| previous != &daemon)
+                        {
+                            self.clear_pairing_context();
+                        }
                         self.managed_daemon = Some(daemon);
                         self.engine_attached = true;
                         self.snapshot["daemonStatus"] = json!("connected");
@@ -731,7 +819,7 @@ impl<'a> App<'a> {
                         }
                     }
                     EngineEvent::Probe(Err(_)) => {
-                        self.clear_pairing();
+                        self.clear_pairing_context();
                         self.managed_daemon = None;
                         self.restart_selected = None;
                         if self.restart_queued {
@@ -746,7 +834,7 @@ impl<'a> App<'a> {
                         self.clear_activity();
                     }
                     EngineEvent::Restart(result) => {
-                        self.clear_pairing();
+                        self.clear_pairing_context();
                         self.managed_daemon = None;
                         self.restart_selected = None;
                         self.restarting = false;
@@ -769,7 +857,7 @@ impl<'a> App<'a> {
                 true
             }
             Some(Err(TryRecvError::Disconnected)) => {
-                self.clear_pairing();
+                self.clear_pairing_context();
                 self.engine_job = None;
                 self.managed_daemon = None;
                 self.restart_selected = None;
@@ -796,15 +884,26 @@ impl<'a> App<'a> {
     }
 
     fn update(&mut self, frame: &Frame, input: Input) -> Effect {
+        let prior_generation = self.state.connection_generation();
+        if matches!(input, Input::Key('c' | 'C'))
+            && prior_generation.is_some()
+            && !self
+                .painted_connection
+                .as_ref()
+                .is_some_and(|(generation, _)| Some(*generation) == prior_generation)
+        {
+            // A second C in the same input batch did not come from the new card.
+            return Effect::None;
+        }
         let effect = dispatch_input(&mut self.state, frame, input);
         if self.state.page() != Page::Connection {
             self.painted_approval = None;
-            self.clear_pairing();
+            self.clear_pairing_context();
         }
         match effect {
             Effect::RestartEngine => {
                 self.painted_approval = None;
-                self.clear_pairing();
+                self.clear_pairing_context();
                 self.snapshot["canPairWeb"] = json!(false);
                 self.snapshot["canResolveApprovals"] = json!(false);
                 if self.restarting || self.restart_queued {
@@ -822,6 +921,16 @@ impl<'a> App<'a> {
                 self.notice("External tunnel unchanged. Manage it at its source.")
             }
             Effect::RefreshConnection(id) => {
+                let reviewed = self
+                    .painted_connection
+                    .take()
+                    .and_then(|(generation, view)| {
+                        (Some(generation) == prior_generation)
+                            .then_some(view)
+                            .flatten()
+                    });
+                self.pairing_intent = None;
+                self.pairing_revealed = false;
                 self.refresh_web();
                 if self.approval_index.is_none()
                     && self
@@ -834,6 +943,26 @@ impl<'a> App<'a> {
                 }
                 self.state
                     .connection_finished(id, self.connection.is_some());
+                let unchanged = prior_generation.is_none()
+                    || reviewed
+                        .as_ref()
+                        .zip(self.connection.as_ref())
+                        .is_some_and(|(previous, current)| previous.same_issuer(current));
+                if !unchanged && self.connection.is_some() {
+                    self.notice("Web connection changed. Review the URL and press C again.");
+                }
+                if unchanged
+                    && self.connection.is_some()
+                    && !self.restarting
+                    && !self.restart_queued
+                {
+                    self.pairing_intent = Some(PairingIntent {
+                        connection_generation: id,
+                        first_fresh_probe: self.probe_epoch.saturating_add(1),
+                    });
+                    self.next_probe = Instant::now();
+                    self.start_probe();
+                }
             }
             Effect::NextApproval => {
                 if let Some(view) = &self.connection {
@@ -847,9 +976,10 @@ impl<'a> App<'a> {
                 }
             }
             Effect::CopyUrl(_id) => self.copy_web_url(),
-            Effect::TogglePairing(id) if matches!(input, Input::Key('p' | 'P')) => {
-                self.toggle_pairing(id)
-            }
+            Effect::TogglePairing(id) => self.pairing_action(id, PairingAction::Cancel),
+            Effect::ToggleReveal(id) => self.pairing_action(id, PairingAction::Reveal),
+            Effect::CopyCode(id) => self.pairing_action(id, PairingAction::CopyCode),
+            Effect::CopyBoth(id) => self.pairing_action(id, PairingAction::CopyBoth),
             Effect::ApproveConnection(id)
                 if frame.approval_actions_visible() && matches!(input, Input::Key('a' | 'A')) =>
             {
@@ -884,9 +1014,19 @@ impl<'a> App<'a> {
         if self.pairing.is_some() && expiry.is_none() {
             self.clear_pairing();
         }
-        self.snapshot["pairingExpiresInSeconds"] = json!(expiry);
+        self.snapshot["pairingArming"] = json!(self.pairing_intent.is_some());
+        self.snapshot["pairingRevealed"] = json!(self.pairing_revealed);
+        self.snapshot["pairingExpiresInSeconds"] = if self.pairing_intent.is_none() {
+            json!(expiry)
+        } else {
+            Value::Null
+        };
         let (width, height) = screen_size();
         let frame = render(&self.state, &self.snapshot, width, height);
+        self.painted_connection = self
+            .state
+            .connection_generation()
+            .map(|generation| (generation, self.connection.clone()));
         self.painted_pairing = if frame.pairing_actions_visible() {
             self.state.connection_generation()
         } else {
@@ -907,6 +1047,38 @@ impl<'a> App<'a> {
         };
         frame
     }
+}
+
+/// The public URL and explicitly requested code go only to the local
+/// clipboard over stdin, never through argv, a shell, or capture/log output.
+fn copy_clipboard(parts: &[&[u8]], sensitive: bool) -> bool {
+    let mut command = Command::new("/usr/bin/wl-copy");
+    command.args(["--type", "text/plain"]);
+    if sensitive {
+        command.arg("--sensitive");
+    }
+    let Ok(mut child) = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut input| parts.iter().all(|part| input.write_all(part).is_ok()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while written && Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 fn pairing_expiry(expires_at: u64) -> Option<u64> {
@@ -943,8 +1115,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
         let tick = now >= next_tick;
         dirty |= app.poll_engine();
         if tick {
-            // No polling unless the owner explicitly selected private Web
-            // state and is currently looking at the connection panel.
+            // Read current owner connection state without arming a code.
             if app.state.page() == Page::Connection {
                 app.refresh_web();
             }
@@ -952,6 +1123,9 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
         }
         if tick || dirty {
             frame = app.render();
+            if app.apply_pairing_intent(&frame) {
+                frame = app.render();
+            }
             terminal.draw(&frame, app.pairing_code())?;
             dirty = false;
         }
@@ -987,6 +1161,9 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
             }
             app.painted_approval = None;
             app.painted_pairing = None;
+            // Input can be ready in this same poll. Old mouse coordinates
+            // no longer identify a visible control after SIGWINCH.
+            frame = Frame::default();
             dirty = true;
         }
         let inputs = if fds[0].revents & libc::POLLIN != 0 {

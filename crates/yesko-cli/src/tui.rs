@@ -21,6 +21,9 @@ pub enum Effect {
     StopTunnel,
     RefreshConnection(u64),
     CopyUrl(u64),
+    ToggleReveal(u64),
+    CopyCode(u64),
+    CopyBoth(u64),
     TogglePairing(u64),
     NextApproval,
     ApproveConnection(u64),
@@ -70,6 +73,12 @@ impl State {
         self.pending = false;
         self.available = success;
         Effect::Redraw
+    }
+
+    pub(crate) fn connection_observed(&mut self, available: bool) {
+        if self.page == Page::Connection && !self.pending {
+            self.available = available;
+        }
     }
 
     /// Notify the reducer when the host observes expiry or revocation.
@@ -127,6 +136,15 @@ impl State {
             '4' if self.page == Page::Home => self.open(Page::Tools),
             'u' if self.page == Page::Connection && self.available => {
                 Effect::CopyUrl(self.generation)
+            }
+            'v' if self.page == Page::Connection && self.available => {
+                Effect::ToggleReveal(self.generation)
+            }
+            'y' if self.page == Page::Connection && self.available => {
+                Effect::CopyCode(self.generation)
+            }
+            'b' if self.page == Page::Connection && self.available => {
+                Effect::CopyBoth(self.generation)
             }
             'p' if self.page == Page::Connection && self.available => {
                 Effect::TogglePairing(self.generation)

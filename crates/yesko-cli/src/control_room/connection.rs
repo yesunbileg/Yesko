@@ -33,6 +33,10 @@ impl Connection {
         &self.listen
     }
 
+    pub(super) fn same_issuer(&self, other: &Self) -> bool {
+        self.config_path == other.config_path && self.config == other.config
+    }
+
     pub(super) fn pending(&self) -> &[OwnerRequest] {
         &self.pending
     }

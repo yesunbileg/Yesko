@@ -157,10 +157,6 @@ fn single(text: impl Into<String>, tone: Tone) -> Line {
     vec![row(text, tone)]
 }
 
-fn plain_line(line: &Line) -> String {
-    line.iter().map(|(text, _)| text.as_str()).collect()
-}
-
 fn line_width(line: &Line) -> usize {
     line.iter().map(|(text, _)| text.chars().count()).sum()
 }
@@ -772,7 +768,8 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                 },
                 "Space opens modules; D opens Developer Tools from the dashboard.".into(),
                 "C opens Web connection information; ? or H opens this guide.".into(),
-                "In C, P creates or cancels a one-use Claude pairing code.".into(),
+                "C creates or renews a Claude code. V shows/hides it; Y copies it, B copies both."
+                    .into(),
                 "Esc/Q returns to the control room; Tab advances a page.".into(),
                 "Run Yesko tui to open this view; Yesko mcp stays on stdio.".into(),
             ],
@@ -940,24 +937,26 @@ fn connection_body(
     spacious: bool,
 ) -> ConnectionView {
     const COPY: &str = " [U] Copy URL ";
-    const REFRESH: &str = " [C] Refresh ";
+    const CODE_LABEL: &str = "Code: ";
     let mut view = ConnectionView::default();
     view.text("CONNECT AN AI CLIENT", Tone::Gold);
-    if spacious {
-        view.text("MCP URL + owner-approved OAuth", Tone::Muted);
-        view.rows.push(Line::new());
-    }
-    if available <= 3 {
-        if available >= 2 {
-            view.button_line(&[(Some('c'), REFRESH, Tone::Primary)], width);
+    if available <= 2 {
+        if available == 2 {
+            view.text("Pairing unavailable: resize terminal", Tone::Notice);
         }
+        view.rows.truncate(available);
         return view;
     }
-    view.text("SERVER URL", Tone::Muted);
+
     let url = web_url(snapshot);
+    let managed = url.is_some() && state.connection_available() && snapshot["canPairWeb"] == true;
+    let can_copy =
+        url.is_some() && state.connection_available() && snapshot["canCopyWebUrl"] == true;
+    if spacious {
+        view.text("SERVER URL", Tone::Muted);
+    }
     let mut copy_below = false;
     if let Some(url) = url {
-        let can_copy = snapshot["canCopyWebUrl"] == true;
         let shown = url.chars().count();
         if can_copy && shown + COPY.len() + 2 <= width {
             let gap = " ".repeat(width - shown - COPY.len());
@@ -975,9 +974,6 @@ fn connection_body(
         }
     } else {
         view.text("Web endpoint not verified", Tone::Muted);
-    }
-    if spacious {
-        view.rows.push(Line::new());
     }
     if state.connection_pending() {
         view.text("Checking approval requests…", Tone::Notice);
@@ -1005,10 +1001,19 @@ fn connection_body(
             }
         }
     }
+    // Keep the full approval review and the URL controls ahead of secret
+    // actions. Reserve space to show the full code before arming it.
+    let pairing_fits = available.saturating_sub(view.rows.len()) >= 3
+        && width >= CODE_LABEL.len() + PAIRING_CODE_LEN;
     if view.rows.len() < available {
+        let action = if managed && pairing_fits {
+            " [C] New code "
+        } else {
+            " [C] Retry "
+        };
         view.button_line(
             &[
-                (Some('c'), REFRESH, Tone::Primary),
+                (Some('c'), action, Tone::Primary),
                 (None, if copy_below { "  " } else { "" }, Tone::Text),
                 (
                     copy_below.then_some('u'),
@@ -1019,33 +1024,83 @@ fn connection_body(
             width,
         );
     }
-    // Keep the complete review and the URL controls ahead of the pairing
-    // action. Never arm from a card too small to show the full code.
-    const CODE_LABEL: &str = "Code: ";
-    if state.connection_available()
-        && url.is_some()
-        && snapshot["canPairWeb"] == true
-        && available.saturating_sub(view.rows.len()) >= 2
-        && width >= CODE_LABEL.len() + PAIRING_CODE_LEN
-    {
-        view.pairing_actions_visible = true;
-        match snapshot["pairingExpiresInSeconds"].as_u64() {
-            Some(remaining @ 1..=600) => {
-                view.text(
-                    format!(
-                        "[P] Cancel code · expires {:02}:{:02}",
-                        remaining / 60,
-                        remaining % 60
+    if view.rows.len() < available {
+        if managed && pairing_fits {
+            view.pairing_actions_visible = true;
+            if let Some(remaining @ 1..=600) = snapshot["pairingExpiresInSeconds"].as_u64() {
+                let revealed = snapshot["pairingRevealed"] == true;
+                let timer = format!(" {:02}:{:02} ", remaining / 60, remaining % 60);
+                let mut actions = vec![
+                    (None, timer.as_str(), Tone::Notice),
+                    (
+                        Some('v'),
+                        if revealed { " [V] Hide " } else { " [V] Show " },
+                        Tone::Primary,
                     ),
-                    Tone::Notice,
-                );
-                view.pairing_slot = Some(PairingSlot {
-                    x: CODE_LABEL.len() + 1,
-                    y: view.rows.len() + 1,
-                });
-                view.text(CODE_LABEL, Tone::Text);
+                ];
+                if can_copy {
+                    actions.extend(if width >= 62 {
+                        [
+                            (Some('y'), " [Y] Copy code ", Tone::Secondary),
+                            (Some('b'), " [B] Copy both ", Tone::Secondary),
+                        ]
+                    } else {
+                        [
+                            (Some('y'), " [Y] Code ", Tone::Secondary),
+                            (Some('b'), " [B] Both ", Tone::Secondary),
+                        ]
+                    });
+                }
+                const COMPACT_CANCEL: &str = " [P] ";
+                let used = actions.iter().map(|(_, text, _)| text.len()).sum::<usize>();
+                if width < used + COMPACT_CANCEL.len() {
+                    // At the minimum code width, use a single gap rather
+                    // than dropping the only local cancel control.
+                    for (_, label, _) in &mut actions {
+                        *label = label.trim_end();
+                    }
+                }
+                let used = actions.iter().map(|(_, text, _)| text.len()).sum::<usize>();
+                if width >= used + 17 {
+                    actions.push((Some('p'), " [P] Cancel code ", Tone::Secondary));
+                } else if width >= used + 12 {
+                    actions.push((Some('p'), " [P] Cancel ", Tone::Secondary));
+                } else if width >= used + COMPACT_CANCEL.len() {
+                    actions.push((Some('p'), COMPACT_CANCEL, Tone::Secondary));
+                }
+                view.button_line(&actions, width);
+                if revealed {
+                    view.pairing_slot = Some(PairingSlot {
+                        x: CODE_LABEL.len() + 1,
+                        y: view.rows.len() + 1,
+                    });
+                    view.text(CODE_LABEL, Tone::Text);
+                } else {
+                    view.text(
+                        format!("{CODE_LABEL}{}", "•".repeat(PAIRING_CODE_LEN)),
+                        Tone::Muted,
+                    );
+                }
+            } else if snapshot["pairingArming"] == true {
+                view.text("Checking Web for a new code…", Tone::Notice);
+            } else {
+                view.text("Claude pairing: no active code", Tone::Muted);
             }
-            _ => view.text("[P] Create one-time code", Tone::Primary),
+            if spacious && view.rows.len() < available {
+                view.text(
+                    "Claude: add the URL; enter the code on Yesko's consent page.",
+                    Tone::Muted,
+                );
+            }
+        } else {
+            view.text(
+                if managed {
+                    "Pairing unavailable: resize terminal"
+                } else {
+                    "Pairing unavailable: Web is not ready"
+                },
+                Tone::Notice,
+            );
         }
     }
     view.rows.truncate(available);
@@ -1079,9 +1134,17 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
             }
         }
     }
+    if snapshot["canPairWeb"] == true && !view.pairing_actions_visible {
+        let direct = connection_body(state, snapshot, width, height, false);
+        if direct.pairing_actions_visible
+            && (!view.approval_actions_visible || direct.approval_actions_visible)
+        {
+            return direct;
+        }
+    }
     let mut boxed = vec![vec![
         spaces(indent),
-        row(border(card_width, '╭', '╮'), Tone::Border),
+        row(border(card_width, '╭', '╮'), Tone::Gold),
     ]];
     for line in view.rows {
         let mut parts = vec![spaces(indent), row("│ ", Tone::Border)];
@@ -1091,7 +1154,7 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
     }
     boxed.push(vec![
         spaces(indent),
-        row(border(card_width, '╰', '╯'), Tone::Border),
+        row(border(card_width, '╰', '╯'), Tone::Gold),
     ]);
     if height >= boxed.len() + 2 {
         boxed.push(Line::new());
@@ -1118,6 +1181,35 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
     view
 }
 
+impl Frame {
+    fn place_connection(
+        &mut self,
+        state: &State,
+        view: ConnectionView,
+        x: usize,
+        y: usize,
+    ) -> Lines {
+        self.generation = state.connection_generation();
+        self.approval_actions_visible = view.approval_actions_visible;
+        self.pairing_actions_visible = view.pairing_actions_visible;
+        self.pairing_slot = view.pairing_slot.map(|slot| PairingSlot {
+            x: slot.x + x,
+            y: slot.y + y,
+        });
+        self.hits = view
+            .hits
+            .into_iter()
+            .map(|hit| Hit {
+                x1: hit.x1 + x,
+                x2: hit.x2 + x,
+                y: hit.y + y,
+                ..hit
+            })
+            .collect();
+        view.rows
+    }
+}
+
 fn small(state: &State, snapshot: &Value, width: usize, height: usize) -> Frame {
     let mut frame = Frame::default();
     let back = if state.page() == Page::Dashboard {
@@ -1127,33 +1219,41 @@ fn small(state: &State, snapshot: &Value, width: usize, height: usize) -> Frame 
     };
     let (local, local_tone) = daemon_status(snapshot);
     let (tunnel, tunnel_tone) = tunnel_status(snapshot);
-    let mut rows = vec![
+    let header = [
         row("YESKO  LOCAL CONTROL ROOM", Tone::Gold),
         row(local, local_tone),
         row(tunnel, tunnel_tone),
     ];
-    let available = height.saturating_sub(rows.len() + 1);
-    if available > 0 {
-        match state.page() {
-            Page::Connection => rows.extend(
-                connection(state, snapshot, width, available)
-                    .rows
-                    .into_iter()
-                    .map(|line| row(plain_line(&line), Tone::Text)),
-            ),
-            Page::Dashboard => rows.extend(
-                narrow_dashboard(snapshot, width, available)
-                    .into_iter()
-                    .map(|line| row(plain_line(&line), Tone::Text)),
-            ),
-            _ => rows.extend(overlay(state, snapshot, width, available)),
-        }
-    }
-    rows.truncate(height - 1);
-    rows.push(row(footer_actions(back, snapshot, width), Tone::Gold));
-    for (s, tone) in rows {
+    for (s, tone) in header.into_iter().take(height - 1) {
         frame.push(pad(&s, width), tone);
     }
+    let top = frame.rows.len();
+    let available = height.saturating_sub(top + 1);
+    if available > 0 {
+        match state.page() {
+            Page::Connection => {
+                let view = connection(state, snapshot, width, available);
+                let lines = frame.place_connection(state, view, 0, top);
+                for line in lines {
+                    frame.push_styled(fit_line(line, width));
+                }
+            }
+            Page::Dashboard => {
+                for line in narrow_dashboard(snapshot, width, available) {
+                    frame.push_styled(fit_line(line, width));
+                }
+            }
+            _ => {
+                for (s, tone) in overlay(state, snapshot, width, available) {
+                    frame.push(pad(&s, width), tone);
+                }
+            }
+        }
+    }
+    frame.push(
+        pad(&footer_actions(back, snapshot, width), width),
+        Tone::Gold,
+    );
     frame
 }
 
@@ -1179,7 +1279,7 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
     if w == 0 || h == 0 {
         return Frame::default();
     }
-    if w < 24 || h < 12 {
+    if w < 24 || h < 12 || (state.page() == Page::Connection && h < 18) {
         return small(state, snapshot, w, h);
     }
     let mut frame = Frame::default();
@@ -1206,24 +1306,11 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
         Page::Dashboard => dashboard(snapshot, w, h),
         Page::Connection => {
             let view = connection(state, snapshot, inner, body);
-            frame.generation = state.connection_generation();
-            frame.approval_actions_visible = view.approval_actions_visible;
-            frame.pairing_actions_visible = view.pairing_actions_visible;
-            frame.pairing_slot = view.pairing_slot.map(|slot| PairingSlot {
-                x: slot.x + 2,
-                y: slot.y + 4,
-            });
-            frame.hits = view
-                .hits
+            frame
+                .place_connection(state, view, 2, 4)
                 .into_iter()
-                .map(|hit| Hit {
-                    x1: hit.x1 + 2,
-                    x2: hit.x2 + 2,
-                    y: hit.y + 4,
-                    ..hit
-                })
-                .collect();
-            view.rows.into_iter().map(|line| framed(line, w)).collect()
+                .map(|line| framed(line, w))
+                .collect()
         }
         _ => overlay(state, snapshot, inner, body)
             .into_iter()

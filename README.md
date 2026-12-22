@@ -57,15 +57,15 @@ continue to work as before.
   opens Developer Tools from the dashboard; `?`/`H` opens help.
 - `Tab`: next overlay page. `Esc`/`Q`: back; `Q` on the dashboard or
   `Ctrl+C`: quit without stopping other services.
-- `C`: the installed Web endpoint and live OAuth owner requests. Use `Tab`
-  to select an exact visible request, `A` to approve or `D` to deny, and `U`
-  to explicitly copy the public URL. On the managed connection card, press
-  `P` to create a one-use Claude pairing code. Add the public URL in Claude,
-  choose Connect, and enter the code only on the Yesko consent page. The code
-  is visible in this terminal only, expires within ten minutes, and is never
-  copied with `U`. While visible, press `P` again to cancel it. Leaving the
-  card hides it; a new `P` replaces the old code. A non-managed
-  `--web-state-dir` is a read-only count view only.
+- `C`: open the Web connection card and make a fresh one-use Claude pairing
+  code after verifying the managed Yesko Web listener. Press `C` again to renew,
+  `V` to show or hide the code, or `P` to cancel where shown. The code is masked
+  by default, expires within ten minutes, and should be entered only on the
+  Yesko consent page. `U` copies the URL, `Y` the code, and `B` both via the
+  local Wayland clipboard. Code copying requires wl-clipboard 2.3 or newer
+  for sensitive clipboard marking. Use `Tab` to select an exact visible owner
+  OAuth request, then `A` to approve or `D` to deny. An explicit
+  `--web-state-dir` remains a read-only count view.
 - `R`: restart the verified, owner-managed `yesko-native.service` engine; a new
   process identity and owner Local MCP handshake must succeed. An unattached
   dashboard never restarts unrelated services. Managed Local/Web tool dispatch

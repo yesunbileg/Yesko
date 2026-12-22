@@ -246,7 +246,7 @@ fn connection_only_enables_actions_for_the_exact_visible_request() {
     let mut state = State::default();
     state.key('c');
     let id = state.connection_generation().unwrap();
-    state.connection_finished(id, false);
+    state.connection_finished(id, true);
     let values = json!({
         "webUrl":"https://owner.example.ts.net/mcp","canCopyWebUrl":true,
         "pendingApprovals":1,"approvalIndex":0,"canResolveApprovals":true,
@@ -282,7 +282,7 @@ fn connection_only_enables_actions_for_the_exact_visible_request() {
     assert!(frame.hits.iter().any(|hit| hit.key == 'u'));
     assert!(frame.hits.iter().any(|hit| hit.key == 'c'));
     assert!(!frame.hits.iter().any(|hit| matches!(hit.key, 'a' | 'd')));
-    let tiny = render(&state, &values, 54, 15);
+    let tiny = render(&state, &values, 35, 10);
     assert!(!tiny.approval_actions_visible());
     assert!(!tiny.rows.join("\n").contains("[A] Allow"));
 
@@ -347,7 +347,7 @@ fn donor_sized_connection_can_review_the_full_owner_web_profile() {
 }
 
 #[test]
-fn pairing_requires_visible_connection_and_explicit_key() {
+fn inactive_pairing_advertises_only_actions_that_can_work() {
     use yesko_cli::terminal::{dispatch_input, Input};
 
     let mut state = State::default();
@@ -368,17 +368,17 @@ fn pairing_requires_visible_connection_and_explicit_key() {
     state.connection_finished(id, true);
     let card = render(&state, &snapshot, 118, 28);
     let rows = card.rows.join("\n");
-    assert!(rows.contains("[P] Create one-time code"));
+    assert!(rows.contains("[C] New code"));
     assert!(rows.contains("[U] Copy URL"));
     assert!(!rows.contains("Code:"));
     assert!(!card.hits.iter().any(|hit| hit.key == 'p'));
-    assert_ne!(
-        dispatch_input(&mut state, &card, Input::Key('P')),
+    assert_eq!(
+        dispatch_input(&mut state, &card, Input::Key('V')),
         Effect::None
     );
 
     let small = render(&state, &snapshot, 35, 14);
-    assert!(!small.rows.join("\n").contains("[P] Create"));
+    assert!(!small.rows.join("\n").contains("[C] New code"));
     assert_eq!(
         dispatch_input(&mut state, &small, Input::Key('p')),
         Effect::None
@@ -402,6 +402,7 @@ fn pairing_frame_contains_only_a_slot_not_credentials() {
         "pendingApprovals": 0,
         "canPairWeb": true,
         "pairingExpiresInSeconds": 540,
+        "pairingRevealed": true,
         "pairingCode": "fixture-not-renderable-secret"
     });
     let card = render(&state, &snapshot, 118, 28);
@@ -412,8 +413,83 @@ fn pairing_frame_contains_only_a_slot_not_credentials() {
     assert!(!format!("{card:?}").contains("fixture-not-renderable-secret"));
     let mut expired = snapshot;
     expired["pairingExpiresInSeconds"] = json!(0);
-    assert!(!render(&state, &expired, 118, 28)
-        .rows
-        .join("\n")
-        .contains("Code:"));
+    let expired_card = render(&state, &expired, 118, 28);
+    assert!(!expired_card.rows.join("\n").contains("Code:"));
+    assert!(!expired_card
+        .hits
+        .iter()
+        .any(|hit| matches!(hit.key, 'v' | 'y' | 'b' | 'p')));
+}
+
+#[test]
+fn compact_pairing_actions_have_real_hit_targets() {
+    use yesko_cli::terminal::{dispatch_input, Input};
+    let mut state = State::default();
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("C must open the connection card")
+    };
+    state.connection_finished(id, true);
+    let fixture = json!({
+        "webUrl": "https://owner.example.ts.net/mcp",
+        "pendingApprovals": 0,
+        "canCopyWebUrl": true,
+        "canPairWeb": true,
+        "pairingExpiresInSeconds": 540
+    });
+    for (width, height) in [(38, 11), (46, 11), (46, 12), (46, 15), (46, 17), (46, 18)] {
+        let card = render(&state, &fixture, width, height);
+        let screen = card.rows.join("\n");
+        assert!(
+            screen.contains("09:00") && screen.contains("••"),
+            "{screen}"
+        );
+        for key in ['v', 'u', 'y', 'b', 'p'] {
+            let hit = card
+                .hits
+                .iter()
+                .find(|hit| hit.key == key)
+                .unwrap_or_else(|| panic!("missing {key} in {screen}"));
+            assert_ne!(
+                dispatch_input(
+                    &mut state,
+                    &card,
+                    Input::Click {
+                        x: hit.x1,
+                        y: hit.y
+                    },
+                ),
+                Effect::None
+            );
+        }
+    }
+    let old = render(&state, &fixture, 46, 11);
+    let c = old.hits.iter().find(|hit| hit.key == 'c').unwrap();
+    assert_ne!(
+        dispatch_input(&mut state, &old, Input::Click { x: c.x1, y: c.y },),
+        Effect::None
+    );
+    assert_eq!(
+        dispatch_input(&mut state, &old, Input::Key('y')),
+        Effect::None
+    );
+}
+
+#[test]
+fn unavailable_pairing_explains_why_without_advertising_secret_actions() {
+    let mut state = State::default();
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("C must open the connection card")
+    };
+    state.connection_finished(id, false);
+    let frame = render(&state, &json!({ "pendingApprovals": 1 }), 118, 28);
+    let screen = frame.rows.join("\n");
+    assert!(
+        screen.contains("Pairing unavailable") && screen.contains("Web"),
+        "{screen}"
+    );
+    assert!(screen.contains("Pending owner approvals: 1"), "{screen}");
+    assert!(!frame
+        .hits
+        .iter()
+        .any(|hit| matches!(hit.key, 'v' | 'y' | 'b')));
 }

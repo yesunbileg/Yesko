@@ -216,9 +216,13 @@ impl Frame {
 
 pub fn dispatch_input(state: &mut State, frame: &Frame, input: Input) -> Effect {
     match input {
-        Input::Key('p' | 'P')
-            if !frame.pairing_actions_visible
-                || frame.generation != state.connection_generation() =>
+        Input::Key(key)
+            if matches!(key.to_ascii_lowercase(), 'u' | 'v' | 'y' | 'b' | 'p')
+                && (frame.generation != state.connection_generation()
+                    || !frame
+                        .hits
+                        .iter()
+                        .any(|hit| hit.key.eq_ignore_ascii_case(&key))) =>
         {
             Effect::None
         }
@@ -230,7 +234,7 @@ pub fn dispatch_input(state: &mut State, frame: &Frame, input: Input) -> Effect 
             frame
                 .hits
                 .iter()
-                .find(|hit| hit.key != 'p' && hit.y == y && (hit.x1..=hit.x2).contains(&x))
+                .find(|hit| hit.y == y && (hit.x1..=hit.x2).contains(&x))
                 .map_or(Effect::None, |hit| state.key(hit.key))
         }
         _ => Effect::None,
