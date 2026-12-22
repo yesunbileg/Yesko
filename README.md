@@ -24,12 +24,11 @@ The old AI Memory bridge providing `memory_status` and `memory_ask` has been rem
 
 ## Yesko: Local and Web
 
-- `Yesko` (no args): display help; `Yesko --version` displays version. `Yesko tui` opens the Linux terminal control room. MCP status tools remain removed.
+- On an interactive Linux terminal, `Yesko` and `Yesko tui` open the native control room. Without a terminal, bare `Yesko` prints help. `Yesko --help` and `Yesko --version` work without opening the UI. MCP status tools remain removed.
 - **Local** is the `yesko` stdio server for OpenCode and Codex. It advertises `capture_screenshot`, `desktop_snapshot`, `desktop_zoom` and `window_action`. Agents use their client's file, search and shell tools for development.
-- **Web** is authenticated MCP over HTTP via `yesko-web`. Its selectable catalog includes file inspection (`get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `view_image`), file changes (`create_directory`, `write_file`, `edit_block`, `move_file`, `delete_file`), search (`search_text`, `search_start`, `search_results`, `search_stop`, `list_searches`), and `capture_screenshot` plus separately granted `desktop_zoom`.
-- The [Web contract](crates/yesko-contract/schemas/web.json) defines the full 24-tool catalog, including commands and jobs. Local and Web share screenshot and bounded zoom contracts and handlers.
+- **Web** is authenticated MCP over HTTP, served by managed `yeskod` when Web is configured, or by the standalone `yesko-web` command. The [Web contract](crates/yesko-contract/schemas/web.json) lists 24 selectable tools: 10 file, 7 process, 5 search and 2 desktop. Clients see the owner's enabled set, not necessarily all 24. The two shared tools use the same screenshot and bounded zoom contracts and handlers as Local.
 - Start Local with `Yesko mcp --root /absolute/workspace` or `yesko-mcp --root /absolute/workspace`. Register Local only in OpenCode/Codex, and the Web endpoint only in the remote clients. Both advertise the name **Yesko**.
-- Web uses OAuth scope `yesko:tools`. Select each desired tool with `--capability`. Background search uses `/usr/bin/rg` and `yesko-search-worker`. Its state lives in `search/` under the private `--state-dir`, where `security-policy.json` can further restrict `allowedDirectories`.
+- Web uses OAuth scope `yesko:tools`. Select tools in the managed Web config's `capabilities` array, or with `--capability` for standalone Web. Background search uses `/usr/bin/rg` and `yesko-search-worker`. Its state lives in `search/` under the private Web state directory, where `security-policy.json` can further restrict `allowedDirectories`.
 - An owner can explicitly use `--root /` for Web. In that case the existing private `--state-dir` must be named `.yesko-web-private`; file and search tools omit that directory. Commands run with the operating-system access of the desktop user.
 - Static OAuth clients are public by default. For an existing `client_secret_post` client, use a `0600` `web-client-secrets.json` file in the private `--state-dir`. Its keys are the configured client IDs and each value has `secret` and `expires_at` (Unix seconds; `0` for no expiration). The owner must still approve the PKCE authorization request.
 - Web saves private, bounded backups for `write_file` and `edit_block` under `backups/` in `--state-dir`. `write_file` requires `overwrite=true` to replace an existing file. `delete_file` permanently removes a single file.
@@ -48,10 +47,11 @@ python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-cli -
 
 The control room follows Universal Developer's dashboard, overlay and
 connection-panel design at donor revision `095911c` (including the gold
-frame, responsive panels and shortcut bar). It is native Rust and needs no
-UD process, Node, shell wrapper or display connection. `--root` defaults to
-`YESKO_MCP_ROOT` or the current directory. Bare `Yesko` and MCP stdio
-continue to work as before.
+frame, responsive panels and shortcut bar). The interface itself is native
+Rust and needs no UD process, Node, shell wrapper or display connection.
+Desktop tools and the Wayland clipboard still need the corresponding live
+desktop session. The TUI's `--root` defaults to `YESKO_MCP_ROOT` or the
+current directory. `Yesko mcp` remains the separate stdio command.
 
 - `Space`: modules, then `1` Remote Desktop or `4` Developer Tools. `D`
   opens Developer Tools from the dashboard; `?`/`H` opens help.
@@ -65,12 +65,16 @@ continue to work as before.
   local Wayland clipboard. Code copying requires wl-clipboard 2.3 or newer
   for sensitive clipboard marking. Use `Tab` to select an exact visible owner
   OAuth request, then `A` to approve or `D` to deny. An explicit
-  `--web-state-dir` remains a read-only count view.
+  `--web-state-dir` remains a read-only count view. The URL is the
+  configured Web MCP resource; seeing it or an active local listener is
+  not proof that a remote client has signed in. The TUI does not start,
+  stop, or switch a Tailscale Funnel or [Secure MCP Tunnel](packaging/docs/yesko-web-utcp.md#secure-mcp-tunnel).
 - `R`: restart the verified, owner-managed `yesko-native.service` engine; a new
   process identity and owner Local MCP handshake must succeed. An unattached
-  dashboard never restarts unrelated services. Managed Local/Web tool dispatch
-  counts and the most recent sixteen calls are RAM-only. No tool arguments,
-  results, secrets, or file data are retained. Set `NO_COLOR=1` to disable color.
+  dashboard never restarts unrelated services. Dashboard telemetry holds
+  Local/Web counters and metadata for the most recent sixteen calls in RAM,
+  without tool arguments, results, secrets, or file data. This is separate
+  from the job and backup state described above. Set `NO_COLOR=1` to disable color.
 
 ## Codex and OpenCode plugin QA
 
@@ -86,7 +90,7 @@ Start Codex from that shell to use `YESKO_MCP_ROOT`, or save a default workspace
 
 - [Codex](packaging/codex/yesko/README.md): `sh packaging/codex/install.sh` registers the local marketplace. Check `codex plugin list --json --marketplace yesko-local` for enabled `yesko@yesko-local` and `codex mcp list --json` for one enabled `yesko` server. These lists show registration, not a live connection.
 - [OpenCode v2](packaging/opencode/README.md): `sh packaging/opencode/install.sh` installs the auto-discovered plugin and records the binary path. Use `/reload` if the plugin has not appeared.
-- Isolated smoke tests require the built binaries and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` checks the desktop catalog and dispatch through the registered launcher. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP.
+- Isolated smoke tests require the built binaries and the corresponding client CLI. [The Codex smoke test](packaging/codex/tests/live_smoke.py) exercises the registered launcher and checks the four-tool catalog and an invalid-argument rejection. [The OpenCode smoke test](packaging/opencode/tests/live_smoke.py) checks plugin activation, MCP connection and uninstall. Neither is a live Hyprland tool-action test or a signed-in Web test.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.
 
 ## Opt-in native daemon and Local shim
@@ -174,7 +178,9 @@ admits only one running and one pending workflow in a group; newer pending
 runs can replace older pending runs. Verify the CI outcome for the exact
 release commit, not just the latest workflow status.
 
-See [Yesko Local + Web implementation plan](packaging/docs/YESKO_IMPLEMENTATION_PLAN.md) and [UTCP discovery and private transport](packaging/docs/yesko-web-utcp.md).
+See the [implementation plan](packaging/docs/YESKO_IMPLEMENTATION_PLAN.md),
+[acceptance checklist](packaging/docs/YESKO_ACCEPTANCE.md), and
+[UTCP discovery and private transport](packaging/docs/yesko-web-utcp.md).
 
 ## Cloud CI and release review
 
@@ -183,6 +189,7 @@ See [Yesko Local + Web implementation plan](packaging/docs/YESKO_IMPLEMENTATION_
 [candidate.py](packaging/release/candidate.py) writes an **uncompressed USTAR archive** (`.tar`) with `manifest.json` first. Both `check` and `readiness` require `--archive` and a pinned `--sha256`. They verify the archive digest, inventory, member metadata and regular-file hashes before evaluating the candidate.
 
 - For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate includes `Yesko`, `yesko-mcp`, `yesko-web`, `yesko-image-worker`, `yesko-search-worker`, and `yesko-native-worker`. The default debug package does not qualify.
+- Use `--cargo /absolute/path/to/cargo` for an isolated pinned Rust toolchain. The [managed release pilot](packaging/docs/YESKO_PILOT.md) documents verified staging and disk-only selection for schema 2; it does not restart a service or edit client profiles.
 - An opt-in daemon candidate adds `--include-daemon` to `--include-web` for schema 2. Schema 1 stays unchanged. Release builds default to a bounded 600-second Cargo deadline (debug remains 90 seconds; `--build-timeout-secs` accepts 1–1800). Schema 2 requires an additional candidate-bound `daemon_cohost_e2e.json` and matching evidence; this does not approve a live cutover.
 - Run `check --gate` separately for `codex`, `rollback`, `opencode`, `bun` and `warm_catalog`, writing each `--receipt` as `<gate>.json`. The rollback tests cover the Codex plugin installer, not a production cutover.
 - `readiness --receipts` also requires `web_e2e` and `security` receipts with matching `<gate>.evidence` files. All seven receipts must match the same candidate. `ready_for_review: true` only confirms receipt completeness. `production_approved` stays false. Independent review, user acceptance and a verified rollout and rollback plan are separate requirements.

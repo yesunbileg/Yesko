@@ -1,5 +1,5 @@
 use serde_json::json;
-use yesko_cli::terminal::render;
+use yesko_cli::terminal::{dispatch_input, render, Input};
 use yesko_cli::tui::{Effect, State};
 
 #[test]
@@ -27,7 +27,7 @@ fn control_room_keeps_donor_panels_and_shortcuts_at_each_width() {
         let screen = frame.rows.join("\n");
         for label in [
             "LOCAL CONTROL ROOM",
-            "TUNNEL ONLINE",
+            "FUNNEL LOCAL OK",
             panel,
             "Q close",
             "? keyboard help",
@@ -64,6 +64,33 @@ fn short_overlay_keeps_heading_and_pages_without_losing_back_key() {
         .rows
         .join("\n")
         .contains("Q close"));
+}
+
+#[test]
+fn roomy_overlays_keep_the_donor_rules_and_insets_without_losing_controls() {
+    let cases = [
+        (&[' '][..], "MODULES", "1 Remote Desktop"),
+        (&[' ', '1'][..], "REMOTE DESKTOP", "Press C for native Web"),
+        (&['d'][..], "DEVELOPER TOOLS", "Web MCP tool catalog (24)"),
+        (&['?'][..], "KEYBOARD HELP", "Yesko tui"),
+    ];
+    for (keys, heading, content) in cases {
+        let mut state = State::default();
+        for &key in keys {
+            state.key(key);
+        }
+        let frame = render(&state, &json!({}), 132, 30);
+        // Original UD @095911c tui-overlay.mjs: a one-cell inset rule,
+        // three-cell inset brand header, matching rule, blank section row.
+        let inset_rule = format!("│  {}", "─".repeat(98));
+        assert!(frame.rows[4].starts_with(&inset_rule), "{heading}");
+        assert!(frame.rows[5].starts_with(&format!("│    YESKO / {heading}")));
+        assert!(frame.rows[6].starts_with(&inset_rule), "{heading}");
+        assert_eq!(frame.rows[7].trim_matches(['│', ' ']), "");
+        let screen = frame.rows.join("\n");
+        assert!(screen.contains(content), "{screen}");
+        assert!(screen.contains("Esc/Q back"), "{screen}");
+    }
 }
 
 #[test]
@@ -165,7 +192,8 @@ fn local_and_tunnel_states_are_independent_and_actions_require_support() {
         "canStopTunnel":false,
     });
     let screen = render(&state, &managed, 80, 24).rows.join("\n");
-    assert!(screen.contains("LOCAL OFFLINE") && screen.contains("TUNNEL ONLINE"));
+    assert!(screen.contains("LOCAL OFFLINE") && screen.contains("FUNNEL LOCAL OK"));
+    assert!(!screen.contains("TUNNEL ONLINE"));
     assert!(screen.contains("R restart engine"));
     assert!(!screen.contains("S stop tunnel") && !screen.contains("R refresh"));
 
@@ -173,11 +201,20 @@ fn local_and_tunnel_states_are_independent_and_actions_require_support() {
     let screen = render(&state, &unmanaged, 80, 24).rows.join("\n");
     assert!(screen.contains("LOCAL UNMANAGED") && screen.contains("TUNNEL NOT MANAGED"));
     assert!(screen.contains("R unavailable") && !screen.contains("R restart engine"));
-    assert!(!screen.contains("S stop tunnel") && !screen.contains("TUNNEL ONLINE"));
+    assert!(!screen.contains("S stop tunnel") && !screen.contains("FUNNEL LOCAL OK"));
 
     let unknown = render(&state, &json!({}), 80, 24).rows.join("\n");
     assert!(unknown.contains("LOCAL NOT CHECKED") && unknown.contains("TUNNEL NOT CHECKED"));
     assert!(!unknown.contains("TUNNEL OFFLINE") && !unknown.contains("CONNECTED DEVICE"));
+
+    let mut state = State::default();
+    state.key(' ');
+    state.key('1');
+    let remote = render(&state, &managed, 132, 30).rows.join("\n");
+    assert!(
+        remote.contains("Public reachability not tested."),
+        "{remote}"
+    );
 }
 
 #[test]
@@ -207,7 +244,9 @@ fn user_donor_main_grid_matches_panel_origins_height_and_blank_rows() {
             .iter()
             .all(|line| line.trim().is_empty()));
         assert!(frame.rows[1].starts_with("│ ◉─◇─◉ YESKO"));
-        assert!(frame.rows[2].starts_with("│ LOCAL CONTROL ROOM   ● TUNNEL ONLINE   fixture-host"));
+        assert!(
+            frame.rows[2].starts_with("│ LOCAL CONTROL ROOM   ● FUNNEL LOCAL OK   fixture-host")
+        );
         assert!(frame.rows[h - 5].trim_end().ends_with("01:47:30│"));
         assert!(!frame.rows[h - 5].contains("UPTIME"));
         assert!(frame.rows[h - 3].contains("dashboard · engine stays on   R restart engine"));
@@ -238,7 +277,7 @@ fn donor_missing_observation_does_not_fake_age_uptime_or_live_status() {
     assert!(!screen.rows[4].contains("ago"));
     assert!(screen.rows[2].contains("TUNNEL NOT MANAGED"));
     assert!(screen.rows[10].contains("LOCAL NOT VERIFIED"));
-    assert!(!screen.rows.join("\n").contains("TUNNEL ONLINE"));
+    assert!(!screen.rows.join("\n").contains("FUNNEL LOCAL OK"));
 }
 
 #[test]
@@ -407,7 +446,7 @@ fn pairing_frame_contains_only_a_slot_not_credentials() {
     });
     let card = render(&state, &snapshot, 118, 28);
     let rows = card.rows.join("\n");
-    assert!(rows.contains("Code:"));
+    assert!(rows.contains("PAIRING CODE") || rows.contains("Code:"));
     assert!(rows.contains("09:00"));
     assert!(rows.contains("[P] Cancel code"));
     assert!(!format!("{card:?}").contains("fixture-not-renderable-secret"));
@@ -492,4 +531,217 @@ fn unavailable_pairing_explains_why_without_advertising_secret_actions() {
         .hits
         .iter()
         .any(|hit| matches!(hit.key, 'v' | 'y' | 'b')));
+}
+
+#[test]
+fn connection_shows_canonical_alternate_funnel_ports_but_never_non_funnel_urls() {
+    let mut state = State::default();
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("C opens connection");
+    };
+    state.connection_finished(id, true);
+    for url in [
+        "https://owner.example.ts.net/mcp",
+        "https://owner.example.ts.net:8443/mcp",
+        "https://owner.example.ts.net:10000/mcp",
+    ] {
+        let frame = render(
+            &state,
+            &json!({"webUrl":url,"pendingApprovals":0,"canCopyWebUrl":true,"canPairWeb":true}),
+            80,
+            24,
+        );
+        assert!(frame.rows.join("\n").contains(url), "{url} was not painted");
+        assert!(frame.hits.iter().any(|hit| hit.key == 'u'));
+    }
+    for url in [
+        "https://owner.example.ts.net:443/mcp", // noncanonical explicit default
+        "https://owner.example.ts.net:4000/mcp",
+        "https://owner.example.ts.net:08443/mcp",
+        "https://owner.example.ts.net:8443/mcp?token=no-display",
+        "https://owner.example.ts.net:8443/mcp#no-display",
+        "https://user@owner.example.ts.net:8443/mcp",
+        "https://not-a-funnel.example:8443/mcp",
+    ] {
+        let frame = render(
+            &state,
+            &json!({"webUrl":url,"pendingApprovals":0,"canCopyWebUrl":true,"canPairWeb":true}),
+            80,
+            24,
+        );
+        assert!(!frame.rows.join("\n").contains(url), "{url} was painted");
+        assert!(!frame.hits.iter().any(|hit| hit.key == 'u'));
+    }
+}
+
+#[test]
+fn unverified_connection_does_not_suggest_an_unavailable_url_or_approval() {
+    let mut state = State::default();
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("C opens connection");
+    };
+    state.connection_finished(id, false);
+    let frame = render(&state, &json!({}), 80, 24);
+    let screen = frame.rows.join("\n");
+    assert!(screen.contains("Web endpoint not verified"), "{screen}");
+    assert!(screen.contains("[C] Retry"), "{screen}");
+    assert!(
+        !screen.contains("Add the URL"),
+        "do not suggest an action that needs an unavailable URL:\n{screen}"
+    );
+    assert!(!screen.contains("[A] Allow"), "{screen}");
+    assert!(!screen.contains("[D] Deny"), "{screen}");
+}
+
+#[test]
+fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access() {
+    let mut state = State::default();
+    state.key('d');
+    let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
+    let local = screen.find("Local MCP tools (4)").expect(&screen);
+    let web = screen.find("Web MCP tool catalog (24)").expect(&screen);
+    assert!(local < web, "{screen}");
+    assert!(screen[local..web].contains("window_action"), "{screen}");
+    assert!(!screen[local..web].contains("run_command"), "{screen}");
+    assert!(screen[web..].contains("run_command"), "{screen}");
+    assert!(!screen[web..].contains("window_action"), "{screen}");
+    assert!(screen[web..].contains("OAuth grant"), "{screen}");
+}
+
+#[test]
+fn donor_connection_card_also_fits_the_standard_80_by_24_terminal() {
+    let mut state = State::default();
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("C opens connection");
+    };
+    state.connection_finished(id, true);
+    let frame = render(
+        &state,
+        &json!({
+            "webUrl":"https://owner.example.ts.net/mcp",
+            "pendingApprovals":0, "canCopyWebUrl":true, "canPairWeb":true,
+            "pairingExpiresInSeconds":540
+        }),
+        80,
+        24,
+    );
+    let title = frame
+        .rows
+        .iter()
+        .position(|r| r.contains("CONNECT AN AI CLIENT"))
+        .unwrap();
+    let prefix = frame.rows[title].find("│ CONNECT AN AI CLIENT").unwrap();
+    let column = frame.rows[title][..prefix].chars().count();
+    // Original UD @095911c, connectionPanel(76, 14, {...}); card only, no Yesko shell.
+    let expected = [
+        "╭──────────────────────────────────────────────────────────────────────╮",
+        "│ CONNECT AN AI CLIENT                                                 │",
+        "│ MCP URL + one-time authorization                                     │",
+        "│                                                                      │",
+        "│ SERVER URL                                                           │",
+        "│ https://owner.example.ts.net/mcp                       [U] Copy URL  │",
+        "│                                                                      │",
+        "│ PAIRING CODE                                           Expires 09:00 │",
+        "│ ••••••••••••••••••••••••••••••••                      [Y] Copy code  │",
+        "│                                                                      │",
+        "│  [V] Show code    [C] New code    [B] Copy both                      │",
+        "│ Keep this code private. Valid for one use.                           │",
+        "╰──────────────────────────────────────────────────────────────────────╯",
+    ];
+    for (i, row) in expected.into_iter().enumerate() {
+        let card: String = frame.rows[title - 1 + i]
+            .chars()
+            .skip(column)
+            .take(72)
+            .collect();
+        assert_eq!(card, row, "Donor card row {}", i + 1);
+    }
+    let cancel = frame
+        .hits
+        .iter()
+        .find(|hit| hit.key == 'p')
+        .expect("visible cancel");
+    assert!(frame.rows[cancel.y - 1].contains("[P] Cancel code"));
+    assert_eq!(
+        dispatch_input(
+            &mut state,
+            &frame,
+            Input::Click {
+                x: cancel.x1,
+                y: cancel.y
+            }
+        ),
+        Effect::TogglePairing(id),
+    );
+}
+
+#[test]
+fn donor_connection_card_keeps_original_visual_order_and_alignment() {
+    let mut state = State::default();
+    let Effect::RefreshConnection(id) = state.key('c') else {
+        panic!("C opens connection");
+    };
+    state.connection_finished(id, true);
+    let frame = render(
+        &state,
+        &json!({
+            "webUrl":"https://owner.example.ts.net/mcp",
+            "pendingApprovals":0, "canCopyWebUrl":true, "canPairWeb":true,
+            "pairingExpiresInSeconds":540
+        }),
+        118,
+        28,
+    );
+    let title = frame
+        .rows
+        .iter()
+        .position(|r| r.contains("CONNECT AN AI CLIENT"))
+        .unwrap();
+    // Exact text/spacing reference rendered by UD connection-panel.mjs @095911c.
+    let donor_rows = [
+        "╭────────────────────────────────────────────────────────────────────────────╮",
+        "│ CONNECT AN AI CLIENT                                                       │",
+        "│ MCP URL + one-time authorization                                           │",
+        "│                                                                            │",
+        "│ SERVER URL                                                                 │",
+        "│ https://owner.example.ts.net/mcp                             [U] Copy URL  │",
+        "│                                                                            │",
+        "│ PAIRING CODE                                                 Expires 09:00 │",
+        "│ ••••••••••••••••••••••••••••••••                            [Y] Copy code  │",
+        "│                                                                            │",
+        "│  [V] Show code    [C] New code    [B] Copy both                            │",
+        "│ Keep this code private. Valid for one use.                                 │",
+        "╰────────────────────────────────────────────────────────────────────────────╯",
+    ];
+    let start_byte = frame.rows[title].find("│ CONNECT AN AI CLIENT").unwrap();
+    let start_col = frame.rows[title][..start_byte].chars().count();
+    for (actual, expected) in frame.rows[title - 1..title - 1 + donor_rows.len()]
+        .iter()
+        .zip(donor_rows)
+    {
+        let card: String = actual.chars().skip(start_col).take(78).collect();
+        assert_eq!(card, expected);
+    }
+
+    assert!(frame.rows[title + 1].contains("MCP URL + one-time authorization"));
+    assert!(frame.rows[title + 3].contains("SERVER URL"));
+    let url = &frame.rows[title + 4];
+    assert!(url.contains("https://owner.example.ts.net/mcp") && url.contains("[U] Copy URL"));
+    let label = &frame.rows[title + 6];
+    assert!(label.contains("PAIRING CODE") && label.contains("Expires 09:00"));
+    let code = &frame.rows[title + 7];
+    assert!(code.contains(&"•".repeat(32)) && code.contains("[Y] Copy code"));
+    let actions = &frame.rows[title + 9];
+    let v = actions.find("[V] Show code").unwrap();
+    let c = actions.find("[C] New code").unwrap();
+    let b = actions.find("[B] Copy both").unwrap();
+    assert!(v < c && c < b);
+    assert!(frame.rows[title + 10].contains("Keep this code private. Valid for one use."));
+    assert!(!frame.rows[title..title + 11]
+        .iter()
+        .any(|r| r.contains("Pending owner approvals")));
+    assert!(frame
+        .rows
+        .iter()
+        .any(|r| r.contains("Add the URL in your AI client, then paste the pairing code.")));
 }

@@ -72,6 +72,38 @@ fn web_defaults_and_legacy_job_ids() {
 }
 
 #[test]
+fn web_file_read_accepts_donor_offset_or_length_but_not_mixed_modes() {
+    for args in [
+        json!({"path":"sample.txt","offset":-2.0}),
+        json!({"path":"sample.txt","length":1}),
+        json!({"path":"sample.txt","start_line":2,"max_bytes":16}),
+    ] {
+        assert!(mcp::validate_tool("read_file", &args).is_ok(), "{args}");
+    }
+    for args in [
+        json!({"path":"sample.txt","offset":-9_007_199_254_740_992_i64}),
+        json!({"path":"sample.txt","offset":-0.5}),
+        json!({"path":"sample.txt","length":1001}),
+        json!({"path":"sample.txt","offset":0,"start_line":1}),
+        json!({"path":"sample.txt","length":1,"line_count":1}),
+        json!({"path":"sample.txt","offset":0,"max_bytes":1}),
+        json!({"path":"sample.txt","offset":0,"byte_offset":1}),
+    ] {
+        assert!(mcp::validate_tool("read_file", &args).is_err(), "{args}");
+    }
+}
+
+#[test]
+fn web_search_results_accepts_continuations_past_one_hundred_thousand() {
+    let id = "yesko-s-0123456789abcdef";
+    for offset in [100_001, 2_097_152] {
+        assert!(mcp::validate_tool("search_results", &json!({"id":id,"offset":offset})).is_ok());
+    }
+    assert!(mcp::validate_tool("search_results", &json!({"id":id,"offset":2_097_153})).is_err());
+    assert!(mcp::validate_tool("list_searches", &json!({"offset":100_001})).is_err());
+}
+
+#[test]
 fn every_web_tool_validates_arguments() {
     let process = "yesko-p-0123456789abcdef";
     let search = "yesko-s-0123456789abcdef";

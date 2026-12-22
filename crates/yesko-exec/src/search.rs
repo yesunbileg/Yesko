@@ -21,6 +21,10 @@ use std::{
 pub const LOG_CAP: usize = 4 * 1024 * 1024;
 const META_CAP: usize = 16 * 1024;
 const PAGE_CAP: usize = 2 * LOG_CAP;
+// Each complete match consumes at least one nonempty byte and one separator.
+// Keep the Web search_results schema in sync with this bound.
+const MAX_RESULT_OFFSET: usize = LOG_CAP / 2;
+const MAX_INVENTORY_OFFSET: usize = 100_000;
 const CANCEL_POLL: Duration = Duration::from_millis(15);
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -651,6 +655,13 @@ impl SearchStore {
         {
             return Err(rejected("Invalid file glob"));
         }
+        if !fs::metadata(&self.rg)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+        {
+            return Err(rejected(
+                "Search requires an executable ripgrep at the configured path",
+            ));
+        }
         ensure_state(&self.state)?;
         let _lock = state_lock(&self.state)?;
         let mut running = 0;
@@ -712,7 +723,7 @@ impl SearchStore {
     }
     pub fn search_results(&self, id: &str, offset: usize, limit: usize) -> io::Result<Results> {
         let m = self.meta(id)?;
-        pagination(offset, limit, "Invalid pagination")?;
+        pagination(offset, limit, MAX_RESULT_OFFSET, "Invalid pagination")?;
         let running = self.state_of(&m, false) == State::Running;
         let exit_code = self.exit(id);
         let (log, size) = open_regular(&self.file(id, "log"))?;
@@ -767,7 +778,12 @@ impl SearchStore {
         })
     }
     pub fn list_searches(&self, limit: usize, offset: usize) -> io::Result<Inventory> {
-        pagination(offset, limit, "Invalid search inventory pagination")?;
+        pagination(
+            offset,
+            limit,
+            MAX_INVENTORY_OFFSET,
+            "Invalid search inventory pagination",
+        )?;
         ensure_state(&self.state)?;
         let allowed = self.allowed_directories()?;
         let mut rows = self.metadata(Some(&allowed))?;
@@ -807,8 +823,13 @@ impl SearchStore {
         })
     }
 }
-fn pagination(offset: usize, limit: usize, message: &'static str) -> io::Result<()> {
-    if offset > 100000 || !(1..=100).contains(&limit) {
+fn pagination(
+    offset: usize,
+    limit: usize,
+    max_offset: usize,
+    message: &'static str,
+) -> io::Result<()> {
+    if offset > max_offset || !(1..=100).contains(&limit) {
         Err(rejected(message))
     } else {
         Ok(())

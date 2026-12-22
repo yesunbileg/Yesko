@@ -1,4 +1,5 @@
 use serde_json::json;
+use yesko_cli::terminal::{dispatch_input, render, Input};
 use yesko_cli::tui::{Effect, Page, State};
 use yesko_cli::{parse_gpt, parse_omni, rpc_exit, Cli, Gpt, Worker};
 
@@ -154,11 +155,49 @@ fn connection_generation_and_copy_are_guarded() {
     assert_eq!(state.key('c'), Effect::None);
     assert_eq!(state.key('y'), Effect::None);
     state.connection_finished(id, true);
-    assert_eq!(state.key('u'), Effect::CopyUrl(id));
-    assert_eq!(state.key('a'), Effect::ApproveConnection(id));
-    assert_eq!(state.key('d'), Effect::DenyConnection(id));
-    assert_eq!(state.key('v'), Effect::None);
+    let mut snapshot = json!({
+        "webUrl":"https://owner.example.ts.net/mcp",
+        "canCopyWebUrl":true, "canPairWeb":true, "pendingApprovals":0
+    });
+    let inactive = render(&state, &snapshot, 80, 24);
+    assert_eq!(
+        dispatch_input(&mut state, &inactive, Input::Key('u')),
+        Effect::CopyUrl(id),
+    );
+    for key in ['v', 'y', 'b', 'p'] {
+        assert_eq!(
+            dispatch_input(&mut state, &inactive, Input::Key(key)),
+            Effect::None,
+            "{key:?} is hidden with no active pairing code"
+        );
+    }
+    snapshot["pairingExpiresInSeconds"] = json!(540);
+    let active = render(&state, &snapshot, 80, 24);
+    assert_eq!(
+        dispatch_input(&mut state, &active, Input::Key('v')),
+        Effect::ToggleReveal(id)
+    );
+    let show = active.hits.iter().find(|hit| hit.key == 'v').unwrap();
     assert_eq!(state.key('\u{1b}'), Effect::Redraw);
-    state.connection_finished(id, true); // stale callback must not restore a code
-    assert_eq!(state.key('y'), Effect::None);
+    let Effect::RefreshConnection(current) = state.key('c') else {
+        panic!("expected fresh generation")
+    };
+    assert_ne!(id, current);
+    assert_eq!(state.connection_finished(id, true), Effect::None);
+    assert!(state.connection_pending()); // stale callback did not replace the new pending request
+    assert_eq!(
+        dispatch_input(
+            &mut state,
+            &active,
+            Input::Click {
+                x: show.x1,
+                y: show.y
+            }
+        ),
+        Effect::None,
+    );
+    assert_eq!(
+        dispatch_input(&mut state, &active, Input::Key('y')),
+        Effect::None,
+    );
 }

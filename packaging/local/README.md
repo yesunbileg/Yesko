@@ -47,13 +47,17 @@ resource and current local OAuth requests. `A`/`D` still act only on the
 selected, fully visible, unexpired request. The client's PKCE callback
 receives its authorization code; the terminal does not show OAuth tokens.
 
-For Claude using the configured Tailscale Funnel URL, press `P` on the
-verified managed connection card to create a one-use pairing code. Add the
-public URL in Claude, choose **Connect**, and enter the code only on the Yesko
-consent page. The code is displayed in the local terminal, expires within ten
-minutes, and is not copied by `U`. Press `P` again while the code is visible to
-cancel it. Leaving the card hides the code; creating a new one replaces it.
-`U` explicitly copies only the public URL when `wl-copy` is installed.
+For Claude using the configured Tailscale Funnel URL, press `C` on the
+verified connection card to create or replace a one-use pairing code. The
+code is hidden until `V` reveals it. Add the public URL in Claude, choose
+**Connect**, and enter the code only on the Yesko consent page. `P` cancels
+the code. It also expires within ten minutes and is cleared after use.
+With `wl-copy`, `U` copies only the public URL, `Y` copies the code, and `B`
+copies both. Paste a pairing code privately, never into a shared chat.
+
+Keep the installed `Yesko` and `yeskod` together with the worker binaries from
+the same verified release. Replacing only one launcher can leave the terminal
+unable to recognize the running engine. See [verified staging and rollback](../docs/YESKO_PILOT.md#release-and-rollback).
 
 Tailscale Funnel and OpenAI Secure MCP Tunnel are different transports.
 The dashboard checks the configured Funnel URL and loopback mapping without

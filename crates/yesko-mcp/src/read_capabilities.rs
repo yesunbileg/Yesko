@@ -820,6 +820,27 @@ where
 
             let vf = verified_read_files(root.as_ref().clone());
 
+            if !legacy && yesko_contract::mcp::uses_donor_line_range(&args) {
+                // Validated against the safe-integer donor contract before
+                // dispatch. The bounded read uses the identical file guard.
+                let offset = args["offset"].as_f64().unwrap_or(0.0) as i64;
+                let length = args["length"].as_f64().unwrap_or(100.0) as usize;
+                let page = vf
+                    .read_text_range(&confined, offset, length, TEXT_BYTES)
+                    .map_err(map_file_error)?;
+                return Ok(json_text(
+                    json!({
+                        "path": raw,
+                        "offset": page.offset,
+                        "length": page.length,
+                        "totalLines": page.total_lines,
+                        "text": page.text,
+                        "nextOffset": page.next_offset,
+                        "truncated": page.truncated
+                    }),
+                    false,
+                ));
+            }
             if legacy {
                 let cur = vf
                     .current(&confined, 256 * 1024)
@@ -1065,6 +1086,40 @@ mod paging_r3_tests {
             serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["content"], "legacy text");
         assert!(payload.get("start_line").is_none());
+    }
+
+    #[test]
+    fn web_read_file_preserves_donor_line_paging_and_native_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("fixture.txt"), "first\r\nsecond\nthird").unwrap();
+        let reg = registry(dir.path());
+        let read = |args| {
+            let reply = reg.invoke_tool("read_file", args, Arc::new(AtomicBool::new(false)))?;
+            Ok::<Value, ToolFailure>(
+                serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap(),
+            )
+        };
+
+        let page = read(json!({"path":"fixture.txt","offset":-2,"length":1.0})).unwrap();
+        assert_eq!(
+            page,
+            json!({"path":"fixture.txt","offset":1,"length":1,"totalLines":3,
+                "text":"second\n","nextOffset":2,"truncated":true})
+        );
+        let tail = read(json!({"path":"fixture.txt","offset":page["nextOffset"]})).unwrap();
+        assert_eq!(tail["text"], "third");
+        assert_eq!(tail["nextOffset"], Value::Null);
+        let first = read(json!({"path":"fixture.txt","length":1})).unwrap();
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["text"], "first\r\n");
+
+        let native = read(json!({"path":"fixture.txt","start_line":2,"line_count":1})).unwrap();
+        assert_eq!(native["content"], "second\n");
+        assert_eq!(native["next_line"], 3);
+        assert_eq!(
+            read(json!({"path":"fixture.txt","offset":-1,"byte_offset":1})),
+            Err(ToolFailure::InvalidArguments)
+        );
     }
 
     fn fixture(root: &Path) {

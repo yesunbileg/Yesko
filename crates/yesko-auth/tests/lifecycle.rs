@@ -272,6 +272,9 @@ fn pairing_is_private_single_use_and_expires() {
 #[test]
 fn public_refresh_rotates_and_durable_replay_revokes_only_its_family() {
     let dir = tempfile::tempdir().unwrap();
+    // The issuer intentionally rejects group/other access. Do not leave the
+    // security-sensitive fixture's permissions up to the runner's umask.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("issuer.json");
     let mut owner = OAuth::open(config(), Some(path.clone()), vec![], 100).unwrap();
     let mut public = client("paired-public");

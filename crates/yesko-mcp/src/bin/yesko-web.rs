@@ -136,5 +136,5 @@ fn run() -> Result<(), String> {
     }
 }
 fn usage() -> String {
-    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope yesko:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nStatic PKCE clients only. When using --root /, name the private state directory .yesko-web-private. External TLS/tunnel routing is configured separately.".into()
+    "Usage: yesko-web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope yesko:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       yesko-web pending --state-dir /private/existing/state\n       yesko-web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nConfigured PKCE clients require owner approval. The configured Claude callback may also use owner-armed one-use pairing. When using --root /, name the private state directory .yesko-web-private. External TLS/tunnel routing is configured separately.".into()
 }

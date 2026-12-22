@@ -50,7 +50,7 @@ fn dashboard_renders_status_and_never_trusts_terminal_controls() {
     let s = State::default();
     let snapshot = json!({"host":"fixture\u{1b}[2J\nmalicious", "tunnelStatus":"ready", "events":[{"tool":"run_command","status":"timedOut","mayHavePartiallyCompleted":true}]});
     let f = render(&s, &snapshot, 80, 18);
-    assert!(f.rows.iter().any(|s| s.contains("TUNNEL ONLINE")));
+    assert!(f.rows.iter().any(|s| s.contains("FUNNEL LOCAL OK")));
     assert!(f.rows.iter().any(|s| s.contains("verify before retry")));
     assert!(f
         .rows

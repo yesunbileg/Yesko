@@ -56,6 +56,123 @@ fn request_with_host(
         body: body.into(),
     }
 }
+fn list_only_fixture() -> (tempfile::TempDir, std::path::PathBuf, Running, SocketAddr) {
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let fixture = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fixture.path().join("workspace");
+    let state = fixture.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_yesko-web"));
+    server
+        .args(["serve", "--root"])
+        .arg(&root)
+        .arg("--state-dir")
+        .arg(&state)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--resource",
+            RESOURCE,
+            "--scope",
+            yesko_mcp::http_policy::TOOLS_SCOPE,
+            "--client",
+            "a=https://client.fixture/callback",
+            "--capability",
+            "list_files",
+            "--loopback-only",
+        ]);
+    let (server, addr) = start_command(server);
+    (fixture, state, server, addr)
+}
+
+#[test]
+fn anonymous_mcp_discovery_get_and_post_return_oauth_challenge() {
+    let (_fixture, state, _server, addr) = list_only_fixture();
+    for method in ["GET", "HEAD", "POST"] {
+        let response = request(addr, method, "/mcp", "", "");
+        assert_eq!(response.status, 401, "{method} did not advertise OAuth");
+        assert!(response.header("www-authenticate").is_some_and(|v|
+            v.contains("resource_metadata=\"https://fixture.example/.well-known/oauth-protected-resource/mcp\"")));
+    }
+    assert_eq!(
+        request(
+            addr,
+            "GET",
+            "/mcp",
+            "Origin: https://foreign.example\r\n",
+            ""
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        request_with_host(addr, "wrong.example", "GET", "/mcp", "", "").status,
+        403
+    );
+
+    let auth_code = code(&approve(
+        addr,
+        &state,
+        &authorize("discovery", "a"),
+        "--allow",
+    ));
+    let issued = token(addr, &auth_code, "a", VERIFIER).json();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        issued["access_token"].as_str().unwrap()
+    );
+    let authenticated_get = request(addr, "GET", "/mcp", &auth, "");
+    assert_eq!(authenticated_get.status, 405);
+    assert_eq!(authenticated_get.header("allow"), Some("POST"));
+    let headers = format!("{auth}Content-Type: application/json\r\n");
+    assert_eq!(
+        request(addr, "POST", "/mcp", &headers, &init().to_string()).status,
+        406
+    );
+}
+
+#[test]
+fn legacy_http_uses_the_negotiated_version_when_the_header_is_omitted() {
+    let (_fixture, state, _server, addr) = list_only_fixture();
+    let auth_code = code(&approve(
+        addr,
+        &state,
+        &authorize("legacy-negotiation", "a"),
+        "--allow",
+    ));
+    let issued = token(addr, &auth_code, "a", VERIFIER).json();
+    let access = issued["access_token"].as_str().unwrap();
+    let mut initialize = init();
+    initialize["params"]["protocolVersion"] = json!("2025-06-18");
+    let initialized = mcp(addr, access, None, initialize);
+    assert_eq!(initialized.status, 200);
+    assert_eq!(
+        initialized.json()["result"]["protocolVersion"],
+        "2025-06-18"
+    );
+    let sid = initialized.header("mcp-session-id").unwrap();
+    let headers = format!(
+        "Authorization: Bearer {access}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMcp-Session-Id: {sid}\r\n"
+    );
+    let notify = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
+    let admitted = request(addr, "POST", "/mcp", &headers, &notify);
+    assert_eq!(admitted.status, 202, "{}", admitted.body);
+
+    let list = rpc(2, "tools/list", json!({})).to_string();
+    let explicit_mismatch = format!("{headers}MCP-Protocol-Version: 2025-03-26\r\n");
+    let rejected = request(addr, "POST", "/mcp", &explicit_mismatch, &list);
+    assert_eq!(rejected.status, 400);
+    assert_eq!(rejected.json()["error"], "protocol_version_mismatch");
+
+    let listed = request(addr, "POST", "/mcp", &headers, &list);
+    assert_eq!(listed.status, 200);
+    let listed = listed.json();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "list_files");
+}
+
 #[test]
 fn listener_authority_is_exact_without_loosening_web_auth() {
     use std::{fs, os::unix::fs::DirBuilderExt};

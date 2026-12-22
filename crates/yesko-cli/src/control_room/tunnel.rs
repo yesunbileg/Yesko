@@ -2,7 +2,7 @@
 //! Never starts/stops Funnel, reaches the public URL, or sends credentials.
 use serde_json::Value;
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     os::fd::AsRawFd,
     process::{Child, Command, Stdio},
@@ -13,16 +13,19 @@ use std::{
 const BUDGET: Duration = Duration::from_millis(1500);
 const ORIGIN_BUDGET: Duration = Duration::from_millis(250);
 const MAX_STATUS: usize = 64 * 1024;
+const MAX_ORIGIN_HEADERS: usize = 4096;
 
 struct Expected {
     authority: String,
     port: String,
     listen: SocketAddr,
     proxy: String,
+    metadata: String,
 }
 
 fn expected(resource: &str, listen: &str) -> Option<Expected> {
-    let authority = resource.strip_prefix("https://")?.strip_suffix("/mcp")?;
+    let origin = resource.strip_suffix("/mcp")?;
+    let authority = origin.strip_prefix("https://")?;
     let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "443"));
     if !matches!(port, "443" | "8443" | "10000")
         || host.len() > 253
@@ -50,6 +53,7 @@ fn expected(resource: &str, listen: &str) -> Option<Expected> {
         port: port.into(),
         listen: addr,
         proxy: format!("http://{addr}"),
+        metadata: format!("{origin}/.well-known/oauth-protected-resource/mcp"),
     })
 }
 
@@ -85,16 +89,65 @@ fn configured(status: &Value, wanted: &Expected) -> bool {
 }
 
 fn loopback_ready(wanted: &Expected, deadline: Instant) -> bool {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .is_some_and(|left| {
-            TcpStream::connect_timeout(&wanted.listen, left.min(ORIGIN_BUDGET)).is_ok()
-        })
+    let deadline = deadline.min(Instant::now() + ORIGIN_BUDGET);
+    probe_origin(wanted, deadline).unwrap_or(false)
 }
 
-/// True proves the expected local Funnel mapping and TCP origin only. It
-/// does not prove external reachability, Web authentication or tool access.
+fn probe_origin(wanted: &Expected, deadline: Instant) -> io::Result<bool> {
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    };
+    let mut stream = TcpStream::connect_timeout(&wanted.listen, remaining()?)?;
+    stream.set_write_timeout(Some(remaining()?))?;
+    // HEAD never sends credentials or invokes a tool. Do not follow redirects
+    // or use the public URL as a destination, even if a header supplies it.
+    write!(
+        stream,
+        "HEAD /mcp HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        wanted.listen
+    )?;
+    let mut headers = [0; MAX_ORIGIN_HEADERS];
+    let mut used = 0;
+    while used < headers.len() {
+        stream.set_read_timeout(Some(remaining()?))?;
+        let n = stream.read(&mut headers[used..])?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+        if let Some(end) = headers[..used].windows(4).position(|v| v == b"\r\n\r\n") {
+            return Ok(matches_oauth_challenge(&headers[..end], &wanted.metadata));
+        }
+    }
+    Ok(false)
+}
+
+fn matches_oauth_challenge(headers: &[u8], metadata: &str) -> bool {
+    let Ok(headers) = std::str::from_utf8(headers) else {
+        return false;
+    };
+    let mut lines = headers.split("\r\n");
+    if !lines.next().is_some_and(|line| {
+        let mut status = line.split_ascii_whitespace();
+        status.next() == Some("HTTP/1.1") && status.next() == Some("401")
+    }) {
+        return false;
+    }
+    let challenge = format!("Bearer error=\"invalid_token\", resource_metadata=\"{metadata}\"");
+    let mut values = lines.filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("www-authenticate")
+            .then(|| value.trim_matches([' ', '\t']))
+    });
+    values.next() == Some(challenge.as_str()) && values.next().is_none()
+}
+
+/// True checks only the configured local Funnel mapping and the expected
+/// origin's OAuth discovery response. Public reachability, login and tool
+/// access still require separate checks.
 pub(super) fn funnel_matches(resource: &str, listen: &str) -> bool {
     let Some(wanted) = expected(resource, listen) else {
         return false;
@@ -272,19 +325,62 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_loopback_fixture_is_reachable_within_the_deadline() {
+    fn an_open_tcp_port_without_mcp_discovery_is_not_ready() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let direct = expected(RESOURCE, &addr.to_string()).unwrap();
         let config = fixture(443, &format!("http://{addr}"));
         assert!(configured(&config, &direct));
-        assert!(loopback_ready(
+        assert!(!loopback_ready(
             &direct,
             Instant::now() + Duration::from_secs(1)
         ));
         assert!(!loopback_ready(
             &direct,
             Instant::now() - Duration::from_millis(1)
+        ));
+    }
+
+    fn serve_fixture(status: &str, metadata: &str) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let direct = expected(RESOURCE, &addr.to_string()).unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nWWW-Authenticate: Bearer error=\"invalid_token\", resource_metadata=\"{metadata}\"\r\n\r\n"
+        );
+        let serve = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 1024 {
+                let mut byte = [0];
+                if stream.read_exact(&mut byte).is_err() {
+                    return false;
+                }
+                request.push(byte[0]);
+            }
+            let expected_request =
+                format!("HEAD /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(response.as_bytes()).is_ok() && request == expected_request.as_bytes()
+        });
+        let ready = loopback_ready(&direct, Instant::now() + Duration::from_secs(1));
+        assert!(
+            serve.join().unwrap(),
+            "expected a credential-free loopback HEAD probe"
+        );
+        ready
+    }
+
+    #[test]
+    fn requires_401_with_the_exact_configured_oauth_metadata() {
+        let metadata = "https://example.owner-tail.ts.net/.well-known/oauth-protected-resource/mcp";
+        assert!(serve_fixture("401 Unauthorized", metadata));
+        assert!(!serve_fixture("200 OK", metadata));
+        assert!(!serve_fixture(
+            "401 Unauthorized",
+            "https://other.owner-tail.ts.net/.well-known/oauth-protected-resource/mcp"
         ));
     }
 }

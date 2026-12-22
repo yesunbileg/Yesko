@@ -132,7 +132,7 @@ fn write_pairing_code(
 ) -> io::Result<()> {
     write!(writer, "\x1b[{};{}H", slot.y, slot.x)?;
     if color {
-        writer.write_all(tone_color(Tone::Pale))?;
+        writer.write_all(tone_color(Tone::Gold))?;
     }
     writer.write_all(code.as_bytes())?;
     if color {
@@ -288,9 +288,10 @@ fn consume_painted_approval(
 mod approval_input_tests {
     use super::{
         consume_painted_approval, dispatch_input, render, valid_pairing_code, write_pairing_code,
-        Effect, Input, State,
+        App, Effect, EngineEvent, Input, State,
     };
     use serde_json::json;
+    use std::{path::Path, sync::mpsc};
 
     #[test]
     fn only_the_painted_request_and_generation_can_be_decided_once() {
@@ -305,6 +306,30 @@ mod approval_input_tests {
     }
 
     #[test]
+    fn restart_clears_stale_tunnel_readiness_until_a_fresh_probe() {
+        // Use a pending, in-process verification job: no service or socket
+        // operation is needed to exercise dashboard state during a restart.
+        let mut app = App::new(Path::new("/"), None);
+        app.engine_attached = true;
+        app.snapshot["webListening"] = json!(true);
+        app.snapshot["tunnelStatus"] = json!("ready");
+        let (tx, rx) = mpsc::channel();
+        app.engine_job = Some(rx);
+
+        app.begin_restart();
+        assert!(app.restart_queued);
+        assert_ne!(app.snapshot["tunnelStatus"], "ready");
+
+        app.snapshot["tunnelStatus"] = json!("ready");
+        tx.send(EngineEvent::Restart(Ok(()))).unwrap();
+        assert!(app.poll_engine());
+        assert_ne!(app.snapshot["tunnelStatus"], "ready");
+        assert!(app.snapshot["webListening"].is_null());
+        assert_eq!(app.snapshot["daemonStatus"], "connected");
+        assert_eq!(app.snapshot["canRestartEngine"], false);
+    }
+
+    #[test]
     fn pairing_slot_is_safe_and_matches_terminal_coordinates() {
         let mut state = State::default();
         let Effect::RefreshConnection(id) = state.key('c') else {
@@ -313,6 +338,7 @@ mod approval_input_tests {
         state.connection_finished(id, true);
         let snapshot = json!({
             "webUrl": "https://owner.example.ts.net/mcp",
+            "pendingApprovals": 0,
             "canPairWeb": true,
             "pairingExpiresInSeconds": 540,
             "pairingRevealed": true
@@ -332,11 +358,11 @@ mod approval_input_tests {
             let frame = render(&state, &snapshot, width, height);
             let slot = frame.pairing_slot.expect("reserved code slot");
             let row = &frame.rows[slot.y - 1];
-            assert!(row
-                .chars()
-                .take(slot.x - 1)
-                .collect::<String>()
-                .ends_with("Code: "));
+            let prefix = row.chars().take(slot.x - 1).collect::<String>();
+            assert!(
+                prefix.ends_with("Code: ")
+                    || (prefix.ends_with("│ ") && frame.rows[slot.y - 2].contains("PAIRING CODE"))
+            );
             assert_eq!(
                 row.chars()
                     .skip(slot.x - 1)
@@ -701,6 +727,7 @@ impl<'a> App<'a> {
             "active",
             "averageDurationMs",
             "webListening",
+            "tunnelStatus",
             "engineUptimeSeconds",
             "toolCalls",
             "events",
@@ -743,6 +770,7 @@ impl<'a> App<'a> {
             self.restart_queued = true;
             self.painted_approval = None;
             self.snapshot["canResolveApprovals"] = json!(false);
+            self.snapshot["tunnelStatus"] = Value::Null;
             return;
         }
         let Some(selected) = self.restart_selected.take() else {
@@ -828,10 +856,10 @@ impl<'a> App<'a> {
                         self.restart_queued = false;
                         self.engine_attached = false;
                         self.snapshot["daemonStatus"] = json!("unverified");
-                        self.snapshot["tunnelStatus"] = json!("unmanaged");
                         self.snapshot["canResolveApprovals"] = json!(false);
                         self.snapshot["canRestartEngine"] = json!(false);
                         self.clear_activity();
+                        self.snapshot["tunnelStatus"] = json!("unmanaged");
                     }
                     EngineEvent::Restart(result) => {
                         self.clear_pairing_context();
@@ -840,15 +868,19 @@ impl<'a> App<'a> {
                         self.restarting = false;
                         self.restart_queued = false;
                         self.clear_activity();
-                        self.snapshot["daemonStatus"] = json!("unreachable");
                         self.snapshot["canRestartEngine"] = json!(false);
                         if result.is_ok() {
+                            // The restart worker already verified a new ready
+                            // Local socket. Web/tunnel and controls still need
+                            // a fresh activity probe for that new generation.
+                            self.snapshot["daemonStatus"] = json!("connected");
                             self.state = State::default();
                             self.dashboard_started = Instant::now();
                             self.notice(
                                 "Yesko engine restarted and new Local connection verified.",
                             );
                         } else {
+                            self.snapshot["daemonStatus"] = json!("unverified");
                             self.notice("Restart not confirmed. Check the managed Yesko service.");
                         }
                         self.next_probe = Instant::now();

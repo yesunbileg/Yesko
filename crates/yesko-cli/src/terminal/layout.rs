@@ -3,6 +3,7 @@
 use super::{Frame, Hit, PairingSlot, Tone, PAIRING_CODE_LEN};
 use crate::tui::{Page, State};
 use serde_json::Value;
+use yesko_mcp::server::{local_tool_ids, web_tool_ids};
 
 type Row = (String, Tone);
 type Rows = Vec<Row>;
@@ -43,7 +44,9 @@ fn metric(snapshot: &Value, key: &str) -> String {
 
 fn tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
     match snapshot["tunnelStatus"].as_str() {
-        Some("ready") => ("TUNNEL ONLINE", Tone::Good),
+        // The probe verifies the local Funnel mapping and origin, not the
+        // public route from a third-party client.
+        Some("ready") => ("FUNNEL LOCAL OK", Tone::Good),
         Some("starting") => ("TUNNEL STARTING", Tone::Notice),
         Some("offline" | "stopped") => ("TUNNEL OFFLINE", Tone::Failure),
         Some("unavailable") => ("TUNNEL UNAVAILABLE", Tone::Notice),
@@ -707,51 +710,73 @@ fn registered_count(snapshot: &Value) -> String {
         .map_or("--".into(), |names| names.len().to_string())
 }
 
+fn developer_tool_inventory() -> Vec<String> {
+    let local = local_tool_ids();
+    let web = web_tool_ids();
+    let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for &name in web {
+        let group = if name.starts_with("process_") || name.starts_with("run_") {
+            1
+        } else if name.starts_with("search_") || name == "list_searches" {
+            2
+        } else if name.starts_with("desktop_") || name == "capture_screenshot" {
+            3
+        } else {
+            0
+        };
+        groups[group].push(name);
+    }
+    let mut rows = vec![
+        format!("Local MCP tools ({})", local.len()),
+        local.join(" · "),
+        format!("Web MCP tool catalog ({})", web.len()),
+        "Web access depends on the configured tools and OAuth grant.".into(),
+    ];
+    rows.extend(
+        ["Files", "Process", "Search", "Desktop"]
+            .into_iter()
+            .zip(groups)
+            .filter(|(_, tools)| !tools.is_empty())
+            .map(|(name, tools)| format!("{name}: {}", tools.join(" · "))),
+    );
+    rows.extend([
+        "Your AI client manages optional plugins: Design Router, Exa, Context7.".into(),
+        "The control room does not launch other plugins.".into(),
+    ]);
+    rows
+}
+
 fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows {
     let (heading, options): (&str, Vec<String>) = match state.page() {
         Page::Home => (
             "MODULES",
             vec![
+                "Choose a module by pressing its number.".into(),
                 "1 Remote Desktop".into(),
                 "4 Developer Tools".into(),
-                "Choose a module by pressing its number.".into(),
             ],
         ),
-        Page::Remote => (
-            "REMOTE DESKTOP",
-            vec![
-                format!(
-                    "{} | {} | Local catalog {}",
-                    daemon_status(snapshot).0,
-                    tunnel_status(snapshot).0,
-                    registered_count(snapshot)
-                ),
+        Page::Remote => {
+            let mut options = vec![format!(
+                "{} | {} | Local catalog {}",
+                daemon_status(snapshot).0,
+                tunnel_status(snapshot).0,
+                registered_count(snapshot)
+            )];
+            if snapshot["tunnelStatus"] == "ready" {
+                options.push(
+                    "Funnel local route and OAuth challenge checked. Public reachability not tested."
+                        .into(),
+                );
+            }
+            options.extend([
                 "Local: open the Yesko MCP session from your AI client.".into(),
                 "Web: use the same yeskod with --web-config.".into(),
                 "Press C for native Web connection and approval information.".into(),
-            ],
-        ),
-        Page::Tools => (
-            "DEVELOPER TOOLS",
-            vec![
-                "Local MCP tools".into(),
-                snapshot["registeredTools"]
-                    .as_array()
-                    .map(|names| {
-                        names
-                            .iter()
-                            .take(16)
-                            .filter_map(Value::as_str)
-                            .map(clean)
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    })
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "No Local tool catalog attached".into()),
-                "Your AI client manages optional plugins: Design Router, Exa, Context7.".into(),
-                "The control room does not launch other plugins.".into(),
-            ],
-        ),
+            ]);
+            ("REMOTE DESKTOP", options)
+        }
+        Page::Tools => ("DEVELOPER TOOLS", developer_tool_inventory()),
         Page::Help => (
             "KEYBOARD HELP",
             vec![
@@ -776,6 +801,33 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
         ),
         _ => return Vec::new(),
     };
+    // Match the original UD non-C menu chrome (one-space rule insets,
+    // three-space title inset and blank section row) only when it cannot
+    // displace any functional content. Keep the dense paged layout otherwise.
+    const CHROME: usize = 4;
+    if width >= 48 && height > CHROME {
+        let inset_options: Vec<_> = options.iter().flat_map(|s| wrap(s, width - 2)).collect();
+        if inset_options.len() <= height - CHROME {
+            let rule_width = if width > 100 {
+                (width - 4).min(98)
+            } else {
+                (width - 3).max(30)
+            };
+            let rule = format!(" {}", "─".repeat(rule_width));
+            let mut rows = vec![
+                row(rule.clone(), Tone::Border),
+                row(format!("   YESKO / {heading}"), Tone::Gold),
+                row(rule, Tone::Border),
+                row("", Tone::Text),
+            ];
+            rows.extend(
+                inset_options
+                    .into_iter()
+                    .map(|option| row(format!("  {option}"), Tone::Text)),
+            );
+            return rows;
+        }
+    }
     let options: Vec<_> = options.iter().flat_map(|s| wrap(s, width)).collect();
     let slots = height.saturating_sub(1).max(1);
     let pages = options.len().div_ceil(slots).max(1);
@@ -798,9 +850,18 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
 
 fn web_url(snapshot: &Value) -> Option<&str> {
     let url = snapshot["webUrl"].as_str()?;
-    let host = url.strip_prefix("https://")?.strip_suffix("/mcp")?;
+    let authority = url.strip_prefix("https://")?.strip_suffix("/mcp")?;
+    let host = match authority.rsplit_once(':') {
+        // Match the native Funnel HTTPS ports. An explicit :443 is not the
+        // canonical owner-config resource, so only the implicit default fits.
+        Some((host, "8443" | "10000")) => host,
+        Some(_) => return None,
+        None => authority,
+    };
     (host.len() <= 253
-        && host.ends_with(".ts.net")
+        && host
+            .strip_suffix(".ts.net")
+            .is_some_and(|prefix| prefix.contains('.'))
         && host.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -808,7 +869,7 @@ fn web_url(snapshot: &Value) -> Option<&str> {
                 && !label.ends_with('-')
                 && label
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         }))
     .then_some(url)
 }
@@ -1109,6 +1170,117 @@ fn connection_body(
     view
 }
 
+/// Render the original UD donor card when a live code and the full card fit.
+/// Approval requests and genuinely compact terminals retain the exact safe review
+/// and compact connection paths instead of hiding actions or clipping a code.
+fn donor_pairing_body(
+    state: &State,
+    snapshot: &Value,
+    width: usize,
+    height: usize,
+) -> Option<ConnectionView> {
+    const COPY_URL: &str = " [U] Copy URL ";
+    const COPY_CODE: &str = " [Y] Copy code ";
+    const PRIVATE: &str = "Keep this code private. Valid for one use.";
+    // Thirteen donor rows, plus at least one row outside the box for Yesko's
+    // additional explicit Cancel action. Size by painted content, not the
+    // donor's 78-cell width cap (the ordinary 80-column shell has 72 cells).
+    const MIN_HEIGHT: usize = 14;
+    let url = web_url(snapshot)?;
+    let seconds = snapshot["pairingExpiresInSeconds"]
+        .as_u64()
+        .filter(|seconds| (1..=600).contains(seconds))?;
+    let can_copy = snapshot["canCopyWebUrl"] == true;
+    if width < PRIVATE.len()
+        || height < MIN_HEIGHT
+        || (can_copy && width < PAIRING_CODE_LEN + COPY_CODE.len() + 2)
+        || state.connection_pending()
+        || !state.connection_available()
+        || snapshot["pendingApprovals"] != 0
+        || snapshot["canPairWeb"] != true
+        || url.chars().count() + if can_copy { COPY_URL.len() + 2 } else { 0 } > width
+    {
+        return None;
+    }
+
+    let mut view = ConnectionView::default();
+    view.pairing_actions_visible = true;
+    view.text("CONNECT AN AI CLIENT", Tone::Gold);
+    view.text("MCP URL + one-time authorization", Tone::Muted);
+    view.rows.push(Line::new());
+    view.text("SERVER URL", Tone::Muted);
+    if can_copy {
+        let gap = " ".repeat(width - url.chars().count() - COPY_URL.len());
+        view.button_line(
+            &[
+                (None, url, Tone::Text),
+                (None, &gap, Tone::Text),
+                (Some('u'), COPY_URL, Tone::Secondary),
+            ],
+            width,
+        );
+    } else {
+        view.text(url, Tone::Text);
+    }
+    view.rows.push(Line::new());
+    let expires = format!("Expires {:02}:{:02}", seconds / 60, seconds % 60);
+    let gap = " ".repeat(width - "PAIRING CODE".len() - expires.len());
+    view.button_line(
+        &[
+            (None, "PAIRING CODE", Tone::Muted),
+            (None, &gap, Tone::Text),
+            (None, &expires, Tone::Good),
+        ],
+        width,
+    );
+    let revealed = snapshot["pairingRevealed"] == true;
+    let code = if revealed {
+        view.pairing_slot = Some(PairingSlot {
+            x: 1,
+            y: view.rows.len() + 1,
+        });
+        " ".repeat(PAIRING_CODE_LEN)
+    } else {
+        "•".repeat(PAIRING_CODE_LEN)
+    };
+    if can_copy {
+        let gap = " ".repeat(width - PAIRING_CODE_LEN - COPY_CODE.len());
+        view.button_line(
+            &[
+                (None, &code, Tone::Gold),
+                (None, &gap, Tone::Text),
+                (Some('y'), COPY_CODE, Tone::Primary),
+            ],
+            width,
+        );
+    } else {
+        view.text(code, Tone::Gold);
+    }
+    view.rows.push(Line::new());
+    let mut actions = vec![
+        (
+            Some('v'),
+            if revealed {
+                " [V] Hide code "
+            } else {
+                " [V] Show code "
+            },
+            Tone::Secondary,
+        ),
+        (None, "  ", Tone::Text),
+        (Some('c'), " [C] New code ", Tone::Secondary),
+    ];
+    if can_copy {
+        actions.extend([
+            (None, "  ", Tone::Text),
+            (Some('b'), " [B] Copy both ", Tone::Secondary),
+        ]);
+    }
+    view.button_line(&actions, width);
+    view.text(PRIVATE, Tone::Muted);
+    Some(view)
+}
+
 fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> ConnectionView {
     if height == 0 || width == 0 {
         return ConnectionView::default();
@@ -1120,7 +1292,10 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
     let indent = (width - card_width) / 2;
     let inside = card_width - 4;
     let available = height - 2;
-    let mut view = connection_body(state, snapshot, inside, available, height >= 16);
+    let donor_view = donor_pairing_body(state, snapshot, inside, height);
+    let donor_style = donor_view.is_some();
+    let mut view = donor_view
+        .unwrap_or_else(|| connection_body(state, snapshot, inside, available, height >= 16));
     if snapshot["canResolveApprovals"] == true && !view.approval_actions_visible {
         // Recover the donor’s compact mode when the full human-readable
         // request fits only without decorative spacing.
@@ -1144,7 +1319,14 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
     }
     let mut boxed = vec![vec![
         spaces(indent),
-        row(border(card_width, '╭', '╮'), Tone::Gold),
+        row(
+            border(card_width, '╭', '╮'),
+            if donor_style {
+                Tone::Border
+            } else {
+                Tone::Gold
+            },
+        ),
     ]];
     for line in view.rows {
         let mut parts = vec![spaces(indent), row("│ ", Tone::Border)];
@@ -1154,16 +1336,60 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
     }
     boxed.push(vec![
         spaces(indent),
-        row(border(card_width, '╰', '╯'), Tone::Gold),
+        row(
+            border(card_width, '╰', '╯'),
+            if donor_style {
+                Tone::Border
+            } else {
+                Tone::Gold
+            },
+        ),
     ]);
-    if height >= boxed.len() + 2 {
-        boxed.push(Line::new());
-        boxed.push(vec![
-            spaces(indent),
-            row(
-                "Add the URL to your AI client; sign in when prompted.",
-                Tone::Muted,
-            ),
+    let mut cancel_hit = None;
+    if donor_style {
+        // The donor's 13-row body stays exact. Keep the additional Yesko
+        // cancel control visible even when there's no room for its guide.
+        const GUIDE: &str = "Add the URL in your AI client, then paste the pairing code.";
+        const CANCEL: &str = " [P] Cancel code ";
+        let spare = height - boxed.len();
+        let right = indent + card_width;
+        let alongside = spare >= 2 && card_width >= GUIDE.len() + CANCEL.len();
+        if alongside {
+            boxed.push(Line::new());
+        }
+        cancel_hit = Some(Hit {
+            key: 'p',
+            x1: right - CANCEL.len() + 1,
+            x2: right,
+            y: boxed.len() + 1,
+        });
+        let cancel_line = if alongside {
+            vec![
+                spaces(indent),
+                row(GUIDE, Tone::Muted),
+                spaces(card_width - GUIDE.len() - CANCEL.len()),
+                row(CANCEL, Tone::Secondary),
+            ]
+        } else {
+            vec![spaces(right - CANCEL.len()), row(CANCEL, Tone::Secondary)]
+        };
+        boxed.push(cancel_line);
+        if !alongside && spare >= 2 && card_width >= GUIDE.len() {
+            boxed.push(vec![spaces(indent), row(GUIDE, Tone::Muted)]);
+        }
+    } else if height >= boxed.len() + 2
+        && state.connection_available()
+        && web_url(snapshot).is_some()
+    {
+        boxed.extend([
+            Line::new(),
+            vec![
+                spaces(indent),
+                row(
+                    "Add the URL to your AI client; sign in when prompted.",
+                    Tone::Muted,
+                ),
+            ],
         ]);
     }
     let top = (height - boxed.len()) / 2;
@@ -1177,6 +1403,10 @@ fn connection(state: &State, snapshot: &Value, width: usize, height: usize) -> C
     if let Some(slot) = &mut view.pairing_slot {
         slot.x += indent + 2;
         slot.y += top + 1;
+    }
+    if let Some(mut hit) = cancel_hit {
+        hit.y += top;
+        view.hits.push(hit);
     }
     view
 }
@@ -1430,7 +1660,7 @@ mod donor_render_fixture {
         };
         assert!(styles(1).contains(&("◉─◇─◉ ", Tone::Gold)));
         assert!(styles(1).contains(&("YESKO", Tone::Pale)));
-        assert!(styles(2).contains(&("● TUNNEL ONLINE", Tone::Good)));
+        assert!(styles(2).contains(&("● FUNNEL LOCAL OK", Tone::Good)));
         assert!(styles(5).contains(&("✓ ", Tone::Good)));
         assert!(styles(5).contains(&("SUCCEEDED", Tone::Good)));
         assert!(styles(5).contains(&("143ms", Tone::Muted)));

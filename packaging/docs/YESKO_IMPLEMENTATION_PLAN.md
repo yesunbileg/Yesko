@@ -7,7 +7,7 @@ Pinned source: Yesko 3f3f59c6d13e11164bd90ecbeed53e5bd01de92d; UD 095911cb7d46b1
 ## Architecture and boundaries
 
 ```
-Claude Code / OpenCode / Codex -> Yesko mcp --socket -> owner-private Unix socket
+OpenCode / Codex -> Yesko mcp --socket -> owner-private Unix socket
 Web AI -> authenticated transport -> loopback HTTP
                                                     |
                            yeskod (one foreground native process)
@@ -51,13 +51,13 @@ Web AI -> authenticated transport -> loopback HTTP
 
 ### A. Native TUI
 - [x] Donor dashboard layout, responsive panels, shortcuts, input/signal cleanup, native Rust Yesko tui. Exact source tree passed 393/393 workspace tests and 25/25 release tests in isolated prior validation.
-- [ ] Re-verify integrated candidate TUI and its CLI/stdout contracts. Native Web approval count is not donor pairing code/tunnel start; unavailable controls remain explicit.
-- [ ] Do not call this live service parity until owner-authorized E2E passes.
+- [ ] Re-verify the integrated candidate against the pinned donor in a real terminal at common and narrow sizes. Include input, resize, dashboard/overlay/card layout, raw MCP stdout, and terminal restoration. Layout fixtures alone do not prove key behavior or live service parity.
+- [ ] Verify managed `C` pairing and real `R` restart end to end. The managed card can arm a local one-use code and review owner OAuth requests after checking the installed listener. The explicit state-directory card only reads the pending count. The TUI does not start an external tunnel. A restart only reports success after a different managed process identity and matching Local handshake; a changed screen is not enough.
 
 ### B. Single daemon and Local/Web profiles
 - [x] Validate staged yeskod listener, same-UID socket/shim, owner-private socket path, one authenticated cohosted Web listener, shared effect gate, legacy MCP compatibility.
 - [x] Three simultaneously connected Local shims; session isolation, missing-socket fail-closed and queued cancellation/EOF; authenticated Web and Local cohost. Run `cargo test --locked -p yesko-cli --test daemon_concurrency`.
-- [ ] Remove duplicate runtime paths only after real cutover; legacy standalone MCP remains a migration path. Modern MCP 2026-07-28 stateless tool subset verified with per-request metadata and explicit old/new protocol fixtures at 725d431. Optional unadvertised methods are not implemented.
+- [ ] Recheck the four-tool Local inventory and the 24 selectable Web tools. Confirm an enabled subset is listed at runtime. The explicitly selected standalone MCP command remains a compatibility path; the managed socket shim must never switch to it after a failure. Modern MCP 2026-07-28 stateless tool subset verified with per-request metadata and explicit old/new protocol fixtures at 725d431. Optional unadvertised methods are not implemented.
 - [x] Native performance targets measured on the isolated dc9ac92 candidate (warm serial ping workload, not general tool latency): three clients, one daemon; shim RSS <5 MiB and incremental IPC p95 <2 ms. Use `python3 packaging/docs/measure_local_daemon.py --help` with built binaries and a pinned inline baseline. Measured values required.
 
 ### C. Desktop parity
@@ -73,12 +73,13 @@ Web AI -> authenticated transport -> loopback HTTP
 
 ### E. Web / UTCP
 - [ ] Validate authenticated GET /utcp generated from the same enabled Web registry and existing authenticated /mcp route; denial/revocation/catalog equality tests.
-- [ ] Verify HTTP-target official tunnel command builder without spawning donor Node or second MCP instance. Separate live OAuth/tunnel control-plane checks. See [UTCP guide](yesko-web-utcp.md).
+- [ ] Verify the managed URL and one-use code flow with a signed-in Web client and an authorized scoped read. Keep the mocked Claude/PKCE fixture distinct from live provider sign-in. A response from the metadata or MCP challenge route alone does not verify either client.
+- [ ] Verify the official Secure MCP Tunnel HTTP profile builder without spawning donor Node or a second MCP server. Test actual authenticated forwarding through this tunnel and through Tailscale Funnel separately, without interrupting the active donor service. See [UTCP guide](yesko-web-utcp.md).
 - [ ] Complete Yesko call CLI only against shared validated transport contract. Never put literal token in docs or test outputs.
 - [ ] Real secure tunnel and owner-approved temporary read/write QA after code gates pass; no public unauthenticated access.
 
 ### F. Integrated release and migration
-- [ ] Serialized fmt, locked check, workspace tests, Clippy, packaging tests; exact candidate source tree/inventory. Keep old package inventory compatible; yeskod source-built pilot now, explicit daemon packaging and matching receipts before release binary cutover.
+- [ ] Serialized fmt, locked check, workspace tests, Clippy and packaging tests against the exact candidate tree. Schema 2 can add the daemon to the candidate; validate its matching cohost gate and other release receipts before considering a cutover. Keep schema 1 compatible.
 - [ ] Gate real socket/HTTP/PTY tests on a normal authorized environment if own sandbox denies socket or PTY access. Report blocked tests as blocked; do not weaken tests to force green.
 - [ ] Verify production local clients, Web auth, real device performance and rollback before touching owner service/config. Donor services remain untouched until user approves cutover.
 - [ ] Commit tested Yesko changes to main with fast-forward, no force. An isolated tested patch is not a pushed commit.

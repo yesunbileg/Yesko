@@ -228,6 +228,16 @@ impl Gateway {
             Ok(Admission::OAuth) => return failure(404, "not_mcp"),
             Err(r) => return reject(r),
         };
+        if !headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                let types = v.split(',').map(str::trim).collect::<HashSet<_>>();
+                types.contains("application/json") && types.contains("text/event-stream")
+            })
+        {
+            return failure(406, "accept_required");
+        }
         if cancel.load(Ordering::Acquire) {
             return failure(408, "cancelled");
         }
@@ -273,7 +283,10 @@ impl Gateway {
                 let Some(entry) = table.get(sid) else {
                     return failure(404, "session_not_found");
                 };
-                if protocol.unwrap_or("2025-03-26") != entry.protocol {
+                // The authenticated session already pins the negotiated
+                // version. An omitted legacy header must not replace it with
+                // a fallback version; an explicitly mismatched header fails.
+                if protocol.is_some_and(|p| p != entry.protocol) {
                     return failure(400, "protocol_version_mismatch");
                 }
                 Arc::clone(&entry.host)
@@ -483,21 +496,10 @@ async fn request(
             return failure(404, "not_mcp");
         }
     }
-    // Only POST MCP is supported, no SSE stream or DELETE route.
-    if mcp && parts.method.as_str() != "POST" {
-        let mut r = failure(405, "method_not_allowed");
-        r.headers_mut()
-            .insert("allow", HeaderValue::from_static("POST"));
-        return r;
-    }
-    if mcp
-        && !get("accept").is_some_and(|v| {
-            let types = v.split(',').map(str::trim).collect::<HashSet<_>>();
-            types.contains("application/json") && types.contains("text/event-stream")
-        })
-    {
-        return failure(406, "accept_required");
-    }
+    // MCP authentication must precede HTTP method and representation
+    // negotiation. An anonymous GET/HEAD discovery probe needs the same
+    // protected-resource challenge as POST; authenticated non-POST remains
+    // disallowed by PilotPolicy. No request can reach a tool before auth.
     let body_limit = if mcp {
         MAX_BODY
     } else if utcp {

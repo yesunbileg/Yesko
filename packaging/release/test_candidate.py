@@ -43,7 +43,9 @@ class CandidateTests(unittest.TestCase):
         with patch.object(c, "source_snapshot", return_value=("fixture-revision", self.sources)), \
              patch.object(c, "build_executables", return_value={n: folder / n for n in names}) as build:
             m = c.package(self.repo, self.target, archive, profile, include_web, include_daemon=include_daemon)
-            build.assert_called_once_with(self.repo, self.target, profile, include_web, include_daemon=include_daemon, build_timeout_secs=None)
+            build.assert_called_once_with(self.repo, self.target, profile, include_web,
+                                          include_daemon=include_daemon, build_timeout_secs=None,
+                                          cargo=None)
         return archive, m
 
     @staticmethod
@@ -243,6 +245,50 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing requested Cargo artifacts"):
                     c.build_executables(self.repo, self.target, profile, False)
                 self.assertEqual(run.call_args.args[3], expected)
+
+    def test_explicit_cargo_is_used_for_metadata_and_build_without_resolving_shim(self):
+        binary = self.target / "fixture-rustup"
+        binary.write_text("synthetic toolchain executable")
+        binary.chmod(0o755)
+        cargo = self.target / "cargo"
+        cargo.symlink_to(binary.name)
+        names = c.candidate_bins(True, True)
+        for name in names:
+            path = self.target / "debug" / name
+            path.write_text(name)
+            path.chmod(0o755)
+        meta = json.dumps({"workspace_members": ["fixture"], "packages": [{
+            "id": "fixture", "name": "yesko-daemon", "targets": [
+                {"name": name, "kind": ["bin"]} for name in (c.WEB_BIN, c.DAEMON_BIN)
+            ],
+        }]})
+        artifacts = "\n".join(json.dumps({
+            "reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
+            "executable": str(self.target / "debug" / name),
+        }) for name in names)
+        with patch.object(c, "command", side_effect=[meta, artifacts]) as run:
+            built = c.build_executables(self.repo, self.target, "debug", True,
+                                        include_daemon=True, cargo=cargo)
+        self.assertEqual(set(built), set(names))
+        self.assertEqual([args[0][:2] for args, _ in run.call_args_list],
+                         [[str(cargo), "metadata"], [str(cargo), "build"]])
+
+    def test_explicit_cargo_must_be_an_absolute_executable(self):
+        for bad in (Path("cargo"), self.target / "missing", self.target,
+                    self.repo / "Cargo.toml"):
+            with self.subTest(cargo=bad), patch.object(c, "command") as run:
+                with self.assertRaisesRegex(ValueError, "Cargo must be an absolute executable"):
+                    c.build_executables(self.repo, self.target, "debug", False, cargo=bad)
+                run.assert_not_called()
+
+    def test_package_forwards_explicit_cargo_to_builder(self):
+        cargo = self.base / "my-toolchain/bin/cargo"
+        output = self.base / "candidate.tar"
+        bins = {n: self.target / "debug" / n for n in c.BINS}
+        with patch.object(c, "build_executables", return_value=bins) as build, \
+             patch.object(c, "source_snapshot", return_value=("fixture-revision", self.sources)):
+            c.package(self.repo, self.target, output, cargo=cargo)
+        self.assertEqual(build.call_args.kwargs["cargo"], cargo)
 
     def test_cargo_build_budget_override_is_bounded(self):
         with patch.object(c, "command", return_value="") as run:

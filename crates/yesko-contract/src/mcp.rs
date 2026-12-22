@@ -23,6 +23,11 @@ pub fn validate_native_read(name: &str, schema: &Value, arguments: &Value) -> Re
     validate_web_tool_schema(name, schema, arguments, SchemaMode::NativeRead)
 }
 
+/// Supplying either field opts in to the donor's offset/length line page.
+pub fn uses_donor_line_range(arguments: &Value) -> bool {
+    arguments.get("offset").is_some() || arguments.get("length").is_some()
+}
+
 fn validate_web_tool_schema(
     name: &str,
     schema: &Value,
@@ -32,6 +37,20 @@ fn validate_web_tool_schema(
     let revision_page = name == "list_files" && arguments.get("revision_cursor").is_some();
     if revision_page && (arguments.get("offset").is_some() || arguments.get("cursor").is_some()) {
         return Err(invalid());
+    }
+    if name == "read_file" && uses_donor_line_range(arguments) {
+        if ["start_line", "line_count", "max_bytes", "byte_offset"]
+            .iter()
+            .any(|key| arguments.get(*key).is_some())
+        {
+            return Err(invalid());
+        }
+        if matches!(mode, SchemaMode::NativeRead) {
+            // Preserve the native path's UTF-8 byte limit while accepting the
+            // donor's signed and integral JavaScript JSON numbers.
+            normalize(&schema["properties"]["path"], &arguments["path"], mode)?;
+        }
+        return normalize(schema, arguments, SchemaMode::Web);
     }
     let mut validated = normalize(schema, arguments, mode)?;
     if revision_page {

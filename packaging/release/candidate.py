@@ -21,6 +21,7 @@ WEB_BINS = (WEB_BIN, "yesko-native-worker")
 DAEMON_BIN = "yeskod"
 DAEMON_GATE = "daemon_cohost_e2e"
 PROFILES = ("debug", "release")
+DEFAULT_CARGO = Path("/usr/bin/cargo")
 MAX_BUILD_TIMEOUT_SECS = 1800
 SOURCE_FILES = frozenset({
     "Cargo.toml", "Cargo.lock", "README.md", "AUDIT.md", ".gitignore",
@@ -114,14 +115,21 @@ def build_budget(profile, override):
 
 
 def build_executables(repo, target, profile, include_web, *, include_daemon=False,
-                      build_timeout_secs=None):
+                      build_timeout_secs=None, cargo=None):
     """Require Cargo artifact receipts for every requested bin, not stale files."""
     timeout = build_budget(profile, build_timeout_secs)
+    if cargo is None:
+        cargo = DEFAULT_CARGO
+    elif not cargo.is_absolute() or not cargo.is_file() or not os.access(cargo, os.X_OK):
+        raise ValueError("Cargo must be an absolute executable path")
+    # A rustup cargo shim selects the tool by argv[0]; resolving it would
+    # invoke rustup itself instead of Cargo.
+    cargo = os.fspath(cargo)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2")
     packages = {"yesko-cli", "yesko-exec", "yesko-mcp", "yesko-platform"}
     names = candidate_bins(include_web, include_daemon)
     if include_web:
-        meta = json.loads(command(["/usr/bin/cargo", "metadata", "--offline", "--locked",
+        meta = json.loads(command([cargo, "metadata", "--offline", "--locked",
                                    "--no-deps", "--format-version", "1"], repo, env, 15))
         members = set(meta["workspace_members"])
         for name in ((WEB_BIN, DAEMON_BIN) if include_daemon else (WEB_BIN,)):
@@ -130,7 +138,7 @@ def build_executables(repo, target, profile, include_web, *, include_daemon=Fals
             if len(owners) != 1:
                 raise ValueError(f"requested {name} binary must have exactly one workspace Cargo target")
             packages.add(owners[0])
-    args = ["/usr/bin/cargo", "build", "--offline", "--locked", "--message-format=json"]
+    args = [cargo, "build", "--offline", "--locked", "--message-format=json"]
     if profile == "release":
         args.append("--release")
     for package_name in sorted(packages):
@@ -157,7 +165,7 @@ def build_executables(repo, target, profile, include_web, *, include_daemon=Fals
     return built
 
 def package(repo, target, output, profile='debug', include_web=False, *, include_daemon=False,
-            build_timeout_secs=None):
+            build_timeout_secs=None, cargo=None):
     candidate_bins(include_web, include_daemon)
     if profile not in PROFILES:
         raise ValueError('unsupported build profile')
@@ -168,7 +176,7 @@ def package(repo, target, output, profile='debug', include_web=False, *, include
         raise FileExistsError(output)
     revision, sources = source_snapshot(repo)
     built = build_executables(repo, target, profile, include_web, include_daemon=include_daemon,
-                              build_timeout_secs=build_timeout_secs)
+                              build_timeout_secs=build_timeout_secs, cargo=cargo)
     if source_snapshot(repo) != (revision, sources):
         raise ValueError("source changed during build; retry on frozen tree")
     files = dict(sources)
@@ -446,6 +454,8 @@ def main():
     for arg in ("repo", "target", "output"):
         pack.add_argument("--" + arg, type=Path, required=True)
     pack.add_argument("--profile", choices=PROFILES, default="debug")
+    pack.add_argument("--cargo", type=Path, metavar="ABSOLUTE_PATH",
+                      help=f"operator-selected Cargo executable (default: {DEFAULT_CARGO})")
     pack.add_argument("--build-timeout-secs", type=int, metavar="SECONDS",
                       help=f"Cargo deadline: 1–{MAX_BUILD_TIMEOUT_SECS} seconds (release 600, debug 90)")
     pack.add_argument("--include-web", action="store_true",
@@ -471,9 +481,16 @@ def main():
             pack.error(str(error))
         try:
             m = package(args.repo, args.target, args.output, args.profile, args.include_web,
-                        include_daemon=args.include_daemon, build_timeout_secs=args.build_timeout_secs)
+                        include_daemon=args.include_daemon, build_timeout_secs=args.build_timeout_secs,
+                        cargo=args.cargo)
         except subprocess.TimeoutExpired as error:
             pack.exit(1, f"Candidate command exceeded {error.timeout:g}s; no archive published.\n")
+        except FileNotFoundError as error:
+            if args.cargo is None and error.filename == os.fspath(DEFAULT_CARGO):
+                pack.exit(1, f"{DEFAULT_CARGO} is missing; supply --cargo /absolute/path/to/cargo.\n")
+            raise
+        except ValueError as error:
+            pack.exit(1, f"Candidate rejected: {error}; no archive published.\n")
         print(json.dumps(binding(m, file_hash(args.output)), sort_keys=True))
     elif args.action == "check":
         local_check(args.archive, args.sha256, args.gate, args.receipt)

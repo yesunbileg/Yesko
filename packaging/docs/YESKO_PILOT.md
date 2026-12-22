@@ -74,10 +74,47 @@ present; never start a public tunnel just to test it. See [Web/UTCP](yesko-web-u
 ## Release and rollback
 
 Schema 2 opt-in package uses `--profile release --include-web --include-daemon`
-and a private target/output outside the checkout. Verify archive hash,
-manifest, and binary inventory. Release readiness additionally needs the
-existing check receipts plus independently reviewed daemon_cohost_e2e evidence;
-a valid archive does not imply production approval.
+and a private target/output outside the checkout. Run the packaging command
+through `python3 -B packaging/build_coordinator.py -- …` to keep one build slot.
+If Cargo is a pinned rustup shim or not under `/usr/bin`, pass its absolute
+`cargo` path with `--cargo`; keep the shim name and pinned toolchain environment.
+Release readiness additionally needs the existing check receipts plus
+independently reviewed `daemon_cohost_e2e` evidence. A valid archive does not
+imply production approval.
+
+### Stage both executables before selecting a release
+
+Use an existing absolute, owner-private (`0700`) store in a private parent
+directory. Use the expected SHA-256 from the reviewed package receipt, not
+a fresh hash of an untrusted download. Staging verifies the archive,
+manifest and exact binary inventory, and preserves any current selection:
+
+```sh
+python3 -B packaging/release/managed_release.py stage \
+  --store "$RELEASE_STORE" --archive "$CANDIDATE" --sha256 "$REVIEWED_SHA"
+```
+
+For an **authorized** cutover with the managed daemon stopped, `select` with
+the same store and SHA sets one atomic `current` pointer and reports the
+previous SHA for rollback:
+
+```sh
+python3 -B packaging/release/managed_release.py select \
+  --store "$RELEASE_STORE" --sha256 "$REVIEWED_SHA"
+```
+
+For the one-time launcher setup, both normal launcher paths must refer to
+`$RELEASE_STORE/current/bin/Yesko` and `$RELEASE_STORE/current/bin/yeskod`,
+respectively. Do not overwrite an unrelated launcher. The verified image,
+search and native workers remain siblings. The utility does not edit normal
+launchers, configs, symlinks outside the store, or any systemd service. A new
+disk selection is not a new running engine. Start only the managed Yesko unit
+with its existing private configuration, then check that the live daemon is
+the selected sibling, the owner socket and Local catalog respond, and the Web
+connector passes the agreed test. If this fails, stop only the managed unit,
+reselect the previous SHA and verify the prior running release. Keep both
+versions until verification and rollback sign-off. Do not weaken runtime
+identity checks or repoint an unrelated tunnel to hide a version mismatch.
 
 Rollback the pilot without touching normal client configuration: close pilot
 clients, stop only the foreground pilot daemon with Ctrl-C, verify its socket

@@ -42,7 +42,19 @@ struct ClientSecret {
     secret: String,
     expires_at: u64,
 }
-fn consent_lock(dir: &Path) -> io::Result<File> {
+
+struct ConsentLock(File);
+
+impl Drop for ConsentLock {
+    fn drop(&mut self) {
+        // Closing this descriptor alone may leave the lock held by an
+        // inherited copy until a concurrently spawned child reaches exec.
+        // SAFETY: the descriptor is still open and owns this acquired lock.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn consent_lock(dir: &Path) -> io::Result<ConsentLock> {
     let f = open_private_file(
         &dir.join("web-consent.lock"),
         libc::O_RDWR | libc::O_CREAT,
@@ -53,7 +65,29 @@ fn consent_lock(dir: &Path) -> io::Result<File> {
     {
         return Err(bad());
     }
-    Ok(f)
+    Ok(ConsentLock(f))
+}
+
+#[cfg(test)]
+#[test]
+fn completed_owner_operation_releases_the_lock_even_with_a_retained_descriptor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = consent_lock(fixture.path()).unwrap();
+    // A cloned File retains the same open file description as an inherited
+    // descriptor until a concurrently spawned process has entered exec.
+    let retained = guard.0.try_clone().unwrap();
+    assert!(
+        consent_lock(fixture.path()).is_err(),
+        "must remain exclusive during the owner operation"
+    );
+    drop(guard);
+    let next =
+        consent_lock(fixture.path()).expect("completed owner operation must release its lock");
+    drop(retained);
+    drop(next);
 }
 
 fn bad() -> io::Error {
@@ -842,8 +876,9 @@ fn only(f: &HashMap<String, String>, keys: &[&str]) -> bool {
     f.keys().all(|k| keys.contains(&k.as_str()))
 }
 
-/// Explicit owner-selected static clients. No dynamic registration,
-/// refresh grants, or implicit consent. The same OAuth instance serves every route.
+/// Owner-selected clients and capabilities. The exact configured Claude
+/// callback can also use owner-armed pairing with no implicit consent.
+/// The same OAuth instance serves every route.
 pub struct WebConfig {
     pub resource: String,
     pub scope: String,

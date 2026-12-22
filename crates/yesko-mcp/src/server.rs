@@ -25,6 +25,11 @@ pub fn local_tool_ids() -> &'static [&'static str] {
     &LOCAL_TOOL_IDS
 }
 
+/// Compiled Web catalog, not a user's configured or authorized tool set.
+pub fn web_tool_ids() -> &'static [&'static str] {
+    &WEB_TOOL_IDS
+}
+
 pub fn web_capability(name: &str) -> Option<Capability> {
     WEB_TOOL_IDS
         .contains(&name)

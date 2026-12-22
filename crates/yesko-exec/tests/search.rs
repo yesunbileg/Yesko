@@ -140,6 +140,54 @@ fn invalid_scope_and_offsets() {
         "Invalid search inventory pagination"
     );
 }
+
+#[test]
+fn retained_search_continuations_can_reach_all_captured_records() {
+    let t = Temp::new();
+    fs::create_dir(t.0.join("data")).unwrap();
+    let s = store(&t);
+    assert!(s.list_searches(25, 0).unwrap().searches.is_empty());
+    let id = "yesko-s-0000000000000020";
+    let meta = serde_json::json!({
+        "id":id,"kind":"search","searchType":"files","directory":t.0.join("data"),"created_at":0
+    });
+    let state = t.0.join("state");
+    fs::write(state.join(format!("{id}.json")), meta.to_string()).unwrap();
+    fs::write(
+        state.join(format!("{id}.log")),
+        b"fixture.txt\n".repeat(100_002),
+    )
+    .unwrap();
+    fs::write(state.join(format!("{id}.exit")), b"0").unwrap();
+    let first = s.search_results(id, 100_000, 1).unwrap();
+    assert_eq!(first.total_so_far, 100_002);
+    assert_eq!(first.next_offset, Some(100_001));
+    let last = s.search_results(id, first.next_offset.unwrap(), 1).unwrap();
+    assert_eq!(last.results, [serde_json::json!({"path":"fixture.txt"})]);
+    assert!(!last.has_more);
+    assert_eq!(last.next_offset, None);
+}
+
+#[test]
+fn missing_search_program_does_not_start_an_empty_job() {
+    let t = Temp::new();
+    fs::create_dir(t.0.join("data")).unwrap();
+    let state = t.0.join("state");
+    let store = SearchStore::new(
+        &t.0,
+        vec![t.0.clone()],
+        &state,
+        PathBuf::from(env!("CARGO_BIN_EXE_yesko-search-worker")),
+        t.0.join("missing-rg"),
+    )
+    .unwrap();
+    let error = store.search_start(request(&t, "needle")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Search requires an executable ripgrep at the configured path"
+    );
+    assert!(!state.exists(), "No search record should be created");
+}
 #[test]
 fn filenames_and_unknown_legacy() {
     let t = Temp::new();
