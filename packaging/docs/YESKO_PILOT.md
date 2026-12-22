@@ -18,7 +18,7 @@ SOCK="$PILOT/yesko.sock"
 "$BIN/Yesko" tui --root "$PILOT/local"
 ```
 
-Q exits the UI. In a dedicated terminal, launch only the foreground pilot:
+Bare `Yesko` opens the dashboard in an interactive Linux terminal; non-interactive no-argument invocation prints help. Q exits the UI. In a dedicated terminal, launch only the foreground pilot:
 
 ```sh
 "$BIN/yeskod" --root "$PILOT/local" --socket "$SOCK"

@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -10,6 +10,7 @@ use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 
 const HELP: &str = "Yesko Rust MCP
 Usage:
+  Yesko                         Open TUI in an interactive Linux terminal
   Yesko mcp --root ABSOLUTE_DIRECTORY
   Yesko mcp --socket ABSOLUTE_SOCKET [--root ABSOLUTE_CANONICAL_DIRECTORY]
   Yesko call <tool> [--args JSON_OBJECT] [--socket ABSOLUTE_SOCKET]
@@ -222,7 +223,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match parse(&args) {
+    let action = if cfg!(target_os = "linux")
+        && args.is_empty()
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        parse_tui(&[])
+    } else {
+        parse(&args)
+    };
+    match action {
         Ok(Action::Help) => {
             println!("{HELP}");
             ExitCode::SUCCESS

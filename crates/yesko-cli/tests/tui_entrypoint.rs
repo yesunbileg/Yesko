@@ -36,6 +36,10 @@ struct Tty {
 
 impl Tty {
     fn run(root: &Path, web: Option<&Path>) -> Self {
+        Self::run_mode(root, web, false)
+    }
+
+    fn run_mode(root: &Path, web: Option<&Path>, bare: bool) -> Self {
         let size = libc::winsize {
             ws_row: 30,
             ws_col: 132,
@@ -59,9 +63,12 @@ impl Tty {
         let slave = unsafe { File::from_raw_fd(slave) };
         let start = settings(&slave);
         let mut cmd = Command::new(BIN);
-        cmd.args(["tui", "--root"])
-            .arg(root)
-            .env("TERM", "xterm-256color")
+        if bare {
+            cmd.current_dir(root).env_remove("YESKO_MCP_ROOT");
+        } else {
+            cmd.args(["tui", "--root"]).arg(root);
+        }
+        cmd.env("TERM", "xterm-256color")
             .env("NO_COLOR", "1")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -278,4 +285,20 @@ fn mcp_runtime_is_still_raw_stdio_with_the_same_local_inventory() {
             "window_action",
         ]
     );
+}
+
+#[test]
+fn bare_yesko_opens_dashboard_only_on_interactive_terminal() {
+    let pipe = Command::new(BIN).output().unwrap();
+    assert!(pipe.status.success());
+    let help = String::from_utf8(pipe.stdout).unwrap();
+    assert!(help.contains("Usage:"));
+    assert!(!help.contains("\x1b[?1049h"));
+    let root = tempfile::tempdir().unwrap();
+    let mut tty = Tty::run_mode(root.path(), None, true);
+    let screen = tty.see("REQUEST SUMMARY");
+    assert!(screen.contains("\x1b[?1049h"));
+    tty.send(b"q");
+    tty.see("\x1b[?1049l");
+    tty.wait_restored();
 }
