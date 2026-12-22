@@ -53,8 +53,12 @@ only that config, does not open the OAuth state or read environment secrets,
 and never starts a process or connects to a network. It requires a fixed
 numeric loopback port: use a fixed port rather than `:0` for a future
 persistent tunnel. The profile targets the exact configured HTTP `/mcp` URL,
-polls only the main channel, leaves OAuth discovery enabled, and has no
-stdio command, Harpoon routes, public listener, or static bearer headers.
+polls only the main channel, and leaves OAuth discovery enabled. It lists
+only the HTTPS origin of the validated Yesko Web resource under
+`mcp.oauth_trusted_origins`: the local HTTP upstream and its advertised
+protected-resource metadata have different origins. This permits discovery,
+not OAuth credential forwarding or another route. There is no stdio command,
+Harpoon forwarding, public listener, or static bearer header.
 The health listener is loopback-only and the optional admin UI is disabled.
 Yesko verifies the Host against the exact bound address or the configured
 HTTPS resource; it still denies Origin and checks caller OAuth separately.

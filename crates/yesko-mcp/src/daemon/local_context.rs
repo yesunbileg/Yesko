@@ -112,20 +112,23 @@ fn read_root(reader: &mut BufReader<UnixStream>) -> io::Result<PathBuf> {
 /// Called once after peer verification, before creating the MCP registry.
 /// NUL cannot begin a JSON-RPC frame. A raw client's first byte is not
 /// consumed, nor does an unmarked connection acquire a first-request timeout.
+/// EOF without a first byte is a clean close, not a new workspace session.
 pub(super) fn accept(
     reader: &mut BufReader<UnixStream>,
     writer: &mut UnixStream,
     mut cfg: ServerConfig,
-) -> io::Result<ServerConfig> {
-    let prefaced = loop {
+) -> io::Result<Option<ServerConfig>> {
+    let first = loop {
         match reader.fill_buf() {
-            Ok(buf) => break buf.first() == Some(&MAGIC[0]),
+            Ok(buf) => break buf.first().copied(),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
     };
-    if !prefaced {
-        return Ok(cfg);
+    match first {
+        None => return Ok(None),
+        Some(first) if first != MAGIC[0] => return Ok(Some(cfg)),
+        Some(_) => {}
     }
     let admitted = (|| {
         let root = read_root(reader)?;
@@ -137,7 +140,7 @@ pub(super) fn accept(
         Ok(cfg)
     })();
     writer.write_all(&[if admitted.is_ok() { ACCEPTED } else { REFUSED }])?;
-    admitted
+    admitted.map(Some)
 }
 
 #[cfg(test)]
@@ -176,6 +179,19 @@ mod tests {
     }
 
     #[test]
+    fn raw_eof_does_not_start_a_workspace_session_or_emit_a_reply() {
+        let (_dir, cfg) = fixture();
+        let (mut client, mut reader, mut writer) = pair();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(accept(&mut reader, &mut writer, cfg).unwrap().is_none());
+        drop(reader);
+        drop(writer);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert!(reply.is_empty());
+    }
+
+    #[test]
     fn scoped_handshake_does_not_consume_the_following_mcp_frame() {
         let (_dir, cfg) = fixture();
         let child = cfg.root.join("a nested project");
@@ -185,7 +201,7 @@ mod tests {
         let mut wire = frame(&child);
         wire.extend_from_slice(mcp);
         client.write_all(&wire).unwrap();
-        let selected = accept(&mut reader, &mut writer, cfg).unwrap();
+        let selected = accept(&mut reader, &mut writer, cfg).unwrap().unwrap();
         assert_eq!(selected.root, child);
         let mut status = [0];
         client.read_exact(&mut status).unwrap();
@@ -207,7 +223,7 @@ mod tests {
         client.write_all(&wire).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let original = cfg.root.clone();
-        let selected = accept(&mut reader, &mut writer, cfg).unwrap();
+        let selected = accept(&mut reader, &mut writer, cfg).unwrap().unwrap();
         assert_eq!(selected.root, original);
         let mut remaining = Vec::new();
         reader.read_to_end(&mut remaining).unwrap();
@@ -240,7 +256,7 @@ mod tests {
         fs::create_dir(&child).unwrap();
         let (mut client, mut reader, mut writer) = pair();
         client.write_all(&frame(&child)).unwrap();
-        let selected = accept(&mut reader, &mut writer, cfg).unwrap();
+        let selected = accept(&mut reader, &mut writer, cfg).unwrap().unwrap();
         let registry = crate::server::build_local_registry(selected).unwrap();
         assert_eq!(registry.descriptors().len(), 4);
 

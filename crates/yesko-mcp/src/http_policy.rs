@@ -170,6 +170,12 @@ impl HttpPolicy {
         Ok(self)
     }
 
+    /// The origin of the protected-resource metadata this policy advertises.
+    pub(crate) fn canonical_resource_origin(&self, owner_value: &str) -> Option<String> {
+        (self.resource.as_str() == owner_value)
+            .then(|| self.resource.origin().ascii_serialization())
+    }
+
     fn valid_claims(&self, a: &Claims, now: f64, allowed: impl FnOnce(&str) -> bool) -> bool {
         now.is_finite()
             && a.expires_at.is_finite()

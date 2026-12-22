@@ -11,9 +11,13 @@ use std::{
 };
 
 fn fixture(path: &Path, listen: &str) {
+    fixture_with_resource(path, listen, "https://private-pilot.example:19443/mcp");
+}
+
+fn fixture_with_resource(path: &Path, listen: &str, resource: &str) {
     let body = json!({
         "listen": listen,
-        "resource": "https://private-pilot.example/mcp",
+        "resource": resource,
         "scope": "yesko:tools",
         "root": "/fixture/only-workspace",
         "state_dir": "/fixture/only-private-state",
@@ -58,10 +62,15 @@ fn native_export_uses_the_configured_listener_and_no_private_values() {
     assert!(text.contains("url: 'http://[::1]:19237/mcp'"));
     assert!(text.contains("poll_channels: [main]"));
     assert!(text.contains("api_key: env:CONTROL_PLANE_API_KEY"));
+    assert!(
+        text.contains("oauth_trusted_origins:\n    - \"https://private-pilot.example:19443\"\n")
+    );
+
     for value in [
         "local-fixture-must-not-appear",
         "wrong-fixture.example",
-        "private-pilot.example",
+        "private-pilot.example:19443/mcp",
+        "oauth_forward_origins",
         "/fixture/only-workspace",
         "/fixture/only-private-state",
         "private-client-label",
@@ -91,6 +100,13 @@ fn dry_run_refuses_unstable_or_untrusted_listener_config() {
             "invalid config cannot produce a profile"
         );
     }
+    let noncanonical = temp.path().join("noncanonical");
+    fixture_with_resource(
+        &noncanonical,
+        "127.0.0.1:19237",
+        "https://PRIVATE-PILOT.example:19443/mcp",
+    );
+    assert!(!export(&noncanonical).status.success());
     let path = temp.path().join("permissive");
     fixture(&path, "127.0.0.1:19237");
     let linked = temp.path().join("symlink");

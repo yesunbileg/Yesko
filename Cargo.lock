@@ -1144,6 +1144,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+ "url",
 ]
 
 [[package]]

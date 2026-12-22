@@ -212,7 +212,14 @@ impl LocalListener {
                             .name("yesko-local-mcp".into())
                             .spawn(move || {
                                 let mut reader = BufReader::new(stream);
-                                let cfg = local_context::accept(&mut reader, &mut writer, cfg)?;
+                                let Some(cfg) =
+                                    local_context::accept(&mut reader, &mut writer, cfg)?
+                                else {
+                                    return Ok(());
+                                };
+                                if shutdown_requested.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
                                 serve_socket(reader, &mut writer, cfg, &shutdown_requested)
                             })?;
                         Ok::<_, io::Error>(Client { shutdown, join })
@@ -309,7 +316,7 @@ impl WebFile {
 /// Read an owner-only yeskod Web config without binding sockets, opening its
 /// OAuth state, or starting any service. Port zero is intentionally rejected:
 /// a dry run cannot know an OS-assigned listener port from a config file.
-pub fn web_tunnel_address(path: &Path) -> io::Result<SocketAddr> {
+pub fn web_tunnel_route(path: &Path) -> io::Result<(SocketAddr, String)> {
     let file = WebFile::read(path)?;
     let address = file.loopback_address()?;
     if address.port() == 0 {
@@ -317,8 +324,12 @@ pub fn web_tunnel_address(path: &Path) -> io::Result<SocketAddr> {
             "tunnel config requires a fixed nonzero Web listen port",
         ));
     }
-    crate::http_policy::HttpPolicy::new(&file.resource, &file.scope, true).map_err(invalid)?;
-    Ok(address)
+    let policy =
+        crate::http_policy::HttpPolicy::new(&file.resource, &file.scope, true).map_err(invalid)?;
+    let origin = policy
+        .canonical_resource_origin(&file.resource)
+        .ok_or_else(|| invalid("invalid exact HTTPS resource"))?;
+    Ok((address, origin))
 }
 
 pub struct Daemon {
@@ -356,6 +367,32 @@ impl Daemon {
             None
         };
         Ok(Self { local, config, web })
+    }
+
+    /// An owner must supply this private Local-only configuration explicitly.
+    /// No configuration is read, and no listener is bound, without the feature.
+    pub fn bind_with_local_clipboard(
+        config: ServerConfig,
+        socket: &Path,
+        web_file: Option<&Path>,
+        clipboard_file: &Path,
+    ) -> io::Result<Self> {
+        #[cfg(feature = "native-clipboard")]
+        {
+            let mut config = config;
+            config.local_clipboard = Some(Arc::new(
+                crate::desktop_clipboard::LocalClipboard::from_file(clipboard_file)?,
+            ));
+            Self::bind(config, socket, web_file)
+        }
+        #[cfg(not(feature = "native-clipboard"))]
+        {
+            let _ = (config, socket, web_file, clipboard_file);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Local clipboard requires a build with the native-clipboard feature",
+            ))
+        }
     }
 
     pub fn web_addr(&self) -> io::Result<Option<SocketAddr>> {

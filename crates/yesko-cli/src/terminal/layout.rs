@@ -357,7 +357,7 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                     registered_count(snapshot)
                 ),
                 "Local: open the Yesko MCP session from your AI client.".into(),
-                "Web: run yesko-web with an explicitly configured tunnel.".into(),
+                "Web: use the same yeskod with --web-config.".into(),
                 "Press C for native Web connection and approval information.".into(),
             ],
         ),

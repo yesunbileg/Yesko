@@ -245,8 +245,10 @@ fn main() -> ExitCode {
             }
         }
         Ok(Action::TunnelConfig(path)) => {
-            let output = yesko_mcp::daemon::web_tunnel_address(&path)
-                .and_then(yesko_integrations::openai_tunnel::web_tunnel_profile)
+            let output = yesko_mcp::daemon::web_tunnel_route(&path)
+                .and_then(|(address, origin)| {
+                    yesko_integrations::openai_tunnel::web_tunnel_profile(address, &origin)
+                })
                 .and_then(|profile| io::stdout().lock().write_all(profile.as_bytes()));
             match output {
                 Ok(()) => ExitCode::SUCCESS,

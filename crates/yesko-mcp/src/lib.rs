@@ -12,6 +12,8 @@ pub mod remote_http;
 pub mod server;
 
 mod async_search;
+#[cfg(feature = "native-clipboard")]
+mod desktop_clipboard;
 mod desktop_tools;
 mod read_capabilities;
 mod search_capability;

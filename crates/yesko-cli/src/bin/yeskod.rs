@@ -11,7 +11,8 @@ use yesko_mcp::{
 };
 
 const HELP: &str = "Yesko native daemon
-Usage: yeskod --root ABSOLUTE_DIRECTORY [--socket ABSOLUTE_SOCKET] [--web-config PRIVATE_JSON]
+Usage: yeskod --root ABSOLUTE_DIRECTORY [--socket ABSOLUTE_SOCKET] [--web-config PRIVATE_JSON] [--clipboard-config PRIVATE_JSON]
+The optional clipboard config requires native-clipboard at build time and enables only Local write.
 Local only unless Web config is supplied; Web remains authenticated and loopback-only.
 Default Local socket: $XDG_RUNTIME_DIR/yesko.sock.";
 
@@ -44,6 +45,7 @@ fn run() -> Result<(), String> {
     let mut root = None;
     let mut socket = None;
     let mut web = None;
+    let mut clipboard = None;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!("{HELP}");
@@ -57,6 +59,7 @@ fn run() -> Result<(), String> {
             Some("--root") if root.is_none() => root = Some(value),
             Some("--socket") if socket.is_none() => socket = Some(value),
             Some("--web-config") if web.is_none() => web = Some(value),
+            Some("--clipboard-config") if clipboard.is_none() => clipboard = Some(value),
             _ => return Err(HELP.into()),
         }
     }
@@ -66,8 +69,12 @@ fn run() -> Result<(), String> {
         None => default_socket().map_err(|e| e.to_string())?,
     };
     install_stop_handlers().map_err(|e| e.to_string())?;
-    let daemon = Daemon::bind(ServerConfig::local(root), &socket, web.as_deref())
-        .map_err(|e| e.to_string())?;
+    let config = ServerConfig::local(root);
+    let daemon = match clipboard {
+        Some(path) => Daemon::bind_with_local_clipboard(config, &socket, web.as_deref(), &path),
+        None => Daemon::bind(config, &socket, web.as_deref()),
+    }
+    .map_err(|e| e.to_string())?;
     if let Some(addr) = daemon.web_addr().map_err(|e| e.to_string())? {
         eprintln!("LISTEN {addr}");
     }

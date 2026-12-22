@@ -104,13 +104,27 @@ fn web_target(addr: SocketAddr) -> io::Result<String> {
     Ok(format!("http://{addr}/mcp"))
 }
 
-/// Render an official client profile with only an HTTP main channel. No
-/// credentials or private workspace configuration are read or serialized.
-pub fn web_tunnel_profile(addr: SocketAddr) -> io::Result<String> {
+/// Render an official client profile with only an HTTP main channel. The
+/// independently validated HTTPS origin is trusted for OAuth discovery only,
+/// not as a token-forwarding, callout, or additional MCP target. Never reads
+/// credentials or serializes the workspace configuration.
+pub fn web_tunnel_profile(addr: SocketAddr, oauth_origin: &str) -> io::Result<String> {
     let target = web_target(addr)?;
+    let parsed =
+        url::Url::parse(oauth_origin).map_err(|_| invalid("invalid OAuth discovery origin"))?;
+    if parsed.scheme() != "https"
+        || parsed.port() == Some(0)
+        || oauth_origin.contains('*')
+        || parsed.origin().ascii_serialization() != oauth_origin
+    {
+        return Err(invalid("expected one exact HTTPS OAuth discovery origin"));
+    }
+    // JSON's double-quoted scalar is valid YAML and cannot inject profile fields.
+    let trusted = serde_json::to_string(oauth_origin).map_err(io::Error::other)?;
     Ok(format!(
         "config_version: 1\ncontrol_plane:\n  poll_channels: [main]\n  api_key: env:CONTROL_PLANE_API_KEY\n\
          mcp:\n  server_urls:\n    - channel: main\n      url: '{target}'\n  oauth_discovery: auto\n\
+         \x20 oauth_trusted_origins:\n    - {trusted}\n\
          health:\n  listen_addr: '127.0.0.1:0'\nadmin_ui:\n  enabled: false\n"
     ))
 }

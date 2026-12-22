@@ -104,3 +104,33 @@ fn require_ok_maps_every_non_success_and_preserves_result() {
         assert_eq!(r.complete_json().unwrap(), json!({}));
     }
 }
+
+#[test]
+fn command_debug_never_exposes_captured_stdout_or_stderr() {
+    let mut r = result(b"private prompt fixture");
+    r.stderr = b"sensitive diagnostic fixture".to_vec();
+    r.total_bytes += r.stderr.len();
+    r.capture = Capture::Separate;
+    r.outcome = Outcome::Failed;
+    r.code = Some(7);
+
+    let stdout_bytes = format!("{:?}", r.stdout);
+    let stderr_bytes = format!("{:?}", r.stderr);
+    let fault = r.require_ok().unwrap_err();
+    for diagnostic in [format!("{r:?}"), format!("{fault:?}"), fault.to_string()] {
+        assert!(!diagnostic.contains("private prompt fixture"));
+        assert!(!diagnostic.contains("sensitive diagnostic fixture"));
+        assert!(
+            !diagnostic.contains(&stdout_bytes),
+            "stdout leaked to diagnostics"
+        );
+        assert!(
+            !diagnostic.contains(&stderr_bytes),
+            "stderr leaked to diagnostics"
+        );
+    }
+
+    // Explicit access still returns the streams for the authorized caller.
+    assert_eq!(fault.result.stdout, b"private prompt fixture");
+    assert_eq!(fault.result.stderr, b"sensitive diagnostic fixture");
+}

@@ -45,6 +45,8 @@ Web AI -> authenticated transport -> loopback HTTP
 
 - [x] GitHub main `725d4313500f497d112f1a4eaed9b1e148774503`: 426/426 Rust tests, 26/26 packaging tests, Clippy and fmt; modern Local/socket/Web stateless subset passed along with legacy wire. Schema-2 release archive valid (7 binaries; SHA256 dc8cc905daa868b82f6958e883f5c7eb21e443a26ce4c5bf1def736e8b165ad4). Warm same-build protocol benchmark on isolated Arch Linux: one verified daemon, 3 shims 3.3633–3.6094 MiB RSS, pooled paired IPC p95 delta 0.1551ms (300 pings); not a real desktop workload.
 
+- [x] GitHub main `1198e46bdf7f19ab7dc12d07e54c8fbdf305b9b4`: 441/441 default Rust tests, 35/35 packaging tests; native clipboard optional platform fixture 8/8. Per-client Local workspace narrowing, exact listener authority, token-free tunnel profile, framed process foundation and release timeout fixes. Clipboard not enabled by default.
+
 ### A. Native TUI
 - [x] Donor dashboard layout, responsive panels, shortcuts, input/signal cleanup, native Rust Yesko tui. Exact source tree passed 393/393 workspace tests and 25/25 release tests in isolated prior validation.
 - [ ] Re-verify integrated candidate TUI and its CLI/stdout contracts. Native Web approval count is not donor pairing code/tunnel start; unavailable controls remain explicit.

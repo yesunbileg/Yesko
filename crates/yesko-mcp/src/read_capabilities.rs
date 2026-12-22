@@ -46,6 +46,8 @@ pub(crate) fn capability(name: &str) -> Option<Capability> {
     let effect = match name {
         "desktop_snapshot" => Effect::Read,
         "window_action" => Effect::Destructive,
+        #[cfg(feature = "native-clipboard")]
+        crate::desktop_clipboard::ID => Effect::Destructive,
         _ if WEB_TOOL_IDS.contains(&name) => {
             let annotations = &tools().get(name)?["annotations"];
             if annotations["readOnlyHint"] == true {

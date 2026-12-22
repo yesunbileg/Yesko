@@ -19,7 +19,7 @@ use crate::{
 use yesko_auth::session::Capability;
 use yesko_exec::jobs::native_runtime::Runtime;
 
-/// Names advertised by the existing desktop-only local registry.
+/// Default Local desktop inventory; an opted-in daemon may advertise more.
 pub fn local_tool_ids() -> &'static [&'static str] {
     &LOCAL_TOOL_IDS
 }
@@ -43,6 +43,8 @@ pub struct ServerConfig {
     pub(crate) jobs: Arc<Mutex<Option<Runtime>>>,
     pub(crate) local_root: Option<Arc<RootIdentity>>,
     pub(crate) shared_gate: Option<Arc<Gate>>,
+    #[cfg(feature = "native-clipboard")]
+    pub(crate) local_clipboard: Option<Arc<crate::desktop_clipboard::LocalClipboard>>,
 }
 
 impl ServerConfig {
@@ -65,6 +67,8 @@ impl ServerConfig {
             jobs: Arc::default(),
             local_root: None,
             shared_gate: None,
+            #[cfg(feature = "native-clipboard")]
+            local_clipboard: None,
         }
     }
 
@@ -130,9 +134,26 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
 
 pub fn build_local_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let root = admit_mcp_root(&cfg.root)?;
-    let session = SessionBinding::local_with_root(&root, &LOCAL_TOOL_IDS, cfg.local_root)?;
+    #[cfg(not(feature = "native-clipboard"))]
+    let tools = LOCAL_TOOL_IDS;
+    #[cfg(feature = "native-clipboard")]
+    let tools = {
+        let mut tools = LOCAL_TOOL_IDS.to_vec();
+        if cfg.local_clipboard.is_some() {
+            if cfg.shared_gate.is_none() {
+                return Err("Local clipboard requires the daemon effect gate");
+            }
+            tools.push(crate::desktop_clipboard::ID);
+        }
+        tools
+    };
+    let session = SessionBinding::local_with_root(&root, &tools, cfg.local_root)?;
     let mut reg = Registry::with_shared_gate(cfg.shared_gate);
     desktop_tools::register_local(&mut reg, cfg.image_worker)?;
+    #[cfg(feature = "native-clipboard")]
+    if let Some(clipboard) = cfg.local_clipboard {
+        crate::desktop_clipboard::register(&mut reg, clipboard)?;
+    }
     reg.bind_session(session)?;
     Ok(reg)
 }

@@ -88,3 +88,13 @@ fn controls_always_fit_extreme_terminal_sizes() {
         }
     }
 }
+
+#[test]
+fn web_help_points_to_the_single_foreground_daemon() {
+    let mut state = State::default();
+    state.key(' ');
+    state.key('1');
+    let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
+    assert!(screen.contains("yeskod with --web-config"));
+    assert!(!screen.contains("run yesko-web"));
+}

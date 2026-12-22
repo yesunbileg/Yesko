@@ -7,6 +7,7 @@ mod output_helpers;
 pub use output_helpers::{complete_json, require_ok, CommandFault, CompleteJsonError};
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::Shutdown;
@@ -162,7 +163,6 @@ pub enum Outcome {
     CancellationPending,
     BackendError,
 }
-#[derive(Debug)]
 pub struct CommandResult {
     pub outcome: Outcome,
     pub pid: Option<u32>,
@@ -177,6 +177,29 @@ pub struct CommandResult {
     pub may_have_partially_completed: bool,
     pub capture: Capture,
 }
+impl fmt::Debug for CommandResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Captured streams can contain private stdin echoes or backend secrets.
+        f.debug_struct("CommandResult")
+            .field("outcome", &self.outcome)
+            .field("pid", &self.pid)
+            .field("code", &self.code)
+            .field("signal", &self.signal)
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
+            .field("total_bytes", &self.total_bytes)
+            .field("dropped_bytes", &self.dropped_bytes)
+            .field("truncated", &self.truncated)
+            .field("still_running", &self.still_running)
+            .field(
+                "may_have_partially_completed",
+                &self.may_have_partially_completed,
+            )
+            .field("capture", &self.capture)
+            .finish()
+    }
+}
+
 impl CommandResult {
     fn empty(capture: Capture, outcome: Outcome) -> Self {
         Self {

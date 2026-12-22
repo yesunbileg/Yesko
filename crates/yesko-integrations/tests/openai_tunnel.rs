@@ -239,3 +239,17 @@ fn systemd_stop_requires_project_ownership_and_stops_remote_first() {
         "yesko-personal-tunnel.service"
     );
 }
+
+#[test]
+fn tunnel_profile_rejects_non_origin_oauth_trust() {
+    let listener = "127.0.0.1:19237".parse().unwrap();
+    for origin in [
+        "http://fixture.example",
+        "https://*.fixture.example",
+        "https://fixture.example/path",
+        "https://fixture.example?key=fixture",
+        "https://owner@fixture.example",
+    ] {
+        assert!(web_tunnel_profile(listener, origin).is_err(), "{origin}");
+    }
+}

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+native-clipboard = ["yesko-platform/native-clipboard"]
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
