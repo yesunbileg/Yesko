@@ -859,3 +859,265 @@ fn utcp_discovery_is_authenticated_and_matches_the_web_registry() {
     assert_eq!(revoke.status, 200);
     assert_eq!(request(addr, "GET", "/utcp", &auth, "").status, 401);
 }
+
+mod modern_web {
+    use super::*;
+
+    const MODERN: &str = "2026-07-28";
+    const FUTURE: &str = "2099-01-01";
+    const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+
+    fn frame(id: u32, method: &str, version: &str, mut params: Value, complete: bool) -> Value {
+        let mut metadata = json!({});
+        metadata[VERSION] = json!(version);
+        if complete {
+            metadata[CAPABILITIES] = json!({});
+        }
+        params["_meta"] = metadata;
+        rpc(id, method, params)
+    }
+
+    fn post(
+        addr: SocketAddr,
+        token: Option<&str>,
+        version: &str,
+        method: &str,
+        name: Option<&str>,
+        body: &Value,
+    ) -> Response {
+        let mut headers = format!(
+            "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             Mcp-Protocol-Version: {version}\r\nMcp-Method: {method}\r\n"
+        );
+        if let Some(token) = token {
+            headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        if let Some(name) = name {
+            headers.push_str(&format!("Mcp-Name: {name}\r\n"));
+        }
+        // Never pass Mcp-Session-Id on a modern request.
+        request(addr, "POST", "/mcp", &headers, &body.to_string())
+    }
+
+    fn reply(response: &Response, id: u32) -> Value {
+        // Yesko uses JSON for the short synchronous methods in this fixture.
+        // The general Streamable HTTP spec also permits request-scoped SSE.
+        assert!(response
+            .header("content-type")
+            .is_some_and(|t| t.split(';').next() == Some("application/json")));
+        let body = response.json();
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], id);
+        body
+    }
+
+    fn completed(response: Response, id: u32) -> Value {
+        assert_eq!(response.status, 200);
+        assert!(response.header("mcp-session-id").is_none());
+        let message = reply(&response, id);
+        let result = &message["result"];
+        assert_eq!(result["resultType"], "complete", "{message}");
+        result.clone()
+    }
+
+    fn cacheable(result: &Value) {
+        assert!(result["ttlMs"].as_u64().is_some());
+        assert!(matches!(
+            result["cacheScope"].as_str(),
+            Some("public" | "private")
+        ));
+    }
+
+    fn rejected(response: Response, status: u16, id: u32, error: i32) -> Value {
+        assert_eq!(response.status, status);
+        assert!(response.header("mcp-session-id").is_none());
+        let message = reply(&response, id);
+        assert_eq!(message["error"]["code"], error);
+        message
+    }
+
+    #[test]
+    fn modern_http_is_stateless_scoped_and_preserves_legacy_on_the_same_endpoint() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let fixture = tempfile::tempdir_in("/tmp").unwrap();
+        let root = fixture.path().join("workspace");
+        let state = fixture.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let text = "modern fixture marker, workspace only";
+        fs::write(root.join("modern-fixture.txt"), text).unwrap();
+        let (_running, addr) = start(&root, &state);
+        let list = frame(1, "tools/list", MODERN, json!({}), true);
+        let anonymous = post(addr, None, MODERN, "tools/list", None, &list);
+        assert_eq!(anonymous.status, 401);
+        assert!(anonymous.header("mcp-session-id").is_none());
+
+        let code_a = code(&approve(
+            addr,
+            &state,
+            &authorize("modern-a", "a"),
+            "--allow",
+        ));
+        let issued_a = token(addr, &code_a, "a", VERIFIER);
+        assert_eq!(issued_a.status, 200);
+        let grant_a = issued_a.json();
+        let access_a = grant_a["access_token"].as_str().unwrap();
+        let a = Some(access_a);
+        // No initialize, discovery, or session ID is needed to list tools.
+        let first = post(addr, a, MODERN, "tools/list", None, &list);
+        assert_eq!(first.header("cache-control"), Some("no-store"));
+        let tools = completed(first, 1);
+        cacheable(&tools);
+        assert_eq!(
+            tools["cacheScope"], "private",
+            "authenticated Yesko catalog"
+        );
+        let names: Vec<_> = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"list_files"));
+        for name in ["desktop_snapshot", "delete_file", "chatgpt_agent"] {
+            assert!(!names.contains(&name), "unexpected Web fixture tool {name}");
+        }
+        let unavailable = frame(
+            100,
+            "tools/call",
+            MODERN,
+            json!({"name":"delete_file","arguments":{"path":"modern-fixture.txt"}}),
+            true,
+        );
+        rejected(
+            post(
+                addr,
+                a,
+                MODERN,
+                "tools/call",
+                Some("delete_file"),
+                &unavailable,
+            ),
+            400,
+            100,
+            -32602,
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("modern-fixture.txt")).unwrap(),
+            text
+        );
+
+        // Independent HTTP requests and a second authorization context do not
+        // inherit metadata from earlier requests. Same fixture grants give
+        // the same deterministic catalog.
+        let code_b = code(&approve(
+            addr,
+            &state,
+            &authorize("modern-b", "b"),
+            "--allow",
+        ));
+        let issued_b = token(addr, &code_b, "b", VERIFIER);
+        assert_eq!(issued_b.status, 200);
+        let grant_b = issued_b.json();
+        let b = Some(grant_b["access_token"].as_str().unwrap());
+        let discover = frame(2, "server/discover", MODERN, json!({}), true);
+        let found = completed(post(addr, b, MODERN, "server/discover", None, &discover), 2);
+        cacheable(&found);
+        assert!(found["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == MODERN));
+        assert!(found["capabilities"]["tools"].is_object());
+        let other = frame(3, "tools/list", MODERN, json!({}), true);
+        assert_eq!(
+            completed(post(addr, b, MODERN, "tools/list", None, &other), 3)["tools"],
+            tools["tools"]
+        );
+
+        let incomplete = frame(4, "tools/list", MODERN, json!({}), false);
+        rejected(
+            post(addr, a, MODERN, "tools/list", None, &incomplete),
+            400,
+            4,
+            -32602,
+        );
+        let incompatible = frame(5, "tools/list", FUTURE, json!({}), true);
+        let error = rejected(
+            post(addr, a, FUTURE, "tools/list", None, &incompatible),
+            400,
+            5,
+            -32022,
+        );
+        assert_eq!(error["error"]["data"]["requested"], FUTURE);
+        assert!(error["error"]["data"]["supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == MODERN));
+        let mismatched = frame(6, "tools/list", MODERN, json!({}), true);
+        rejected(
+            post(addr, a, MODERN, "server/discover", None, &mismatched),
+            400,
+            6,
+            -32020,
+        );
+        let old_ping = frame(7, "ping", MODERN, json!({}), true);
+        rejected(
+            post(addr, a, MODERN, "ping", None, &old_ping),
+            404,
+            7,
+            -32601,
+        );
+
+        let read = json!({"name": "read_file", "arguments": {"path": "modern-fixture.txt"}});
+        let no_name = frame(8, "tools/call", MODERN, read.clone(), true);
+        rejected(
+            post(addr, a, MODERN, "tools/call", None, &no_name),
+            400,
+            8,
+            -32020,
+        );
+        let call = frame(9, "tools/call", MODERN, read, true);
+        let read = completed(
+            post(addr, a, MODERN, "tools/call", Some("read_file"), &call),
+            9,
+        );
+        assert_ne!(read["isError"], true);
+        assert!(read.to_string().contains(text));
+
+        // Same Web process, unchanged legacy wire representation.
+        let legacy = mcp(addr, access_a, None, init());
+        assert_eq!(legacy.status, 200);
+        let legacy_body = legacy.json();
+        assert_eq!(legacy_body["result"]["protocolVersion"], "2025-03-26");
+        assert!(legacy_body["result"].get("resultType").is_none());
+        let sid = Some(legacy.header("mcp-session-id").unwrap());
+        let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(mcp(addr, access_a, sid, ready).status, 202);
+        let old_tools = mcp(addr, access_a, sid, rpc(10, "tools/list", json!({}))).json();
+        assert_eq!(old_tools["result"]["tools"], tools["tools"]);
+        assert!(old_tools["result"].get("resultType").is_none());
+
+        let revoked = request(
+            addr,
+            "POST",
+            "/revoke",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            &form(&[("token", access_a), ("client_id", "a")]),
+        );
+        assert_eq!(revoked.status, 200);
+        let after = frame(11, "tools/list", MODERN, json!({}), true);
+        assert_eq!(
+            post(addr, a, MODERN, "tools/list", None, &after).status,
+            401
+        );
+        // This checks per-request bearer admission, not merely transport liveness.
+        assert_eq!(
+            completed(post(addr, b, MODERN, "tools/list", None, &after), 11)["tools"],
+            tools["tools"]
+        );
+    }
+}

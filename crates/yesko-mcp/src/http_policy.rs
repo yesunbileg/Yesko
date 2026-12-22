@@ -86,6 +86,7 @@ pub struct Session<'a> {
     _permit: McpPermit,
     token: String,
     client_id: String,
+    expires_at: f64,
     pub body: Value,
 }
 
@@ -280,12 +281,17 @@ impl HttpPolicy {
             _permit: permit,
             token: token.into(),
             client_id: auth.client_id,
+            expires_at: auth.expires_at,
             body,
         }))
     }
 }
 
 impl Session<'_> {
+    pub(crate) fn expires_at(&self) -> f64 {
+        self.expires_at
+    }
+
     /// The host supplies its authenticated session-table ID, not tool arguments.
     /// Bind to the admitted bearer and client; a different bearer cannot reuse a grant.
     pub fn identity(

@@ -2,6 +2,7 @@
 //! The outer HTTP adapter owns bounded parsing, session routing, headers,
 //! real OAuth verification, clocks and transport cancellation. No listener.
 use super::*;
+use crate::modern_mcp::{self, Request as ModernRequest};
 use crate::server::{web_capability, ServerConfig};
 use std::sync::{Arc, Mutex};
 
@@ -104,6 +105,52 @@ impl RemoteHost {
         self.grant.revoke();
     }
 
+    /// Same argument/profile checks and backend for both HTTP protocol eras.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_scoped_tool(
+        &self,
+        session: &Session<'_>,
+        identity: &SessionIdentity,
+        now: f64,
+        name: &str,
+        args: Option<Value>,
+        cancelled: &Arc<AtomicBool>,
+        clock: &impl Fn() -> f64,
+        verify: &impl Fn(&str) -> Option<Claims>,
+        allowed: &impl Fn(&str) -> bool,
+        backend: &impl ToolBackend,
+    ) -> Value {
+        let outcome = self.registry.call_scoped(
+            session,
+            &self.session_id,
+            &self.grant,
+            &self.scope,
+            now,
+            name,
+            args,
+            cancelled,
+            verify,
+            allowed,
+            |name, action, timeout, cancel| {
+                if !backend.validate(name, action) || cancel.load(Ordering::Acquire) {
+                    return Ok(denied("Invalid arguments or permission required."));
+                }
+                // Revalidate grant and live bearer after backend validation.
+                if !session.reauthorize(clock(), verify, allowed)
+                    || self.grant.authorize(identity, action, clock()).is_err()
+                    || cancel.load(Ordering::Acquire)
+                {
+                    return Ok(denied("Request cancelled or permission required."));
+                }
+                backend.invoke(name, action, timeout, cancelled)
+            },
+        );
+        match outcome {
+            Ok(value) if value.get("content").is_some_and(Value::is_array) => value,
+            _ => denied("Backend operation failed."),
+        }
+    }
+
     /// Authentication and grant binding precede protocol dispatch on EVERY request.
     /// Duplicate request IDs are refused for this bounded session, including after
     /// completion. The trusted clock is sampled again at backend dispatch.
@@ -204,35 +251,10 @@ impl RemoteHost {
                     if args.as_ref().is_some_and(|v| !v.is_object()) {
                         return Ok(error(id, -32602, "Invalid params"));
                     }
-                    let outcome = self.registry.call_scoped(
-                        &session,
-                        &self.session_id,
-                        &self.grant,
-                        &self.scope,
-                        now,
-                        name,
-                        args,
-                        cancelled,
-                        &verify,
-                        &allowed,
-                        |name, action, timeout, cancel| {
-                            if !backend.validate(name, action) || cancel.load(Ordering::Acquire) {
-                                return Ok(denied("Invalid arguments or permission required."));
-                            }
-                            // Revalidate grant and live bearer after backend validation.
-                            if !session.reauthorize(clock(), &verify, &allowed)
-                                || self.grant.authorize(&identity, action, clock()).is_err()
-                                || cancel.load(Ordering::Acquire)
-                            {
-                                return Ok(denied("Request cancelled or permission required."));
-                            }
-                            backend.invoke(name, action, timeout, cancelled)
-                        },
+                    let value = self.invoke_scoped_tool(
+                        &session, &identity, now, name, args, cancelled, &clock, &verify, &allowed,
+                        backend,
                     );
-                    let value = match outcome {
-                        Ok(v) if v.get("content").is_some_and(Value::is_array) => v,
-                        _ => denied("Backend operation failed."),
-                    };
                     Ok(result(id, value))
                 }
                 _ => Ok(error(id, -32601, "Method not found")),
@@ -375,6 +397,70 @@ impl SharedRemoteHost {
     pub fn revoke(&self) {
         self.host.revoke();
     }
+    /// Dispatch against an already admitted request and an ephemeral grant.
+    /// The legacy phase/ID table is not read or updated here.
+    pub(crate) fn handle_modern(
+        &self,
+        request: ModernRequest,
+        session: &Session<'_>,
+        clock: impl Fn() -> f64,
+        verify: impl Fn(&str) -> Option<Claims>,
+        allowed: impl Fn(&str) -> bool,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Value, Rejection> {
+        let now = clock();
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Rejection::new(408, "cancelled"));
+        }
+        if !session.reauthorize(now, &verify, &allowed) {
+            return Err(self.host.policy.invalid_token());
+        }
+        let identity = session
+            .identity(&self.host.session_id)
+            .map_err(|_| Rejection::new(403, "permission_required"))?;
+        self.host
+            .grant
+            .check_session(&identity, &self.host.scope, now)
+            .map_err(|_| Rejection::new(403, "permission_required"))?;
+        let value = match request {
+            ModernRequest::Discover => {
+                modern_mcp::discover_result(crate::dispatch::WEB_INSTRUCTIONS)
+            }
+            ModernRequest::List => modern_mcp::list_result(self.host.registry.tools_scoped(
+                session,
+                &self.host.session_id,
+                &self.host.grant,
+                &self.host.scope,
+                now,
+                &verify,
+                &allowed,
+            )),
+            ModernRequest::Call { name, args } => {
+                modern_mcp::complete(self.host.invoke_scoped_tool(
+                    session,
+                    &identity,
+                    now,
+                    &name,
+                    Some(args),
+                    cancelled,
+                    &clock,
+                    &verify,
+                    &allowed,
+                    &self.backend,
+                ))
+            }
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Rejection::new(408, "cancelled"));
+        }
+        // A live revocation must never deliver fresh private results. An
+        // operation already dispatched is not retried or implicitly rolled back.
+        if !session.reauthorize(clock(), &verify, &allowed) {
+            return Err(self.host.policy.invalid_token());
+        }
+        Ok(value)
+    }
+
     pub fn handle(
         &self,
         request: &Request<'_>,

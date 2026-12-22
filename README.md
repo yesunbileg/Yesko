@@ -134,8 +134,13 @@ apply. The loopback Web address is written to stderr only. Existing
 `yesko-web pending` and `yesko-web decide` commands can manage pending approval
 locally. This does not start a tunnel, change client configurations, or
 replace running services. See the separate Web instructions for transport
-and worker binaries. This pilot keeps the currently supported initialized MCP
-versions; it does not advertise the new stateless protocol.
+and worker binaries. Local and Web keep the older initialized MCP protocol
+versions. The 2026-07-28 stateless tool subset supports `server/discover`,
+`tools/list` and `tools/call` with per-request version and capabilities metadata.
+Modern HTTP requires matching routing headers and authenticates every request;
+it does not allocate a legacy session. Optional subscriptions, prompts,
+resources, interactive retries and transports not advertised by discovery are
+not implemented.
 
 ## One-slot Rust compilation
 

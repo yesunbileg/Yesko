@@ -14,7 +14,7 @@ use hyper::{
     header::{HeaderName, HeaderValue},
     server::conn::http1,
     service::service_fn,
-    Request, Response, StatusCode,
+    HeaderMap, Request, Response, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
@@ -37,6 +37,8 @@ use yesko_auth::{
     session::{Capability, Scope, SessionGrant},
 };
 
+#[path = "remote_modern.rs"]
+mod remote_modern;
 #[path = "remote_oauth.rs"]
 mod remote_oauth;
 #[path = "remote_utcp.rs"]
@@ -193,8 +195,8 @@ impl Gateway {
     fn handle(
         &self,
         req: &PilotRequest<'_>,
-        sid: Option<&str>,
-        protocol: Option<&str>,
+        headers: &HeaderMap,
+        malformed_routing_headers: bool,
         cancel: &Arc<AtomicBool>,
     ) -> HttpResponse {
         let now = clock();
@@ -214,7 +216,21 @@ impl Gateway {
         if !self.root_identity.matches(self.scope.workspace()) {
             return failure(403, "workspace_identity_changed");
         }
-        if let Some(sid) = sid {
+        if remote_modern::is_candidate(headers, &admitted.body) {
+            return remote_modern::handle(
+                self,
+                &admitted,
+                headers,
+                malformed_routing_headers,
+                cancel,
+            );
+        }
+        if malformed_routing_headers {
+            return failure(400, "invalid_headers");
+        }
+        let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let protocol = get(PROTOCOL_HEADER);
+        if let Some(sid) = get(SESSION_HEADER) {
             if sid.len() != 64
                 || !sid
                     .bytes()
@@ -400,10 +416,20 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
     // Reject ambiguous fields rather than choose one; hyper handles wire framing.
     let mut seen = HashSet::<HeaderName>::new();
     let mut size = 0usize;
+    let mut malformed_routing_headers = false;
     for (name, value) in &parts.headers {
         size = size.saturating_add(name.as_str().len() + value.as_bytes().len() + 4);
-        if size > MAX_HEADER || !seen.insert(name.clone()) || value.to_str().is_err() {
+        if size > MAX_HEADER {
             return failure(400, "invalid_headers");
+        }
+        if !seen.insert(name.clone()) || value.to_str().is_err() {
+            if mcp && remote_modern::is_routing_header(name.as_str()) {
+                // Modern requires a JSON-RPC HeaderMismatch with the
+                // authenticated request ID. Never choose an ambiguous value.
+                malformed_routing_headers = true;
+            } else {
+                return failure(400, "invalid_headers");
+            }
         }
     }
     if parts.headers.contains_key("transfer-encoding")
@@ -519,7 +545,7 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
         if utcp {
             remote_utcp::handle(&g, &request, &cancel)
         } else {
-            g.handle(&request, get(SESSION_HEADER), get(PROTOCOL_HEADER), &cancel)
+            g.handle(&request, &parts.headers, malformed_routing_headers, &cancel)
         }
     });
     match timeout(TOOL_TIMEOUT, work).await {

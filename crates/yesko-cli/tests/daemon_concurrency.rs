@@ -491,3 +491,131 @@ fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
     assert!(local_tools.contains("desktop_snapshot"));
     assert!(!local_tools.contains("list_files"));
 }
+
+// Wire acceptance for the final 2026-07-28 revision. Keep the legacy tests
+// above: the two eras deliberately have different lifecycle and result shapes.
+mod modern_local {
+    use super::*;
+
+    const MODERN: &str = "2026-07-28";
+    const FUTURE: &str = "2099-01-01";
+    const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+
+    fn frame(id: u64, method: &str, version: &str, has_capabilities: bool) -> Value {
+        let mut metadata = json!({});
+        metadata[VERSION] = json!(version);
+        if has_capabilities {
+            metadata[CAPABILITIES] = json!({});
+        }
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": method,
+            "params": { "_meta": metadata }
+        })
+    }
+
+    fn cacheable(reply: &Value) -> &Value {
+        let result = &reply["result"];
+        assert_eq!(result["resultType"], "complete", "{reply}");
+        assert!(result["ttlMs"].as_u64().is_some(), "{reply}");
+        assert!(matches!(
+            result["cacheScope"].as_str(),
+            Some("private" | "public")
+        ));
+        result
+    }
+
+    fn inline(fixture: &Fixture) -> Command {
+        let mut cmd = fixture.command(env!("CARGO_BIN_EXE_Yesko"));
+        cmd.args(["mcp", "--root"]).arg(&fixture.root);
+        cmd
+    }
+
+    fn assert_dual_era(make_client: impl Fn() -> Command) -> Value {
+        // The first request on this transport is a tools/list, not a discover
+        // or initialize. A discover-only implementation cannot pass.
+        let mut modern = Shim::spawn(make_client());
+        modern.send(frame(1, "tools/list", MODERN, true));
+        let list = modern.recv(1);
+        let descriptors = cacheable(&list)["tools"].clone();
+        let names = tool_names(&list);
+        assert_eq!(
+            names,
+            yesko_mcp::server::local_tool_ids()
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
+        for item in ["read_file", "run_command", "chatgpt_agent"] {
+            assert!(
+                !names.contains(item),
+                "unexpected Local profile tool {item}"
+            );
+        }
+
+        // A second fresh client can discover immediately; its identity or
+        // capabilities are not inherited from the first connection.
+        let mut probe = Shim::spawn(make_client());
+        probe.send(frame(1, "server/discover", MODERN, true));
+        let reply = probe.recv(1);
+        let discover = cacheable(&reply);
+        assert!(discover["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == MODERN));
+        assert!(discover["capabilities"]["tools"].is_object());
+        if let Some(info) = discover.pointer("/_meta/io.modelcontextprotocol~1serverInfo") {
+            assert_eq!(info["name"], "Yesko");
+            assert!(info["version"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        modern.send(frame(2, "tools/list", MODERN, false));
+        assert_eq!(modern.recv(2)["error"]["code"], -32602);
+        modern.send(frame(3, "tools/list", FUTURE, true));
+        let unsupported = modern.recv(3);
+        assert_eq!(unsupported["error"]["code"], -32022);
+        assert_eq!(unsupported["error"]["data"]["requested"], FUTURE);
+        assert!(unsupported["error"]["data"]["supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == MODERN));
+
+        // ping is legacy-only, not a member of this revision.
+        modern.send(frame(4, "ping", MODERN, true));
+        assert_eq!(modern.recv(4)["error"]["code"], -32601);
+        modern.send(frame(5, "tools/list", MODERN, true));
+        assert_eq!(cacheable(&modern.recv(5))["tools"], descriptors);
+
+        // Legacy keeps its own handshake, result format, and tool schemas.
+        let mut legacy = Shim::spawn(make_client());
+        legacy.send(initialize("2025-06-18"));
+        let opened = legacy.recv(1);
+        assert_eq!(opened["result"]["protocolVersion"], "2025-06-18");
+        assert!(opened["result"].get("resultType").is_none());
+        legacy.send(initialized());
+        legacy.send(tools_list(2));
+        let legacy_tools = legacy.recv(2);
+        assert!(legacy_tools["result"].get("resultType").is_none());
+        assert_eq!(legacy_tools["result"]["tools"], descriptors);
+        legacy.send(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
+        assert_eq!(legacy.recv(3)["result"], json!({}));
+        descriptors
+    }
+
+    #[test]
+    fn modern_stdio_has_no_handshake_and_keeps_legacy_unchanged() {
+        let fixture = Fixture::new();
+        assert_dual_era(|| inline(&fixture));
+    }
+
+    #[test]
+    fn modern_owner_socket_uses_exactly_the_stdio_local_profile() {
+        let fixture = Fixture::new();
+        let (_daemon, _) = fixture.daemon(None);
+        let standalone = assert_dual_era(|| inline(&fixture));
+        let daemon = assert_dual_era(|| fixture.shim());
+        assert_eq!(standalone, daemon);
+    }
+}

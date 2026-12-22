@@ -1,6 +1,6 @@
 //! MCP JSON-RPC stdio transport; backend tools and authorization are injected.
 //! This module does not grant access to desktop operations.
-use crate::session_core::SessionBinding;
+use crate::{modern_mcp, session_core::SessionBinding};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
@@ -363,6 +363,7 @@ struct Work {
     name: String,
     args: Value,
     read_only: bool,
+    modern: bool,
     context: CallContext,
 }
 type Pending = Mutex<HashMap<String, Arc<AtomicBool>>>;
@@ -377,18 +378,26 @@ fn execute_work<W: Write>(
     if !work.context.is_cancelled() {
         let outcome = registry.invoke(&work.name, work.args, &work.context, true);
         let value = outcome.unwrap_or_else(ToolFailure::result);
-        response = result(work.id.clone(), value);
+        response = if work.modern {
+            modern_mcp::reply(work.id.clone(), modern_mcp::complete(value))
+        } else {
+            result(work.id.clone(), value)
+        };
     }
     // Linearize completion against cancellation. No automatic replay.
     let mut active = pending.lock().map_err(|_| poisoned())?;
+    active.remove(&work.key);
     if work.context.is_cancelled() {
+        if work.modern {
+            // A modern stdio cancellation ends the request without a reply.
+            return Ok(());
+        }
         response = error(
             work.id,
             -32800,
             "Request cancelled; inspect state before retrying a change",
         );
     }
-    active.remove(&work.key);
     send(writer, &response)
 }
 
@@ -513,6 +522,28 @@ fn dispatch<W: Write>(
     if params.is_some_and(|p| !p.is_object()) {
         return send(writer, &error(id, -32602, "Invalid params"));
     }
+    let modern_call = if modern_mcp::is_candidate(method, params) {
+        match modern_mcp::parse(method, params) {
+            Ok(modern_mcp::Request::Discover) => {
+                let found = modern_mcp::discover_result(LOCAL_INSTRUCTIONS);
+                return send(writer, &modern_mcp::reply(id, found));
+            }
+            Ok(modern_mcp::Request::List) => {
+                let listed = modern_mcp::list_result(registry.descriptors());
+                return send(writer, &modern_mcp::reply(id, listed));
+            }
+            Ok(modern_mcp::Request::Call { name, args }) => {
+                if !registry.tools.contains_key(&name) {
+                    return send(writer, &error(id, -32602, "Unknown tool"));
+                }
+                Some((name, args))
+            }
+            Err(fault) => return send(writer, &fault.reply(id)),
+        }
+    } else {
+        None
+    };
+    let modern = modern_call.is_some();
     let bad_params = || error(id.clone(), -32602, "Invalid params");
     let reply = match method {
         "ping" => result(id.clone(), json!({})),
@@ -527,7 +558,9 @@ fn dispatch<W: Write>(
             result(id.clone(), reply)
         }
         "initialize" => error(id.clone(), -32600, "Already initialized"),
-        _ if *phase != Phase::Ready => error(id.clone(), -32002, "Server not initialized"),
+        _ if !modern && *phase != Phase::Ready => {
+            error(id.clone(), -32002, "Server not initialized")
+        }
         "tools/list" => {
             if params.and_then(|p| p.get("cursor")).is_some() {
                 bad_params()
@@ -536,31 +569,39 @@ fn dispatch<W: Write>(
             }
         }
         "tools/call" => {
-            let Some(p) = params else {
-                return send(writer, &bad_params());
+            let (name, args) = if let Some(call) = modern_call {
+                call
+            } else {
+                let Some(p) = params else {
+                    return send(writer, &bad_params());
+                };
+                let Some(name) = p.get("name").and_then(Value::as_str) else {
+                    return send(writer, &bad_params());
+                };
+                if !registry.tools.contains_key(name) {
+                    return send(writer, &error(id, -32602, "Unknown tool"));
+                }
+                let args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if !args.is_object() {
+                    return send(writer, &bad_params());
+                }
+                (name.to_owned(), args)
             };
-            let Some(name) = p.get("name").and_then(Value::as_str) else {
-                return send(writer, &bad_params());
-            };
-            if !registry.tools.contains_key(name) {
-                return send(writer, &error(id, -32602, "Unknown tool"));
-            }
-            let args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            if !args.is_object() {
-                return send(writer, &bad_params());
-            }
+            let read_only = registry.tools.get(&name).is_some_and(Tool::is_read_only);
+            let busy_code = if modern { -32603 } else { -32000 };
             let flag = Arc::new(AtomicBool::new(false));
             let mut active = pending.lock().map_err(|_| poisoned())?;
             if active.len() >= MAX_PENDING {
-                return send(writer, &error(id, -32000, "Server busy"));
+                return send(writer, &error(id, busy_code, "Server busy"));
             }
             active.insert(key.clone(), flag.clone());
             let work = Work {
                 id: id.clone(),
                 key: key.clone(),
-                name: name.to_owned(),
+                name,
                 args,
-                read_only: registry.tools.get(name).is_some_and(Tool::is_read_only),
+                read_only,
+                modern,
                 context: CallContext {
                     cancelled: flag,
                     shutdown: shutdown.cloned(),
@@ -568,7 +609,7 @@ fn dispatch<W: Write>(
             };
             if tx.try_send(work).is_err() {
                 active.remove(&key);
-                return send(writer, &error(id, -32000, "Server unavailable"));
+                return send(writer, &error(id, busy_code, "Server unavailable"));
             }
             return Ok(());
         }
@@ -890,5 +931,124 @@ mod daemon_gate_tests {
             Err(ToolFailure::PossiblyCompleted)
         ));
         drop(change);
+    }
+}
+
+#[cfg(test)]
+mod modern_stdio_tests {
+    use super::*;
+    use std::{
+        io::{BufReader, Cursor, Read},
+        sync::atomic::AtomicUsize,
+    };
+
+    struct DrainReader(Cursor<Vec<u8>>, mpsc::SyncSender<()>);
+
+    impl Read for DrainReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Drop for DrainReader {
+        fn drop(&mut self) {
+            let _ = self.1.send(());
+        }
+    }
+
+    fn modern_call(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    (modern_mcp::VERSION_KEY): modern_mcp::VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+                "name": "probe",
+            },
+        })
+    }
+
+    fn cancel(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}})
+    }
+
+    #[test]
+    fn modern_stdio_calls_are_stateless_and_cancel_without_reply() {
+        let gate = Arc::new(Gate::new(()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let mut registry = Registry::with_shared_gate(Some(Arc::clone(&gate)));
+        registry
+            .register(
+                Tool::new(
+                    json!({"name": "probe", "inputSchema": {"type": "object"}}),
+                    |_| Ok(()),
+                    move |_, _| {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        Ok(json!({"content": [{"type": "text", "text": "called"}]}))
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let mut malformed = modern_call(2);
+        malformed["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/clientCapabilities");
+        let messages = [
+            modern_call(1), // no discover or legacy initialize
+            malformed,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "fixture", "version": "1"},
+                "capabilities": {},
+            }}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "probe"}}),
+            cancel(5),
+            modern_call(6),
+            cancel(6),
+        ];
+        let mut data = Vec::new();
+        for message in messages {
+            serde_json::to_writer(&mut data, &message).unwrap();
+            data.push(b'\n');
+        }
+        let (send, ready) = mpsc::sync_channel(1);
+        let reader = BufReader::new(DrainReader(Cursor::new(data), send));
+        let blocker = gate.write().unwrap();
+        let bytes = std::thread::scope(|scope| {
+            let session = scope.spawn(|| {
+                let mut out = Vec::new();
+                serve(reader, &mut out, &registry).unwrap();
+                out
+            });
+            let received = ready.recv_timeout(Duration::from_secs(5));
+            drop(blocker);
+            received.expect("requests and cancellation read before effects drain");
+            session.join().unwrap()
+        });
+        let replies: BTreeMap<u64, Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let frame: Value = serde_json::from_str(line).unwrap();
+                (frame["id"].as_u64().unwrap(), frame)
+            })
+            .collect();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(replies.len(), 5);
+        assert_eq!(replies[&1]["result"]["resultType"], "complete");
+        assert_eq!(replies[&1]["result"]["content"][0]["text"], "called");
+        assert_eq!(replies[&2]["error"]["code"], -32602);
+        assert_eq!(replies[&3]["error"]["code"], -32002);
+        assert_eq!(replies[&4]["result"]["protocolVersion"], "2025-06-18");
+        assert!(replies[&4]["result"].get("resultType").is_none());
+        assert_eq!(replies[&5]["error"]["code"], -32800);
+        assert!(!replies.contains_key(&6));
     }
 }

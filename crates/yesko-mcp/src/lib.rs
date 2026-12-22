@@ -7,6 +7,7 @@ pub mod dispatch;
 mod file_backups;
 mod file_mutations;
 pub mod http_policy;
+pub(crate) mod modern_mcp;
 pub mod remote_http;
 pub mod server;
 
