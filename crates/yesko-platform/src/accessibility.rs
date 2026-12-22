@@ -1,3 +1,6 @@
+mod observe;
+pub use observe::{observe_owner_window, ForegroundWindow, StructureNode, StructureSnapshot};
+
 use std::collections::HashSet;
 pub const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 pub const ACTION: &str = "org.a11y.atspi.Action";
@@ -267,3 +270,7 @@ pub fn walk(
     }
     Ok((nodes, false))
 }
+
+#[cfg(test)]
+#[path = "accessibility/observe_tests.rs"]
+mod observe_tests;

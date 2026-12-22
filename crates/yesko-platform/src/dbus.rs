@@ -4,9 +4,12 @@ use crate::accessibility::{Error, Object, Transport, Value};
 use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 const MAX_MESSAGE: usize = 1 << 27;
+const MAX_OBSERVATION_FRAME: usize = 8 * 1024;
+const NO_AUTO_START: u8 = 0x2;
 const BUS: &str = "org.freedesktop.DBus";
 fn proto(s: &'static str) -> Error {
     Error::Protocol(s)
@@ -282,13 +285,29 @@ fn socket(address: &str) -> Result<UnixStream, Error> {
     }
     Err(Error::Transport("no Unix bus address".into()))
 }
+fn remaining(deadline: Instant) -> Result<Duration, Error> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| Error::Transport("bus deadline expired".into()))
+}
+fn write_deadline(s: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        s.set_write_timeout(Some(remaining(deadline)?))
+            .map_err(io_error)?;
+        match s.write(bytes) {
+            Ok(0) => return Err(Error::Transport("bus write closed".into())),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Ok(())
+}
 fn read_deadline(s: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<(), Error> {
     while !bytes.is_empty() {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| Error::Transport("reply deadline expired".into()))?;
-        s.set_read_timeout(Some(left)).map_err(io_error)?;
+        s.set_read_timeout(Some(remaining(deadline)?))
+            .map_err(io_error)?;
         let n = s.read(bytes).map_err(io_error)?;
         if n == 0 {
             return Err(Error::Transport("bus closed".into()));
@@ -317,20 +336,53 @@ pub struct NativeBus {
     stream: Option<UnixStream>,
     serial: u32,
     timeout: Duration,
+    observation_deadline: Option<Instant>,
 }
 impl NativeBus {
     pub fn connect(address: &str, timeout: Duration) -> Result<Self, Error> {
         if timeout.is_zero() || timeout > Duration::from_secs(300) {
             return Err(proto("invalid timeout"));
         }
-        let mut stream = socket(address)?;
-        stream.set_write_timeout(Some(timeout)).map_err(io_error)?;
+        Self::authenticate(socket(address)?, timeout, None)
+    }
+    /// No launcher GetAddress: even with NO_AUTO_START it may start a new bus.
+    pub(crate) fn observe_existing_atspi(
+        runtime_dir: &Path,
+        socket_name: &str,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        if !runtime_dir.is_absolute()
+            || runtime_dir
+                .components()
+                .any(|part| part == Component::ParentDir)
+            || !atspi_socket_name(socket_name)
+        {
+            return Err(Error::Policy("invalid owner accessibility socket"));
+        }
+        let directory = runtime_dir.join("at-spi");
+        let unavailable = |_| Error::Transport("owner accessibility socket unavailable".into());
+        crate::hyprland::verify_private_runtime_dir(runtime_dir).map_err(unavailable)?;
+        crate::hyprland::verify_private_runtime_dir(&directory).map_err(unavailable)?;
+        let stream = crate::hyprland::connect_same_user(&directory.join(socket_name), deadline)
+            .map_err(unavailable)?;
+        Self::authenticate(stream, remaining(deadline)?, Some(deadline))
+    }
+    fn authenticate(
+        mut stream: UnixStream,
+        timeout: Duration,
+        observation_deadline: Option<Instant>,
+    ) -> Result<Self, Error> {
+        let deadline = observation_deadline.unwrap_or_else(|| Instant::now() + timeout);
         let auth = format!("\0AUTH EXTERNAL {}\r\n", uid_hex()?);
-        stream.write_all(auth.as_bytes()).map_err(io_error)?;
-        let deadline = Instant::now() + timeout;
+        write_deadline(&mut stream, auth.as_bytes(), deadline)?;
         let mut line = Vec::new();
+        let auth_limit = if observation_deadline.is_some() {
+            256
+        } else {
+            16384
+        };
         while !line.ends_with(b"\r\n") {
-            if line.len() >= 16384 {
+            if line.len() >= auth_limit {
                 return Err(proto("authentication line limit"));
             }
             let mut b = [0];
@@ -340,11 +392,12 @@ impl NativeBus {
         if !line.starts_with(b"OK ") {
             return Err(Error::Transport("bus authentication refused".into()));
         }
-        stream.write_all(b"BEGIN\r\n").map_err(io_error)?;
+        write_deadline(&mut stream, b"BEGIN\r\n", deadline)?;
         let mut bus = Self {
             stream: Some(stream),
             serial: 0,
             timeout,
+            observation_deadline,
         };
         match bus.call(
             &Object::new(BUS, "/org/freedesktop/DBus"),
@@ -375,7 +428,26 @@ impl NativeBus {
         self.stream.is_none()
     }
 }
-fn reply(s: &mut UnixStream, serial: u32, deadline: Instant) -> Result<Value, Error> {
+fn atspi_socket_name(name: &str) -> bool {
+    name == "bus"
+        || name.strip_prefix("bus_").is_some_and(|suffix| {
+            suffix.len() <= 16
+                && suffix
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+fn reply(
+    s: &mut UnixStream,
+    serial: u32,
+    deadline: Instant,
+    expected_sender: Option<&str>,
+) -> Result<Value, Error> {
+    let limit = if expected_sender.is_some() {
+        MAX_OBSERVATION_FRAME
+    } else {
+        MAX_MESSAGE
+    };
     loop {
         let mut fixed = [0u8; 16];
         read_deadline(s, &mut fixed, deadline)?;
@@ -393,7 +465,7 @@ fn reply(s: &mut UnixStream, serial: u32, deadline: Instant) -> Result<Value, Er
         let total = body_at
             .checked_add(body_len)
             .ok_or(proto("message overflow"))?;
-        if total > MAX_MESSAGE {
+        if total > limit {
             return Err(proto("message limit"));
         }
         let mut msg = vec![0; total];
@@ -404,6 +476,7 @@ fn reply(s: &mut UnixStream, serial: u32, deadline: Instant) -> Result<Value, Er
             at: 16,
         };
         let mut response = None;
+        let mut sender = None;
         let mut sig = String::new();
         let mut error_name = String::new();
         while r.at < r.bytes.len() {
@@ -412,6 +485,11 @@ fn reply(s: &mut UnixStream, serial: u32, deadline: Instant) -> Result<Value, Er
             let val = r.value("v", 0)?;
             match (code, val) {
                 (5, Value::U32(n)) => response = Some(n),
+                (7, Value::String(name)) => {
+                    if sender.replace(name).is_some() && expected_sender.is_some() {
+                        return Err(proto("multiple reply senders"));
+                    }
+                }
                 (8, Value::String(s)) => sig = s,
                 (4, Value::String(s)) => error_name = s,
                 _ => {}
@@ -419,6 +497,13 @@ fn reply(s: &mut UnixStream, serial: u32, deadline: Instant) -> Result<Value, Er
         }
         if !matches!(fixed[1], 2 | 3) || response != Some(serial) {
             continue;
+        }
+        if let Some(expected) = expected_sender {
+            if sender.as_deref() != Some(expected)
+                && !(fixed[1] == 3 && sender.as_deref() == Some(BUS))
+            {
+                continue;
+            }
         }
         if fixed[1] == 3 {
             if error_name.is_empty()
@@ -461,16 +546,20 @@ impl Transport for NativeBus {
             .serial
             .checked_add(1)
             .ok_or(proto("serial exhausted"))?;
-        let message = request(obj, interface, member, signature, args, self.serial)?;
+        let mut message = request(obj, interface, member, signature, args, self.serial)?;
+        let sender = self.observation_deadline.map(|_| obj.service.as_str());
+        if sender.is_some() {
+            message[2] = NO_AUTO_START;
+        }
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| Error::Transport("closed bus".into()))?;
-        let deadline = Instant::now() + self.timeout;
-        let result = stream
-            .write_all(&message)
-            .map_err(io_error)
-            .and_then(|_| reply(stream, self.serial, deadline));
+        let deadline = self
+            .observation_deadline
+            .unwrap_or_else(|| Instant::now() + self.timeout);
+        let result = write_deadline(stream, &message, deadline)
+            .and_then(|_| reply(stream, self.serial, deadline, sender));
         if result.is_err() && !matches!(&result, Err(Error::Refused(_))) {
             self.stream = None;
         }
@@ -501,6 +590,24 @@ mod tests {
         assert_eq!(r.value("s", 0).unwrap(), Value::String("é".into()));
         assert_eq!(r.value("i", 0).unwrap(), Value::I32(2));
     }
+    #[test]
+    fn owner_accessibility_wire_caps_reply_before_reading_body() {
+        let (mut client, mut broker) = UnixStream::pair().unwrap();
+        let mut header = [0u8; 16];
+        header[..4].copy_from_slice(b"l\x02\0\x01");
+        header[4..8].copy_from_slice(&(MAX_OBSERVATION_FRAME as u32).to_le_bytes());
+        broker.write_all(&header).unwrap();
+        assert_eq!(
+            reply(
+                &mut client,
+                1,
+                Instant::now() + Duration::from_secs(1),
+                Some(BUS),
+            ),
+            Err(Error::Protocol("message limit"))
+        );
+    }
+
     #[test]
     fn invalid_inputs() {
         assert!(types("a(").is_err());

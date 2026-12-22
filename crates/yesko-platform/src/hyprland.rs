@@ -9,7 +9,6 @@ use std::{
 
 mod socket;
 pub use socket::CommandRunner;
-#[cfg(feature = "native-clipboard")]
 pub(crate) use socket::{connect_same_user, verify_private_runtime_dir};
 
 const SNAPSHOT_BATCH: &str =

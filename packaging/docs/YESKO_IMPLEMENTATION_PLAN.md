@@ -17,7 +17,7 @@ Web AI -> authenticated transport -> loopback HTTP
 
 - Rust first, Linux/Wayland/Hyprland. No Node donor process, extra execution engine, ChatGPT Direct API/agent, SQLite, status tools, Memory bridge, or X11.
 - Maintain existing private paths, scoped auth, socket ownership, and loopback bindings. A hidden URL alone is not authentication. Do not introduce public anonymous shell or automatic changes to live services.
-- Local connection contexts remain isolated; current daemon has one fixed Local workspace, with a separately configured optional Web workspace. Per-client Local cwd/workspace selection remains pending. Web tools require existing authenticated profile and workspace scope. Read-only work can proceed concurrently; mutation effects need a coherent shared gate.
+- Local connection contexts remain isolated; current daemon has a configured Local workspace with per-client narrowing, and a separately configured optional Web workspace. Web tools require existing authenticated profile and workspace scope. Read-only work can proceed concurrently; mutation effects need a coherent shared gate.
 - Cloud first; use exactly one Rust compilation/testing slot. Never modify a donor checkout or live config as part of this port. Report proposed code separately from runtime-verified behavior.
 
 ## Donor mapping
@@ -39,6 +39,8 @@ Web AI -> authenticated transport -> loopback HTTP
 
 ## Verified increment
 
+- [x] GitHub main `dc9ac92e938662db5dbd66cd9b6fd061ce415fb7`: 445/445 default Rust tests and 5/5 optional clipboard integration tests, 40/40 packaging tests, fmt and Clippy. Verified schema-2 archive (7 binaries, SHA256 ea816e1dbb16ffecf64f1a99246dd7aa4c11cbffbf49be7fce1bc6a67a474208). One daemon 5.926 MiB RSS; three shims 3.574–3.645 MiB RSS; paired p95 IPC delta 0.322 ms (300 warm legacy pings). Codex accepted the isolated generated config; an actual client connection, OpenCode startup, clipboard on real Hyprland, and live cutover remain unverified.
+
 - [x] GitHub main `7527022d2951af4eba8d754e3d130de2f3067ff9`: 411/411 Rust tests, 25/25 packaging tests, formatting and Clippy. Own cloud compiled the code; isolated Linux validated socket and authenticated cohost fixtures. Native daemon was source-built and opt-in at that commit; later schema-2 packaging exists; live cutover remains pending.
 
 - [x] GitHub main `8f6769cbb71c4bc5c1e2bdec263afb9d0682b679`: 417/417 Rust tests, 26/26 packaging tests, formatting and Clippy; four Local and 24 selectable Web tools, read-only Local call CLI, opt-in daemon archive inventory.
@@ -56,12 +58,13 @@ Web AI -> authenticated transport -> loopback HTTP
 - [x] Validate staged yeskod listener, same-UID socket/shim, owner-private socket path, one authenticated cohosted Web listener, shared effect gate, legacy MCP compatibility.
 - [x] Three simultaneously connected Local shims; session isolation, missing-socket fail-closed and queued cancellation/EOF; authenticated Web and Local cohost. Run `cargo test --locked -p yesko-cli --test daemon_concurrency`.
 - [ ] Remove duplicate runtime paths only after real cutover; legacy standalone MCP remains a migration path. Modern MCP 2026-07-28 stateless tool subset verified with per-request metadata and explicit old/new protocol fixtures at 725d431. Optional unadvertised methods are not implemented.
-- [ ] Native performance targets: three clients, one daemon; shim RSS <5 MiB and incremental IPC p95 <2 ms. Use `python3 packaging/docs/measure_local_daemon.py --help` with built binaries and a pinned inline baseline. Measured values required.
+- [x] Native performance targets measured on the isolated dc9ac92 candidate (warm serial ping workload, not general tool latency): three clients, one daemon; shim RSS <5 MiB and incremental IPC p95 <2 ms. Use `python3 packaging/docs/measure_local_daemon.py --help` with built binaries and a pinned inline baseline. Measured values required.
 
 ### C. Desktop parity
 - [ ] Verify staged native Hyprland socket1 IPC; current typed desktop APIs must work without spawning hyprctl. Hermetic test then owner-approved real compositor smoke.
 - [ ] Implement and expose missing typed platform capabilities (pointer, keyboard, accessibility UI, marks, zoom, clipboard, wait/sequence, launch/binds) in Local/Web, with stale ref, resize, input release, serial mutation and cancellation tests. Stop action must release only its own held input.
 - [ ] Preserve native xdg/Wayland session behavior; no X11.
+- [x] Bounded owner-local structural AT-SPI observer foundation: four synthetic bus/wire tests; no live MCP registration or content reads. Seven synthetic keyboard transaction tests; no live input driver. See [keyboard gate](yesko-local-keyboard.md) and [pointer gate](yesko-native-pointer-gate.md). Hyprland seat selection and output/foreground fencing are not proved; keep live pointer/keyboard disabled pending a compositor-backed solution. These foundations do not claim desktop parity.
 
 ### D. Web terminal/file/search parity
 - [ ] Verify staged truthful asynchronous search stop, bounded elapsed time, live output and retained results. `cargo test --locked -p yesko-exec --test search`.
