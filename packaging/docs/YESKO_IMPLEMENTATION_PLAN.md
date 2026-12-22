@@ -39,7 +39,7 @@ Web AI -> authenticated transport -> loopback HTTP
 
 ## Verified increment
 
-- [x] GitHub main `dc9ac92e938662db5dbd66cd9b6fd061ce415fb7`: 445/445 default Rust tests and 5/5 optional clipboard integration tests, 40/40 packaging tests, fmt and Clippy. Verified schema-2 archive (7 binaries, SHA256 ea816e1dbb16ffecf64f1a99246dd7aa4c11cbffbf49be7fce1bc6a67a474208). One daemon 5.926 MiB RSS; three shims 3.574–3.645 MiB RSS; paired p95 IPC delta 0.322 ms (300 warm legacy pings). Codex accepted the isolated generated config; an actual client connection, OpenCode startup, clipboard on real Hyprland, and live cutover remain unverified.
+- [x] GitHub main `dc9ac92e938662db5dbd66cd9b6fd061ce415fb7`: 445/445 default Rust tests and 5/5 optional clipboard integration tests, 40/40 packaging tests, fmt and Clippy. Verified schema-2 archive (7 binaries, SHA256 ea816e1dbb16ffecf64f1a99246dd7aa4c11cbffbf49be7fce1bc6a67a474208). One daemon 5.926 MiB RSS; three shims 3.574–3.645 MiB RSS; paired p95 IPC delta 0.322 ms (300 warm legacy pings). Codex accepted the isolated generated config; its actual connection, clipboard on real Hyprland, and live cutover remain unverified. OpenCode 2.6.5 subsequently connected to the isolated dc9ac92 daemon using the direct Local shim (see pilot receipt).
 
 - [x] GitHub main `7527022d2951af4eba8d754e3d130de2f3067ff9`: 411/411 Rust tests, 25/25 packaging tests, formatting and Clippy. Own cloud compiled the code; isolated Linux validated socket and authenticated cohost fixtures. Native daemon was source-built and opt-in at that commit; later schema-2 packaging exists; live cutover remains pending.
 

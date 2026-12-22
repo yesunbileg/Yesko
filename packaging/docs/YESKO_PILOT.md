@@ -39,7 +39,24 @@ not the daemon shim.
 - OpenCode: place a direct local MCP entry in a separate pilot project's config, matching the installed client version ([MCP server guide](https://opencode.ai/docs/mcp-servers/)). Do not register the legacy plugin and direct MCP simultaneously. Check tool inventory and a real read-only call.
 - Claude Code: isolated private MCP JSON `{"mcpServers":{"yesko":{"type":"stdio","command":"/absolute/path/Yesko","args":["mcp","--socket","/absolute/path/yesko.sock"]}}}`. Launch with `claude --strict-mcp-config --mcp-config /absolute/pilot/claude-mcp.json`. Inspect /mcp; verify actual read-only call.
 
-These are pilot instructions, not a claim that live clients have been tested.
+### Observed isolated client pilot (2026-12-22)
+
+OpenCode 2.6.5 connected to the dc9ac92 release daemon using one direct
+`mcp.servers.yesko` local entry with absolute Yesko shim/socket paths.
+An initially empty one-shot `mcp list --standalone` was not a reliable
+connection test: the configuration plugin activates asynchronously. An
+isolated HOME/config/state/cache/project, explicit OPENCODE_CONFIG_DIR, and
+password-protected loopback OpenCode server were used; polling the local
+plugin and MCP status returned config plugin active, MCP pending, then
+MCP connected. No provider prompt/model call or user client config was
+modified, and both pilot processes were stopped. This proves registration
+and connection, not a real read-only tool invocation. Codex separately
+recognized the generated config but its actual connection remains unverified;
+Claude Code was unavailable. Existing normal client configs were untouched.
+
+Pinned upstream [OpenCode v2.6.5 config plugin](https://github.com/anomalyco/opencode/blob/v2.6.5/packages/core/src/config/plugin/mcp.ts)
+and [MCP schema](https://github.com/anomalyco/opencode/blob/v2.6.5/packages/schema/src/mcp.ts).
+
 
 ## Web on the same daemon
 
