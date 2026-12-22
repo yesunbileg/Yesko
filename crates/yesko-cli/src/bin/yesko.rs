@@ -1,5 +1,4 @@
-//! Minimal Yesko CLI: explicit local MCP and help/version.
-//! Removed status/dashboard/agent entrypoints never select a backend.
+//! Yesko CLI: explicit local MCP, an owner-only terminal view, and help/version.
 use std::{env, path::PathBuf, process::ExitCode};
 use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 
@@ -7,6 +6,7 @@ const HELP: &str = "Yesko Rust MCP
 Usage:
   Yesko mcp --root ABSOLUTE_DIRECTORY
   Yesko serve --root ABSOLUTE_DIRECTORY
+  Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY]
   Yesko --help | --version
 
 YESKO_MCP_ROOT may supply the root instead of --root.
@@ -18,6 +18,46 @@ enum Action {
     Help,
     Version,
     Serve(PathBuf),
+    Tui {
+        root: PathBuf,
+        web_state: Option<PathBuf>,
+    },
+}
+
+fn parse_tui(args: &[String]) -> Result<Action, &'static str> {
+    if matches!(args, [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+        return Ok(Action::Help);
+    }
+    let mut root = None;
+    let mut web_state = None;
+    let mut options = args.iter();
+    while let Some(key) = options.next() {
+        let value = options
+            .next()
+            .ok_or("expected Yesko tui options with their directory arguments")?;
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            return Err("Yesko tui directories must be absolute");
+        }
+        match key.as_str() {
+            "--root" if root.is_none() => root = Some(path),
+            "--web-state-dir" if web_state.is_none() => web_state = Some(path),
+            _ => return Err("unknown or repeated Yesko tui option"),
+        }
+    }
+    let requested = root
+        .or_else(|| {
+            env::var_os("YESKO_MCP_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .map(Ok)
+        .unwrap_or_else(env::current_dir)
+        .map_err(|_| "cannot resolve the current workspace")?;
+    Ok(Action::Tui {
+        root: admit_mcp_root(&requested)?,
+        web_state,
+    })
 }
 
 fn parse(args: &[String]) -> Result<Action, &'static str> {
@@ -25,6 +65,7 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         [] => return Ok(Action::Help),
         [one] if matches!(one.as_str(), "--help" | "-h") => return Ok(Action::Help),
         [one] if one == "--version" => return Ok(Action::Version),
+        [sub, rest @ ..] if sub == "tui" => return parse_tui(rest),
         [sub, flag]
             if (sub == "mcp" || sub == "serve") && matches!(flag.as_str(), "--help" | "-h") =>
         {
@@ -76,6 +117,15 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Action::Tui { root, web_state }) => {
+            match yesko_cli::control_room::run(&root, web_state.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Yesko tui: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Err(message) => {
             eprintln!("Yesko: {message}");
             ExitCode::from(2)
@@ -88,7 +138,7 @@ mod tests {
     use super::*;
     #[test]
     fn removed_status_verbs_are_rejected() {
-        for verb in ["status", "omni", "ud", "tui"] {
+        for verb in ["status", "omni", "ud"] {
             assert!(parse(&[verb.into()]).is_err(), "{verb}");
         }
         assert_eq!(parse(&[]), Ok(Action::Help));

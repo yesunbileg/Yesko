@@ -19,6 +19,11 @@ use crate::{
 use yesko_auth::session::Capability;
 use yesko_exec::jobs::native_runtime::Runtime;
 
+/// Names advertised by the existing desktop-only local registry.
+pub fn local_tool_ids() -> &'static [&'static str] {
+    &LOCAL_TOOL_IDS
+}
+
 pub fn web_capability(name: &str) -> Option<Capability> {
     WEB_TOOL_IDS
         .contains(&name)

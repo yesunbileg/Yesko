@@ -24,7 +24,7 @@ The old AI Memory bridge providing `memory_status` and `memory_ask` has been rem
 
 ## Yesko: Local and Web
 
-- `Yesko` (no args): display help; `Yesko --version` displays version. Status/dashboard subcommands have been removed.
+- `Yesko` (no args): display help; `Yesko --version` displays version. `Yesko tui` opens the Linux terminal control room. MCP status tools remain removed.
 - **Local** is the `yesko` stdio server for OpenCode and Codex. It advertises `capture_screenshot`, `desktop_snapshot` and `window_action`. Agents use their client's file, search and shell tools for development.
 - **Web** is authenticated MCP over HTTP via `yesko-web`. Its selectable catalog includes file inspection (`get_file_info`, `list_files`, `read_file`, `read_multiple_files`, `view_image`), file changes (`create_directory`, `write_file`, `edit_block`, `move_file`, `delete_file`), search (`search_text`, `search_start`, `search_results`, `search_stop`, `list_searches`), and `capture_screenshot`.
 - The [Web contract](crates/yesko-contract/schemas/web.json) defines the full 23-tool catalog, including commands and jobs. Local and Web share the screenshot contract and handler.
@@ -36,6 +36,36 @@ The old AI Memory bridge providing `memory_status` and `memory_ask` has been rem
 - Web also offers `run_command`, `run_long_command`, `process_start`, `process_input`, `process_output`, `process_sessions`, and `process_stop`. Commands run as the desktop user with a workspace working directory. Background and interactive jobs use `yesko-native-worker` and retain their records under `jobs/` in `--state-dir`. The same `security-policy.json` can restrict working directories and block named commands.
 - Screenshot capture uses the active Wayland display and `/usr/bin/grim`; window inspection and actions use the active Hyprland session.
 - Capitalization matters on Linux. `Yesko` is the new native Rust CLI; any existing lowercase `yesko` launcher may belong to an older unrelated dashboard.
+
+## Native terminal control room
+
+Build and open the capitalized Rust executable on Linux:
+
+```sh
+python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-cli --bin Yesko
+./target/debug/Yesko tui --root /absolute/workspace
+```
+
+The control room follows Universal Developer's dashboard, overlay and
+connection-panel design at donor revision `095911c` (including the gold
+frame, responsive panels and shortcut bar). It is native Rust and needs no
+UD process, Node, shell wrapper or display connection. `--root` defaults to
+`YESKO_MCP_ROOT` or the current directory. Bare `Yesko` and MCP stdio
+continue to work as before.
+
+- `Space`: modules, then `1` Remote Desktop or `4` Developer Tools. `D`
+  opens Developer Tools from the dashboard; `?`/`H` opens help.
+- `Tab`: next overlay page. `Esc`/`Q`: back; `Q` on the dashboard or
+  `Ctrl+C`: quit without stopping other services.
+- `C`: Web connection information. With the optional `--web-state-dir
+  /private/existing/state` it shows only the count of still-pending owner
+  approvals from the native Web host. Review the individual requests
+  outside the TUI using `yesko-web pending`. No code is issued or copied.
+- `R`: refresh the Local view and optional approval count. `S` explains that tunnel
+  lifecycle is managed separately. The view never starts or stops a
+  tunnel, and it shows unavailable request counts instead of pretending
+  that no traffic occurred. No request arguments, secrets, or file data
+  are collected. Set `NO_COLOR=1` to disable color.
 
 ## Codex and OpenCode plugin QA
 

@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+pub mod control_room;
 pub mod frontdoor;
 pub mod journal;
 pub mod terminal;

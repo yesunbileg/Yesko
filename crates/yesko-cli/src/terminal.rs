@@ -1,8 +1,9 @@
 //! Bounded, streaming terminal input and plain-text dashboard frames.
-//! No credentials in frame state. The native host owns raw mode, signal cleanup,
-//! activity polling, authenticated reveal/copy and tunnel operations.
+//! No credentials or ANSI commands in frame state. The native host owns
+//! terminal I/O, signal cleanup, and the available runtime effects.
 use crate::tui::{Effect, Page, State};
-use serde_json::Value;
+mod layout;
+pub use layout::render;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -142,261 +143,27 @@ pub struct Hit {
 #[derive(Debug, Default)]
 pub struct Frame {
     pub rows: Vec<String>,
+    pub(crate) tones: Vec<Tone>,
     pub hits: Vec<Hit>,
     generation: Option<u64>,
 }
-fn clean(s: &str, width: usize) -> String {
-    // ASCII width is deterministic even on terminals with differing Unicode width tables.
-    s.chars()
-        .take(width)
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                '.'
-            }
-        })
-        .collect()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Text,
+    Gold,
+    Border,
+    Muted,
+    Good,
+    Notice,
 }
-fn text<'a>(v: &'a Value, field: &str, fallback: &'a str) -> &'a str {
-    v.get(field).and_then(Value::as_str).unwrap_or(fallback)
-}
-fn count(v: &Value, field: &str) -> u64 {
-    v.get(field).and_then(Value::as_u64).unwrap_or(0)
-}
-fn status(v: &Value) -> &str {
-    match text(v, "tunnelStatus", "") {
-        "ready" => "TUNNEL ONLINE",
-        "starting" => "TUNNEL STARTING",
-        "" => "WAITING FOR SERVER",
-        _ => "TUNNEL OFFLINE",
+
+impl Frame {
+    fn push(&mut self, text: String, tone: Tone) {
+        self.rows.push(text);
+        self.tones.push(tone);
     }
 }
-fn duration(v: &Value) -> String {
-    match v.as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
-        Some(n) if n >= 10_000.0 => format!("{:.0}s", n / 1000.0),
-        Some(n) if n >= 1000.0 => format!("{:.1}s", n / 1000.0),
-        Some(n) => format!("{:.0}ms", n),
-        None => "running".into(),
-    }
-}
-fn line(f: &mut Frame, s: &str, w: usize, h: usize) {
-    if f.rows.len() < h {
-        f.rows.push(clean(s, w));
-    }
-}
-pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> Frame {
-    let w = width.min(512);
-    let h = height.min(256);
-    let mut frame = Frame::default();
-    if w == 0 || h == 0 {
-        return frame;
-    }
-    let body = h.saturating_sub(2);
-    line(&mut frame, "YESKO LOCAL", w, h);
-    line(
-        &mut frame,
-        &format!(
-            "{} | {}",
-            status(snapshot),
-            text(snapshot, "host", "device connecting")
-        ),
-        w,
-        h,
-    );
-    let mut options: Vec<&str> = Vec::new();
-    match state.page() {
-        Page::Dashboard => {
-            line(
-                &mut frame,
-                &format!(
-                    "REQUESTS {} | OK {} | BLOCKED {} | FAILED {} | TIMED OUT {} | ACTIVE {}",
-                    count(snapshot, "requests"),
-                    count(snapshot, "succeeded"),
-                    count(snapshot, "blocked"),
-                    count(snapshot, "failed"),
-                    count(snapshot, "timedOut"),
-                    count(snapshot, "active")
-                ),
-                w,
-                body,
-            );
-            line(
-                &mut frame,
-                &format!(
-                    "AVG RESPONSE {} | {}",
-                    duration(&snapshot["averageDurationMs"]),
-                    text(snapshot, "platform", "local MCP session")
-                ),
-                w,
-                body,
-            );
-            line(&mut frame, "RECENT ACTIVITY", w, body);
-            if let Some(events) = snapshot.get("events").and_then(Value::as_array) {
-                for e in events.iter().take(body) {
-                    let label = text(e, "tool", "Unknown tool");
-                    let status = if e["jobVerified"].as_bool() == Some(true) {
-                        "VERIFIED"
-                    } else {
-                        text(
-                            e,
-                            "jobState",
-                            text(e, "reason", text(e, "status", "unknown")),
-                        )
-                    };
-                    line(
-                        &mut frame,
-                        &format!("{} | {} | {}", label, status, duration(&e["durationMs"])),
-                        w,
-                        body,
-                    );
-                    if e["mayHavePartiallyCompleted"].as_bool() == Some(true) {
-                        line(
-                            &mut frame,
-                            "Changes may be partial; verify before retry",
-                            w,
-                            body,
-                        );
-                    }
-                }
-                if events.is_empty() {
-                    line(&mut frame, "No requests yet", w, body);
-                }
-            } else {
-                line(&mut frame, "No requests yet", w, body);
-            }
-            line(&mut frame, "TOOL COUNTS", w, body);
-            for key in [
-                "list_files",
-                "read_file",
-                "write_file",
-                "delete_file",
-                "run_command",
-            ] {
-                line(
-                    &mut frame,
-                    &format!("{key}: {}", count(&snapshot["toolCalls"], key)),
-                    w,
-                    body,
-                );
-            }
-        }
-        Page::Home => {
-            options.extend(["MODULES", "1 Remote Desktop", "4 Developer Tools"]);
-        }
-        Page::Remote => {
-            line(&mut frame, "REMOTE DESKTOP", w, body);
-            line(
-                &mut frame,
-                &format!(
-                    "Tunnel: {} | Registered tools: {}",
-                    status(snapshot),
-                    snapshot["toolCalls"].as_object().map_or(0, |o| o.len())
-                ),
-                w,
-                body,
-            );
-            options.extend([
-                "Request activity is shown on the dashboard.",
-                "Use your connected AI client to access files and terminal.",
-            ]);
-        }
-        Page::Tools => options.extend([
-            "DEVELOPER TOOLS",
-            "Design Router: choose a design workflow",
-            "Exa: research when connected",
-            "Context7: documentation when connected",
-            "Guidance only; this terminal does not launch plugins.",
-        ]),
-        Page::Help => options.extend([
-            "KEYBOARD HELP",
-            "Q closes dashboard; tunnel stays on",
-            "R reconnects private tunnel",
-            "S stops tunnel; dashboard stays open",
-            "Space opens modules; C generates connection code",
-            "Esc/Q returns to dashboard",
-            "Shell: gpt, gpt reset, gpt stop",
-        ]),
-        Page::Connection => {
-            frame.generation = state.connection_generation();
-            line(
-                &mut frame,
-                "CONNECTION CODE | Keep the code private",
-                w,
-                body,
-            );
-            if state.connection_pending() {
-                line(&mut frame, "Generating connection code...", w, body);
-            } else if state.connection_available() {
-                line(
-                    &mut frame,
-                    "Code available (hidden; native host handles reveal)",
-                    w,
-                    body,
-                );
-            } else {
-                line(
-                    &mut frame,
-                    "Code expired or unavailable. Press C for a new code.",
-                    w,
-                    body,
-                );
-            }
-            for (key, label) in [
-                ('c', "C Generate new code"),
-                ('v', "V Reveal/hide"),
-                ('y', "Y Copy code"),
-                ('u', "U Copy URL"),
-                ('b', "B Copy both"),
-            ] {
-                if key != 'c' && !state.connection_available() {
-                    continue;
-                }
-                if frame.rows.len() >= body || w < label.len() {
-                    continue;
-                }
-                line(&mut frame, label, w, body);
-                frame.hits.push(Hit {
-                    x1: 1,
-                    x2: label.len(),
-                    y: frame.rows.len(),
-                    key,
-                });
-            }
-        }
-    }
-    if !options.is_empty() {
-        let slots = body.saturating_sub(frame.rows.len());
-        if slots > 0 {
-            let pages = options.len().div_ceil(slots);
-            for s in options
-                .chunks(slots)
-                .nth(state.page_offset() % pages)
-                .into_iter()
-                .flatten()
-            {
-                line(&mut frame, s, w, body);
-            }
-        }
-    }
-    line(
-        &mut frame,
-        if state.page() == Page::Dashboard {
-            "Q close dashboard | R reconnect | S stop tunnel"
-        } else {
-            "Esc/Q back | R reconnect | S stop tunnel"
-        },
-        w,
-        h,
-    );
-    line(
-        &mut frame,
-        "Space modules | C connection | ? help | Tab page",
-        w,
-        h,
-    );
-    frame
-}
+
 pub fn dispatch_input(state: &mut State, frame: &Frame, input: Input) -> Effect {
     match input {
         Input::Key(key) => state.key(key),
