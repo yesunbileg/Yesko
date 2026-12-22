@@ -3,8 +3,10 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -41,7 +43,7 @@ class CandidateTests(unittest.TestCase):
         with patch.object(c, "source_snapshot", return_value=("fixture-revision", self.sources)), \
              patch.object(c, "build_executables", return_value={n: folder / n for n in names}) as build:
             m = c.package(self.repo, self.target, archive, profile, include_web, include_daemon=include_daemon)
-            build.assert_called_once_with(self.repo, self.target, profile, include_web, include_daemon=include_daemon)
+            build.assert_called_once_with(self.repo, self.target, profile, include_web, include_daemon=include_daemon, build_timeout_secs=None)
         return archive, m
 
     @staticmethod
@@ -234,6 +236,47 @@ class CandidateTests(unittest.TestCase):
         self.assertFalse(c.readiness(m, sha, receipts)["production_approved"])
         (receipts / (c.DAEMON_GATE + ".evidence")).write_bytes(b"tampered")
         self.assertEqual(c.readiness(m, sha, receipts)["missing_or_invalid_gates"], [c.DAEMON_GATE])
+
+    def test_release_build_uses_a_longer_budget_without_changing_debug(self):
+        for profile, expected in (("release", 600), ("debug", 90)):
+            with self.subTest(profile=profile), patch.object(c, "command", return_value="") as run:
+                with self.assertRaisesRegex(ValueError, "missing requested Cargo artifacts"):
+                    c.build_executables(self.repo, self.target, profile, False)
+                self.assertEqual(run.call_args.args[3], expected)
+
+    def test_cargo_build_budget_override_is_bounded(self):
+        with patch.object(c, "command", return_value="") as run:
+            with self.assertRaisesRegex(ValueError, "missing requested Cargo artifacts"):
+                c.build_executables(self.repo, self.target, "release", False, build_timeout_secs=1800)
+            self.assertEqual(run.call_args.args[3], 1800)
+        for seconds in (0, 1801, True):
+            with self.subTest(seconds=seconds), patch.object(c, "command") as run:
+                with self.assertRaisesRegex(ValueError, "between 1 and 1800 seconds"):
+                    c.build_executables(self.repo, self.target, "release", False, build_timeout_secs=seconds)
+                run.assert_not_called()
+
+    def test_cargo_deadline_stops_the_spawned_worker(self):
+        program = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(6)\n"
+        )
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            c.command([sys.executable, "-c", program], self.repo, timeout=2, scoped_cargo=True)
+        pid = int(caught.exception.stdout.strip())
+        def state():
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                return None
+        limit = time.monotonic() + 1
+        observed = state()
+        while observed not in (None, "Z", "X") and time.monotonic() < limit:
+            time.sleep(0.01)
+            observed = state()
+        self.assertIn(observed, (None, "Z", "X"), "Cargo worker still running after deadline")
 
     def test_missing_gateway_target_and_stale_cargo_file(self):
         (self.target / "release").mkdir()

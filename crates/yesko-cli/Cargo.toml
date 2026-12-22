@@ -17,6 +17,7 @@ path = "src/bin/yeskod.rs"
 serde_json = "1"
 libc.workspace = true
 yesko-mcp.workspace = true
+yesko-integrations.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

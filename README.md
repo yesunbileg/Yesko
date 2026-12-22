@@ -95,14 +95,19 @@ target/debug/yeskod --root /absolute/workspace
 # In a separate MCP client configuration:
 # command: /absolute/checkout/target/debug/Yesko
 # args: mcp --socket /run/user/<owner-uid>/yesko.sock
+# Optionally append: --root /absolute/workspace/my-project
 ```
 
 The default socket lives at `$XDG_RUNTIME_DIR/yesko.sock`. An explicit
 `yeskod --socket /absolute/private/yesko.sock` requires an existing owner-private
 directory. The socket is private to the daemon's user, and both the shim and
 daemon verify the other process's Linux user ID. With `--socket`, the shim
-relays to the already-running daemon; it never launches a fallback process or
-chooses a different workspace. Local sessions negotiate independently.
+relays to the already-running daemon and never launches a fallback. Without
+`--root`, it keeps the daemon workspace. Pass an explicit canonical directory
+at or beneath that workspace to scope a single Local session. Symlinks and
+traversal components are rejected rather than normalized. The selection is
+fixed for the life of that connection and does not change the daemon's
+working directory, tool set, Web configuration, or another session.
 
 For one-shot read-only Local calls from a terminal, use
 `Yesko call desktop_snapshot`. The JSON result goes to stdout; a tool or
@@ -174,6 +179,6 @@ See [Yesko Local + Web implementation plan](packaging/docs/YESKO_IMPLEMENTATION_
 [candidate.py](packaging/release/candidate.py) writes an **uncompressed USTAR archive** (`.tar`) with `manifest.json` first. Both `check` and `readiness` require `--archive` and a pinned `--sha256`. They verify the archive digest, inventory, member metadata and regular-file hashes before evaluating the candidate.
 
 - For review, run `package` with `--repo`, `--target`, `--output` and `--profile release --include-web`. Keep the target directory and archive outside the checkout. The candidate includes `Yesko`, `yesko-mcp`, `yesko-web`, `yesko-image-worker`, `yesko-search-worker`, and `yesko-native-worker`. The default debug package does not qualify.
-- An opt-in daemon candidate adds `--include-daemon` to `--include-web` for schema 2. Schema 1 stays unchanged. Schema 2 requires an additional candidate-bound `daemon_cohost_e2e.json` and matching evidence; this does not approve a live cutover.
+- An opt-in daemon candidate adds `--include-daemon` to `--include-web` for schema 2. Schema 1 stays unchanged. Release builds default to a bounded 600-second Cargo deadline (debug remains 90 seconds; `--build-timeout-secs` accepts 1–1800). Schema 2 requires an additional candidate-bound `daemon_cohost_e2e.json` and matching evidence; this does not approve a live cutover.
 - Run `check --gate` separately for `codex`, `rollback`, `opencode`, `bun` and `warm_catalog`, writing each `--receipt` as `<gate>.json`. The rollback tests cover the Codex plugin installer, not a production cutover.
 - `readiness --receipts` also requires `web_e2e` and `security` receipts with matching `<gate>.evidence` files. All seven receipts must match the same candidate. `ready_for_review: true` only confirms receipt completeness. `production_approved` stays false. Independent review, user acceptance and a verified rollout and rollback plan are separate requirements.

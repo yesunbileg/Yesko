@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io,
+    net::SocketAddr,
     path::Path,
     process::Command,
     time::Duration,
@@ -96,6 +97,24 @@ fn port(value: &str, minimum: u16) -> Option<u16> {
     value.parse::<u16>().ok().filter(|p| *p >= minimum)
 }
 
+fn web_target(addr: SocketAddr) -> io::Result<String> {
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(invalid("tunnel origin must be a fixed loopback listener"));
+    }
+    Ok(format!("http://{addr}/mcp"))
+}
+
+/// Render an official client profile with only an HTTP main channel. No
+/// credentials or private workspace configuration are read or serialized.
+pub fn web_tunnel_profile(addr: SocketAddr) -> io::Result<String> {
+    let target = web_target(addr)?;
+    Ok(format!(
+        "config_version: 1\ncontrol_plane:\n  poll_channels: [main]\n  api_key: env:CONTROL_PLANE_API_KEY\n\
+         mcp:\n  server_urls:\n    - channel: main\n      url: '{target}'\n  oauth_discovery: auto\n\
+         health:\n  listen_addr: '127.0.0.1:0'\nadmin_ui:\n  enabled: false\n"
+    ))
+}
+
 /// Intentionally not Debug: the settings can contain an inline credential.
 pub struct Config {
     dashboard_port: u16,
@@ -184,33 +203,52 @@ impl Config {
         let root = mcp_dir
             .parent()
             .ok_or_else(|| invalid("project directory unavailable"))?;
-        let mut command = self.runtime_command(&mcp_dir.join("bin/tunnel-client-runtime"), root)?;
+        let mut command =
+            self.runtime_command(&mcp_dir.join("bin/tunnel-client-runtime"), root, false)?;
         command.env("MCP_COMMAND", rust_mcp_command);
         Ok(command)
     }
 
-    /// Prepare the official client to forward HTTP to the already running Yesko
-    /// Web gateway on its default loopback address. Never launch another MCP
-    /// server or convert the tunnel credential into a Web authorization token.
-    /// Constructing the command does not connect, start, or configure a tunnel.
+    /// Compatibility default for the built-in Web listener.
     pub fn start_web_command(
         &self,
         tunnel_client: &Path,
         project_dir: &Path,
     ) -> io::Result<Command> {
+        self.start_web_command_at(
+            tunnel_client,
+            project_dir,
+            SocketAddr::from(([127, 0, 0, 1], 18790)),
+        )
+    }
+
+    /// Prepare a foreground official client using the already-running HTTP
+    /// Web listener. No donor process, inherited profile, or static Web
+    /// authorization header can become part of this command.
+    pub fn start_web_command_at(
+        &self,
+        tunnel_client: &Path,
+        project_dir: &Path,
+        addr: SocketAddr,
+    ) -> io::Result<Command> {
         if !tunnel_client.is_absolute() || !project_dir.is_absolute() {
             return Err(invalid("absolute tunnel-client and project paths required"));
         }
-        let mut command = self.runtime_command(tunnel_client, project_dir)?;
+        let target = web_target(addr)?;
+        let mut command = self.runtime_command(tunnel_client, project_dir, true)?;
         command
-            .env("MCP_SERVER_URL", "http://127.0.0.1:18790/mcp")
-            .env_remove("MCP_COMMAND")
-            .env_remove("MCP_EXTRA_HEADERS")
+            .args([
+                "--mcp.server-url",
+                &target,
+                "--control-plane.poll-channel=main",
+                "--log.http-raw-unsafe=false",
+            ])
+            .env("MCP_SERVER_URL", &target)
             .env_remove(LEGACY_KEY_FILE);
         Ok(command)
     }
 
-    fn runtime_command(&self, executable: &Path, root: &Path) -> io::Result<Command> {
+    fn runtime_command(&self, executable: &Path, root: &Path, clean: bool) -> io::Result<Command> {
         if let Some(path) = &self.key_file {
             // Resolve relative credential paths from the runtime's working directory.
             let path = root.join(path);
@@ -225,6 +263,9 @@ impl Config {
             ));
         }
         let mut command = Command::new(executable);
+        if clean {
+            command.env_clear();
+        }
         command
             .current_dir(root)
             .args(self.client_args())

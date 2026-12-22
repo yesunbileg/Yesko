@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use yesko_exec::{run, Capture, CommandSpec, Outcome, OutputBudget, Profile};
+use yesko_exec::{
+    run, run_framed, Capture, CommandSpec, Outcome, OutputBudget, Profile, FRAMED_MAX_INPUT_BYTES,
+    WORKSPACE_MAX_BYTES,
+};
 
 fn spec(args: &[&str]) -> CommandSpec {
     let mut s = CommandSpec::new("/bin/sh", Profile::Workspace);
@@ -127,4 +130,93 @@ fn omni_truncation_refuses_complete_output() {
     assert_eq!(r.dropped_bytes, 1);
     assert!(r.truncated);
     assert!(r.complete_output().is_err());
+}
+
+fn framed_spec(program: &str, args: &[&str]) -> CommandSpec {
+    let mut command = CommandSpec::new(program, Profile::Workspace);
+    command.args = args.iter().map(|value| (*value).into()).collect();
+    command.root = Some(std::env::current_dir().unwrap().canonicalize().unwrap());
+    command.timeout = Duration::from_secs(3);
+    command
+}
+
+#[test]
+fn framed_echoes_raw_stdin_and_reports_child_identity() {
+    let input = b"-literal prompt\n\0\xff";
+    let frame = run_framed(
+        &framed_spec("/bin/cat", &[]),
+        input,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(frame.command.outcome, Outcome::Ok);
+    assert_eq!(frame.command.stdout, input);
+    assert!(frame.command.stderr.is_empty());
+    assert_eq!(frame.stdin_bytes_sent, input.len());
+    let child = frame.child_identity.unwrap();
+    assert_eq!(Some(child.pid), frame.command.pid);
+    assert_eq!(child.pid, child.pgid);
+    assert!(child.start_ticks > 0);
+    assert_ne!(child.boot_id, [0; 16]);
+}
+
+#[test]
+fn framed_stderr_flood_does_not_consume_stdout_budget() {
+    let frame = run_framed(
+        &framed_spec(
+            "/bin/sh",
+            &[
+                "-c",
+                "/bin/head -c 40000 /dev/zero >&2; /bin/head -c 40000 /dev/zero; /bin/cat >/dev/null",
+            ],
+        ),
+        b"input",
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(frame.command.outcome, Outcome::Ok);
+    assert_eq!(frame.command.stdout.len(), WORKSPACE_MAX_BYTES);
+    assert_eq!(frame.command.stderr.len(), WORKSPACE_MAX_BYTES);
+    assert_eq!(frame.command.total_bytes, 80_000);
+    assert_eq!(
+        frame.command.dropped_bytes,
+        80_000 - 2 * WORKSPACE_MAX_BYTES
+    );
+    assert!(frame.command.truncated);
+    assert_eq!(frame.stdin_bytes_sent, 5);
+}
+
+#[test]
+fn framed_nonreading_child_still_times_out() {
+    let mut command = framed_spec("/bin/sleep", &["30"]);
+    command.timeout = Duration::from_millis(100);
+    let frame = run_framed(
+        &command,
+        &[0; FRAMED_MAX_INPUT_BYTES],
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(frame.command.outcome, Outcome::Timeout);
+    assert!(!frame.command.still_running);
+    assert!(frame.child_identity.is_some());
+}
+
+#[test]
+fn framed_rejects_unscoped_or_oversize_input_and_honors_precancel() {
+    let mut command = framed_spec("/bin/cat", &[]);
+    let stopped = AtomicBool::new(true);
+    let frame = run_framed(&command, b"unused", &stopped).unwrap();
+    assert_eq!(frame.command.outcome, Outcome::Cancelled);
+    assert!(frame.child_identity.is_none());
+    assert_eq!(frame.stdin_bytes_sent, 0);
+    let cancel = AtomicBool::new(false);
+    let too_large = [0; FRAMED_MAX_INPUT_BYTES + 1];
+    assert!(run_framed(&command, &too_large, &cancel).is_err());
+    command.root = None;
+    assert!(run_framed(&command, b"input", &cancel).is_err());
+    command.root = Some("/".into());
+    assert!(run_framed(&command, b"input", &cancel).is_err());
+    command.root = Some(std::env::current_dir().unwrap());
+    command.program = "cat".into();
+    assert!(run_framed(&command, b"input", &cancel).is_err());
 }

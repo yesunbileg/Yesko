@@ -70,9 +70,19 @@ fn proc_stat(pid: u32) -> io::Result<Proc> {
     })
 }
 pub fn capture_identity(pid: u32) -> io::Result<Identity> {
+    capture_session_identity(pid, true)
+}
+
+/// The caller owns an unreaped Child; an exited child still has an identity.
+/// Do not use this for recovery of a detached job.
+pub(crate) fn capture_spawned_session_identity(pid: u32) -> io::Result<Identity> {
+    capture_session_identity(pid, false)
+}
+
+fn capture_session_identity(pid: u32, require_live: bool) -> io::Result<Identity> {
     let p = proc_stat(pid)?;
-    if pid <= 1 || p.group != pid || p.session != pid || p.zombie {
-        return Err(bad("not a live session leader"));
+    if pid <= 1 || p.group != pid || p.session != pid || (require_live && p.zombie) {
+        return Err(bad("not an owned session leader"));
     }
     Ok(Identity {
         pid,

@@ -5,6 +5,7 @@ use hyper::body::Bytes;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
+    net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -47,8 +48,13 @@ fn manual(g: &Gateway) -> Result<Value, &'static str> {
     Ok(json!({"manual_version":"1.0.0","utcp_version":"1.0.1","tools":tools}))
 }
 
-pub(super) fn handle(g: &Gateway, request: &PilotRequest<'_>, cancel: &AtomicBool) -> HttpResponse {
-    let Ok(policy) = g.policy() else {
+pub(super) fn handle(
+    g: &Gateway,
+    request: &PilotRequest<'_>,
+    bound: SocketAddr,
+    cancel: &AtomicBool,
+) -> HttpResponse {
+    let Ok(policy) = g.policy(bound) else {
         return failure(500, "policy_unavailable");
     };
     let _permit = match policy.admit_utcp_manual(

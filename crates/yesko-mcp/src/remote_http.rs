@@ -163,13 +163,14 @@ impl Gateway {
             None => build_web_registry(self.server.clone()).map(Arc::new),
         }
     }
-    fn policy(&self) -> Result<HttpPolicy, &'static str> {
+    fn policy(&self, bound: SocketAddr) -> Result<HttpPolicy, &'static str> {
         HttpPolicy::with_admission(
             &self.resource,
             &self.oauth_scope,
             true,
             self.admission.clone(),
-        )
+        )?
+        .with_bound_listener(bound)
     }
     fn verify(&self, token: &str) -> Option<Claims> {
         let t = clock();
@@ -197,10 +198,11 @@ impl Gateway {
         req: &PilotRequest<'_>,
         headers: &HeaderMap,
         malformed_routing_headers: bool,
+        bound: SocketAddr,
         cancel: &Arc<AtomicBool>,
     ) -> HttpResponse {
         let now = clock();
-        let Ok(policy) = self.policy() else {
+        let Ok(policy) = self.policy(bound) else {
             return failure(500, "policy_unavailable");
         };
         let verify = |t: &str| self.verify(t);
@@ -222,6 +224,7 @@ impl Gateway {
                 &admitted,
                 headers,
                 malformed_routing_headers,
+                bound,
                 cancel,
             );
         }
@@ -311,7 +314,7 @@ impl Gateway {
         if table.len() >= MAX_SESSIONS || table.contains_key(&sid) {
             return failure(429, "session_capacity");
         }
-        let Ok(p) = self.policy() else {
+        let Ok(p) = self.policy(bound) else {
             return failure(500, "policy_unavailable");
         };
         let Ok(registry) = self.shared_or_new_registry() else {
@@ -398,7 +401,12 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> HttpResponse {
+async fn request(
+    g: Arc<Gateway>,
+    peer: SocketAddr,
+    bound: SocketAddr,
+    req: Request<Incoming>,
+) -> HttpResponse {
     let (parts, mut body) = req.into_parts();
     if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
         return failure(404, "not_found");
@@ -441,15 +449,10 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
     // Apply the same exact authority and no-Origin boundary to OAuth routes.
     // The resource is trusted owner config, never forwarded header input.
     if !mcp && !utcp {
-        let Ok(url) = url::Url::parse(&g.resource) else {
+        let Ok(policy) = g.policy(bound) else {
             return failure(503, "policy_unavailable");
         };
-        let host = url.host_str().unwrap_or("");
-        let authority = url
-            .port()
-            .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"));
-        if !get("host").is_some_and(|h| h == authority || h == crate::http_policy::LISTEN_ADDR)
-            || !peer.ip().is_loopback()
+        if policy.check_peer_and_host(peer.ip(), get("host")).is_err()
             || parts.headers.contains_key("origin")
         {
             return failure(403, "forbidden");
@@ -543,9 +546,15 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
             body: &data,
         };
         if utcp {
-            remote_utcp::handle(&g, &request, &cancel)
+            remote_utcp::handle(&g, &request, bound, &cancel)
         } else {
-            g.handle(&request, &parts.headers, malformed_routing_headers, &cancel)
+            g.handle(
+                &request,
+                &parts.headers,
+                malformed_routing_headers,
+                bound,
+                &cancel,
+            )
         }
     });
     match timeout(TOOL_TIMEOUT, work).await {
@@ -564,7 +573,8 @@ pub async fn serve(
     gateway: Arc<Gateway>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() {
+    let bound = listener.local_addr()?;
+    if !bound.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "loopback only",
@@ -590,7 +600,7 @@ pub async fn serve(
             let _permit = permit;
             let service = service_fn(move |r| {
                 let g = Arc::clone(&g);
-                async move { Ok::<_, Infallible>(request(g, peer, r).await) }
+                async move { Ok::<_, Infallible>(request(g, peer, bound, r).await) }
             });
             let mut builder = http1::Builder::new();
             builder

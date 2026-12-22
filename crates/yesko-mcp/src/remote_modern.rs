@@ -11,9 +11,12 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hyper::{body::Bytes, HeaderMap};
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 const METHOD_HEADER: &str = "mcp-method";
@@ -97,6 +100,7 @@ pub(super) fn handle(
     session: &Session<'_>,
     headers: &HeaderMap,
     malformed_routing_headers: bool,
+    bound: SocketAddr,
     cancel: &Arc<AtomicBool>,
 ) -> HttpResponse {
     let body = &session.body;
@@ -155,7 +159,7 @@ pub(super) fn handle(
     ) else {
         return failure(403, "permission_required");
     };
-    let Ok(policy) = g.policy() else {
+    let Ok(policy) = g.policy(bound) else {
         return failure(500, "policy_unavailable");
     };
     let Ok(registry) = g.shared_or_new_registry() else {

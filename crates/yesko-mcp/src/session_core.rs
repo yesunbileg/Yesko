@@ -2,9 +2,16 @@
 use crate::{dispatch::ToolFailure, read_capabilities::capability};
 use serde_json::Value;
 use std::{
+    ffi::CString,
     fs::{File, OpenOptions},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -22,7 +29,10 @@ fn now() -> Result<f64, ToolFailure> {
 }
 /// Keep an open directory handle so its inode cannot be reused while granted.
 #[derive(Debug)]
-pub(crate) struct RootIdentity(File);
+pub(crate) struct RootIdentity {
+    dir: File,
+    boundary: Option<(PathBuf, Arc<RootIdentity>)>,
+}
 impl RootIdentity {
     pub(crate) fn pin(root: &Path) -> Result<Self, &'static str> {
         let file = OpenOptions::new()
@@ -30,17 +40,76 @@ impl RootIdentity {
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(root)
             .map_err(|_| "cannot pin workspace directory")?;
-        let pinned = Self(file);
+        let pinned = Self {
+            dir: file,
+            boundary: None,
+        };
         if !pinned.matches(root) {
             return Err("workspace identity changed");
         }
         Ok(pinned)
     }
+
+    /// Pin a canonical descendant without following any link in its suffix.
+    /// Keep the original daemon boundary alive as well as the selected inode.
+    pub(crate) fn pin_beneath(
+        requested: &Path,
+        boundary: &Path,
+        anchor: &Arc<Self>,
+    ) -> Result<Arc<Self>, &'static str> {
+        let invalid = "Local workspace must be a canonical directory inside the daemon root";
+        let relative = requested.strip_prefix(boundary).map_err(|_| invalid)?;
+        if !requested.is_absolute()
+            || requested.components().collect::<PathBuf>().as_os_str() != requested.as_os_str()
+            || !relative
+                .components()
+                .all(|p| matches!(p, Component::Normal(_)))
+            || !anchor.matches(boundary)
+        {
+            return Err(invalid);
+        }
+        if relative.as_os_str().is_empty() {
+            return Ok(Arc::clone(anchor));
+        }
+
+        let mut dir = anchor.dir.try_clone().map_err(|_| invalid)?;
+        for part in relative.components() {
+            let name = CString::new(part.as_os_str().as_bytes()).map_err(|_| invalid)?;
+            // SAFETY: dir is live, name is one normal NUL-terminated component,
+            // and no mode argument is required without O_CREAT/O_TMPFILE.
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(invalid);
+            }
+            // SAFETY: openat returned a fresh, owned descriptor.
+            dir = unsafe { File::from_raw_fd(fd) };
+        }
+        let selected = Self {
+            dir,
+            boundary: Some((boundary.to_owned(), Arc::clone(anchor))),
+        };
+        if !selected.matches(requested) {
+            return Err(invalid);
+        }
+        Ok(Arc::new(selected))
+    }
+
     pub(crate) fn matches(&self, root: &Path) -> bool {
-        if root.canonicalize().ok().as_deref() != Some(root) {
+        if self
+            .boundary
+            .as_ref()
+            .is_some_and(|(path, pin)| !pin.matches(path))
+            || root.canonicalize().ok().as_deref() != Some(root)
+        {
             return false;
         }
-        let (Ok(a), Ok(b)) = (self.0.metadata(), std::fs::symlink_metadata(root)) else {
+        let (Ok(a), Ok(b)) = (self.dir.metadata(), std::fs::symlink_metadata(root)) else {
             return false;
         };
         b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()

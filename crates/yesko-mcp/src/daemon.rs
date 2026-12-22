@@ -2,6 +2,7 @@
 //! Both ingress points execute inside one process. The stdio shim does not
 //! load a registry, start a backend, or interpret the MCP request stream.
 mod local_call;
+mod local_context;
 pub use local_call::call_local;
 
 use crate::{
@@ -97,7 +98,19 @@ fn pump(mut reader: impl Read, mut writer: impl Write) -> io::Result<()> {
 /// Relay a whole independent MCP session. EOF from the calling client's
 /// stdin half-closes the connection, preserving outstanding replies.
 pub fn shim_stdio(socket: &Path) -> io::Result<()> {
+    shim_stdio_with_context(socket, None)
+}
+
+/// Request a daemon-scoped Local workspace before relaying any MCP frames.
+pub fn shim_stdio_at_root(socket: &Path, root: &Path) -> io::Result<()> {
+    shim_stdio_with_context(socket, Some(root))
+}
+
+fn shim_stdio_with_context(socket: &Path, root: Option<&Path>) -> io::Result<()> {
     let socket = connect_local(socket)?;
+    if let Some(root) = root {
+        local_context::request(&socket, root)?;
+    }
     let send = socket.try_clone()?;
     let (tx, rx) = mpsc::sync_channel(1);
     // Do not join a thread blocked on the client's stdin after the server
@@ -198,12 +211,9 @@ impl LocalListener {
                         let join = thread::Builder::new()
                             .name("yesko-local-mcp".into())
                             .spawn(move || {
-                                serve_socket(
-                                    BufReader::new(stream),
-                                    &mut writer,
-                                    cfg,
-                                    &shutdown_requested,
-                                )
+                                let mut reader = BufReader::new(stream);
+                                let cfg = local_context::accept(&mut reader, &mut writer, cfg)?;
+                                serve_socket(reader, &mut writer, cfg, &shutdown_requested)
                             })?;
                         Ok::<_, io::Error>(Client { shutdown, join })
                     })();
@@ -259,7 +269,7 @@ impl WebFile {
         serde_json::from_slice(&data).map_err(|_| invalid("invalid Web config"))
     }
 
-    fn validate_network(&self, socket: &Path) -> io::Result<SocketAddr> {
+    fn loopback_address(&self) -> io::Result<SocketAddr> {
         let addr = self
             .listen
             .parse::<SocketAddr>()
@@ -267,6 +277,11 @@ impl WebFile {
         if !addr.ip().is_loopback() {
             return Err(invalid("Web requires a loopback listen address"));
         }
+        Ok(addr)
+    }
+
+    fn validate_network(&self, socket: &Path) -> io::Result<SocketAddr> {
+        let addr = self.loopback_address()?;
         if socket.starts_with(&self.root) {
             return Err(invalid("Web workspace must not contain the Local socket"));
         }
@@ -289,6 +304,21 @@ impl WebFile {
         })
         .map_err(invalid)
     }
+}
+
+/// Read an owner-only yeskod Web config without binding sockets, opening its
+/// OAuth state, or starting any service. Port zero is intentionally rejected:
+/// a dry run cannot know an OS-assigned listener port from a config file.
+pub fn web_tunnel_address(path: &Path) -> io::Result<SocketAddr> {
+    let file = WebFile::read(path)?;
+    let address = file.loopback_address()?;
+    if address.port() == 0 {
+        return Err(invalid(
+            "tunnel config requires a fixed nonzero Web listen port",
+        ));
+    }
+    crate::http_policy::HttpPolicy::new(&file.resource, &file.scope, true).map_err(invalid)?;
+    Ok(address)
 }
 
 pub struct Daemon {

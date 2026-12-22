@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -69,6 +69,7 @@ impl Rejection {
 pub struct HttpPolicy {
     resource: Url,
     authority: String,
+    loopback_authority: String,
     scope: String,
     admission: McpAdmission,
     full: bool,
@@ -115,10 +116,6 @@ fn valid_json_content_type(header: Option<&str>) -> bool {
     }
 }
 
-fn valid_host(host: &str, expected: &str) -> bool {
-    host == expected || host == LISTEN_ADDR
-}
-
 impl HttpPolicy {
     pub fn new(resource: &str, scope: &str, full: bool) -> Result<Self, &'static str> {
         Self::with_admission(resource, scope, full, McpAdmission::default())
@@ -156,10 +153,21 @@ impl HttpPolicy {
         Ok(Self {
             resource: url,
             authority,
+            loopback_authority: LISTEN_ADDR.into(),
             scope: scope.into(),
             admission,
             full,
         })
+    }
+
+    /// Use only the address observed on the trusted TCP listener. A custom
+    /// port replaces the previous default exception, never adds a wildcard.
+    pub(crate) fn with_bound_listener(mut self, addr: SocketAddr) -> Result<Self, &'static str> {
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err("expected an already-bound loopback Web listener");
+        }
+        self.loopback_authority = addr.to_string();
+        Ok(self)
     }
 
     fn valid_claims(&self, a: &Claims, now: f64, allowed: impl FnOnce(&str) -> bool) -> bool {
@@ -182,13 +190,17 @@ impl HttpPolicy {
         r
     }
 
-    fn check_peer_and_host(&self, r: &Request<'_>) -> Result<(), Rejection> {
-        if r.peer != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-            && r.peer != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    pub(crate) fn check_peer_and_host(
+        &self,
+        peer: IpAddr,
+        host: Option<&str>,
+    ) -> Result<(), Rejection> {
+        if peer != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            && peer != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
         {
             return Err(Rejection::new(403, "forbidden"));
         }
-        if !r.host.is_some_and(|h| valid_host(h, &self.authority)) {
+        if !host.is_some_and(|h| h == self.authority || h == self.loopback_authority) {
             return Err(Rejection::new(403, "host_not_allowed"));
         }
         Ok(())
@@ -227,7 +239,7 @@ impl HttpPolicy {
         verify: impl FnOnce(&str) -> Option<Claims>,
         allowed: impl FnOnce(&str) -> bool,
     ) -> Result<McpPermit, Rejection> {
-        self.check_peer_and_host(r)?;
+        self.check_peer_and_host(r.peer, r.host)?;
         if r.target != "/utcp" {
             return Err(Rejection::new(404, "not_found"));
         }
@@ -253,7 +265,7 @@ impl HttpPolicy {
         verify: impl FnOnce(&str) -> Option<Claims>,
         allowed: impl FnOnce(&str) -> bool,
     ) -> Result<Admission<'a>, Rejection> {
-        self.check_peer_and_host(r)?;
+        self.check_peer_and_host(r.peer, r.host)?;
         if r.target != "/mcp" {
             return Ok(Admission::OAuth);
         }
@@ -467,3 +479,33 @@ pub fn valid_gemini_client(client: &Value, configured_callback: &str) -> bool {
 
 #[path = "remote_host.rs"]
 pub mod remote_host;
+
+#[cfg(test)]
+mod bound_listener_tests {
+    use super::*;
+
+    #[test]
+    fn actual_listener_replaces_only_the_legacy_default_host_exception() {
+        let policy = HttpPolicy::new("https://fixture.example/mcp", TOOLS_SCOPE, true).unwrap();
+        let local = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(policy.check_peer_and_host(local, Some(LISTEN_ADDR)).is_ok());
+        let policy = policy
+            .with_bound_listener("[::1]:19237".parse().unwrap())
+            .unwrap();
+        assert!(policy
+            .check_peer_and_host(local, Some("[::1]:19237"))
+            .is_ok());
+        assert!(policy
+            .check_peer_and_host(local, Some("fixture.example"))
+            .is_ok());
+        assert!(policy
+            .check_peer_and_host(local, Some(LISTEN_ADDR))
+            .is_err());
+        assert!(policy
+            .check_peer_and_host(local, Some("[::1]:19238"))
+            .is_err());
+        assert!(policy
+            .check_peer_and_host("192.0.2.1".parse().unwrap(), Some("[::1]:19237"))
+            .is_err());
+    }
+}

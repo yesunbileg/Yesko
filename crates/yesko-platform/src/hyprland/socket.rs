@@ -56,18 +56,13 @@ impl CommandRunner {
         let instance = hypr.join(&self.session);
         let path = instance.join(".socket.sock");
         let owner = uid();
-        verify_directory(runtime, owner, 0o077)?;
+        verify_private_runtime_dir(runtime)?;
         verify_directory(&hypr, owner, 0o022)?;
         verify_directory(&instance, owner, 0o022)?;
-        let metadata = fs::symlink_metadata(&path).map_err(ipc_error)?;
-        if !metadata.file_type().is_socket() || metadata.uid() != owner {
-            return Err(Error::Ipc);
-        }
 
         // Prepare the whole request before connecting. The compositor handles
         // one request per connection, and may dispatch as soon as bytes arrive.
-        let mut stream = connect(&path, deadline)?;
-        verify_peer(&stream, owner)?;
+        let mut stream = connect_same_user(&path, deadline)?;
         let mut bytes = request.as_bytes();
         while !bytes.is_empty() {
             stream
@@ -129,6 +124,23 @@ fn verify_directory(path: &Path, owner: libc::uid_t, forbidden_mode: u32) -> Res
         return Err(Error::Ipc);
     }
     Ok(())
+}
+
+pub(crate) fn verify_private_runtime_dir(path: &Path) -> Result<(), Error> {
+    verify_directory(path, uid(), 0o077)
+}
+
+/// The caller validates the private parent directory. Neither a symlink nor a
+/// socket owned by another user may supply the returned verified connection.
+pub(crate) fn connect_same_user(path: &Path, deadline: Instant) -> Result<UnixStream, Error> {
+    let owner = uid();
+    let metadata = fs::symlink_metadata(path).map_err(ipc_error)?;
+    if !metadata.file_type().is_socket() || metadata.uid() != owner {
+        return Err(Error::Ipc);
+    }
+    let stream = connect(path, deadline)?;
+    verify_peer(&stream, owner)?;
+    Ok(stream)
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, Error> {

@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -20,6 +21,7 @@ WEB_BINS = (WEB_BIN, "yesko-native-worker")
 DAEMON_BIN = "yeskod"
 DAEMON_GATE = "daemon_cohost_e2e"
 PROFILES = ("debug", "release")
+MAX_BUILD_TIMEOUT_SECS = 1800
 SOURCE_FILES = frozenset({
     "Cargo.toml", "Cargo.lock", "README.md", "AUDIT.md", ".gitignore",
     # The standalone crate is source only. Do not admit arbitrary Android files.
@@ -39,9 +41,26 @@ def file_hash(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
-def command(args, cwd, env=None, timeout=40):
-    return subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True,
-                          check=True, timeout=timeout).stdout
+def command(args, cwd, env=None, timeout=40, *, scoped_cargo=False):
+    if not scoped_cargo:
+        return subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True,
+                              check=True, timeout=timeout).stdout
+    # A Cargo timeout must stop its own rustc/build-script children as well.
+    with subprocess.Popen(args, cwd=cwd, env=env, text=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, args, output=stdout, stderr=stderr)
+        return stdout
 
 def safe_name(name):
     p = PurePosixPath(name)
@@ -86,8 +105,18 @@ def candidate_bins(include_web, include_daemon=False):
     return BINS + (WEB_BINS if include_web else ()) + ((DAEMON_BIN,) if include_daemon else ())
 
 
-def build_executables(repo, target, profile, include_web, *, include_daemon=False):
+def build_budget(profile, override):
+    if override is None:
+        return 600 if profile == "release" else 90
+    if type(override) is not int or not 1 <= override <= MAX_BUILD_TIMEOUT_SECS:
+        raise ValueError(f"build timeout must be between 1 and {MAX_BUILD_TIMEOUT_SECS} seconds")
+    return override
+
+
+def build_executables(repo, target, profile, include_web, *, include_daemon=False,
+                      build_timeout_secs=None):
     """Require Cargo artifact receipts for every requested bin, not stale files."""
+    timeout = build_budget(profile, build_timeout_secs)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2")
     packages = {"yesko-cli", "yesko-exec", "yesko-mcp", "yesko-platform"}
     names = candidate_bins(include_web, include_daemon)
@@ -108,7 +137,7 @@ def build_executables(repo, target, profile, include_web, *, include_daemon=Fals
         args.extend(["-p", package_name])
     for name in names:
         args.extend(["--bin", name])
-    rows = command(args, repo, env, 90)
+    rows = command(args, repo, env, timeout, scoped_cargo=True)
     built = {}
     for line in rows.splitlines():
         row = json.loads(line)
@@ -127,7 +156,8 @@ def build_executables(repo, target, profile, include_web, *, include_daemon=Fals
         raise ValueError("missing requested Cargo artifacts: " + str(sorted(set(names) - set(built))))
     return built
 
-def package(repo, target, output, profile='debug', include_web=False, *, include_daemon=False):
+def package(repo, target, output, profile='debug', include_web=False, *, include_daemon=False,
+            build_timeout_secs=None):
     candidate_bins(include_web, include_daemon)
     if profile not in PROFILES:
         raise ValueError('unsupported build profile')
@@ -137,7 +167,8 @@ def package(repo, target, output, profile='debug', include_web=False, *, include
     if output.exists():
         raise FileExistsError(output)
     revision, sources = source_snapshot(repo)
-    built = build_executables(repo, target, profile, include_web, include_daemon=include_daemon)
+    built = build_executables(repo, target, profile, include_web, include_daemon=include_daemon,
+                              build_timeout_secs=build_timeout_secs)
     if source_snapshot(repo) != (revision, sources):
         raise ValueError("source changed during build; retry on frozen tree")
     files = dict(sources)
@@ -415,6 +446,8 @@ def main():
     for arg in ("repo", "target", "output"):
         pack.add_argument("--" + arg, type=Path, required=True)
     pack.add_argument("--profile", choices=PROFILES, default="debug")
+    pack.add_argument("--build-timeout-secs", type=int, metavar="SECONDS",
+                      help=f"Cargo deadline: 1–{MAX_BUILD_TIMEOUT_SECS} seconds (release 600, debug 90)")
     pack.add_argument("--include-web", action="store_true",
                       help="require actual yesko-web Cargo binary in candidate")
     pack.add_argument("--include-daemon", action="store_true",
@@ -432,8 +465,15 @@ def main():
     if args.action == "package":
         if args.include_daemon and not args.include_web:
             pack.error("--include-daemon requires --include-web")
-        m = package(args.repo, args.target, args.output, args.profile, args.include_web,
-                    include_daemon=args.include_daemon)
+        try:
+            build_budget(args.profile, args.build_timeout_secs)
+        except ValueError as error:
+            pack.error(str(error))
+        try:
+            m = package(args.repo, args.target, args.output, args.profile, args.include_web,
+                        include_daemon=args.include_daemon, build_timeout_secs=args.build_timeout_secs)
+        except subprocess.TimeoutExpired as error:
+            pack.exit(1, f"Candidate command exceeded {error.timeout:g}s; no archive published.\n")
         print(json.dumps(binding(m, file_hash(args.output)), sort_keys=True))
     elif args.action == "check":
         local_check(args.archive, args.sha256, args.gate, args.receipt)

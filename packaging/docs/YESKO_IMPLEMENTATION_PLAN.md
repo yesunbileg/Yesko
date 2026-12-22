@@ -39,9 +39,11 @@ Web AI -> authenticated transport -> loopback HTTP
 
 ## Verified increment
 
-- [x] GitHub main `7527022d2951af4eba8d754e3d130de2f3067ff9`: 411/411 Rust tests, 25/25 packaging tests, formatting and Clippy. Own cloud compiled the code; isolated Linux validated socket and authenticated cohost fixtures. Native daemon is source-built and opt-in; live cutover remains pending.
+- [x] GitHub main `7527022d2951af4eba8d754e3d130de2f3067ff9`: 411/411 Rust tests, 25/25 packaging tests, formatting and Clippy. Own cloud compiled the code; isolated Linux validated socket and authenticated cohost fixtures. Native daemon was source-built and opt-in at that commit; later schema-2 packaging exists; live cutover remains pending.
 
 - [x] GitHub main `8f6769cbb71c4bc5c1e2bdec263afb9d0682b679`: 417/417 Rust tests, 26/26 packaging tests, formatting and Clippy; four Local and 24 selectable Web tools, read-only Local call CLI, opt-in daemon archive inventory.
+
+- [x] GitHub main `725d4313500f497d112f1a4eaed9b1e148774503`: 426/426 Rust tests, 26/26 packaging tests, Clippy and fmt; modern Local/socket/Web stateless subset passed along with legacy wire. Schema-2 release archive valid (7 binaries; SHA256 dc8cc905daa868b82f6958e883f5c7eb21e443a26ce4c5bf1def736e8b165ad4). Warm same-build protocol benchmark on isolated Arch Linux: one verified daemon, 3 shims 3.3633–3.6094 MiB RSS, pooled paired IPC p95 delta 0.1551ms (300 pings); not a real desktop workload.
 
 ### A. Native TUI
 - [x] Donor dashboard layout, responsive panels, shortcuts, input/signal cleanup, native Rust Yesko tui. Exact source tree passed 393/393 workspace tests and 25/25 release tests in isolated prior validation.
@@ -51,7 +53,7 @@ Web AI -> authenticated transport -> loopback HTTP
 ### B. Single daemon and Local/Web profiles
 - [x] Validate staged yeskod listener, same-UID socket/shim, owner-private socket path, one authenticated cohosted Web listener, shared effect gate, legacy MCP compatibility.
 - [x] Three simultaneously connected Local shims; session isolation, missing-socket fail-closed and queued cancellation/EOF; authenticated Web and Local cohost. Run `cargo test --locked -p yesko-cli --test daemon_concurrency`.
-- [ ] Remove duplicate runtime paths only after real cutover; legacy standalone MCP remains a migration path. Modern MCP 2026-07-28 stateless tool subset has been staged with per-request metadata and explicit old/new protocol fixtures; integrated runtime verification required before marking it complete.
+- [ ] Remove duplicate runtime paths only after real cutover; legacy standalone MCP remains a migration path. Modern MCP 2026-07-28 stateless tool subset verified with per-request metadata and explicit old/new protocol fixtures at 725d431. Optional unadvertised methods are not implemented.
 - [ ] Native performance targets: three clients, one daemon; shim RSS <5 MiB and incremental IPC p95 <2 ms. Use `python3 packaging/docs/measure_local_daemon.py --help` with built binaries and a pinned inline baseline. Measured values required.
 
 ### C. Desktop parity

@@ -11,15 +11,17 @@ use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 const HELP: &str = "Yesko Rust MCP
 Usage:
   Yesko mcp --root ABSOLUTE_DIRECTORY
-  Yesko mcp --socket ABSOLUTE_SOCKET
+  Yesko mcp --socket ABSOLUTE_SOCKET [--root ABSOLUTE_CANONICAL_DIRECTORY]
   Yesko call <tool> [--args JSON_OBJECT] [--socket ABSOLUTE_SOCKET]
   Yesko serve --root ABSOLUTE_DIRECTORY
   Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY]
+  Yesko web tunnel-config --web-config ABSOLUTE_PRIVATE_JSON
   Yesko --help | --version
 
 Yesko call uses the existing Local daemon, with a read-only tool in a fresh session.
 Its default socket is $XDG_RUNTIME_DIR/yesko.sock.
-YESKO_MCP_ROOT may supply the root instead of --root.
+A socket session uses the daemon root unless explicitly given a canonical descendant.
+YESKO_MCP_ROOT may supply the root for non-socket commands.
 YESKO_SEARCH_STATE_DIR may select a private state directory outside the workspace.
 This binary does not expose agent, database, or status tools.";
 
@@ -28,7 +30,11 @@ enum Action {
     Help,
     Version,
     Serve(PathBuf),
-    Shim(PathBuf),
+    Shim {
+        socket: PathBuf,
+        root: Option<PathBuf>,
+    },
+    TunnelConfig(PathBuf),
     Call {
         tool: String,
         arguments: Value,
@@ -132,19 +138,57 @@ fn call(tool: &str, arguments: Value, socket: Option<PathBuf>) -> io::Result<boo
     Ok(result["isError"] != true)
 }
 
+fn parse_shim(args: &[String]) -> Result<Action, &'static str> {
+    let mut socket = None;
+    let mut root = None;
+    let mut options = args.iter();
+    while let Some(flag) = options.next() {
+        let value = options
+            .next()
+            .ok_or("expected a value for the mcp option")?;
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            return Err("Yesko socket and workspace paths must be absolute");
+        }
+        match flag.as_str() {
+            "--socket" if socket.is_none() => socket = Some(path),
+            "--root" if root.is_none() => root = Some(path),
+            _ => return Err("unknown or repeated socket mcp option"),
+        }
+    }
+    Ok(Action::Shim {
+        socket: socket.ok_or("explicit --socket required")?,
+        root,
+    })
+}
+
 fn parse(args: &[String]) -> Result<Action, &'static str> {
     match args {
         [] => return Ok(Action::Help),
         [one] if matches!(one.as_str(), "--help" | "-h") => return Ok(Action::Help),
         [one] if one == "--version" => return Ok(Action::Version),
-        [sub, rest @ ..] if sub == "tui" => return parse_tui(rest),
-        [sub, rest @ ..] if sub == "call" => return parse_call(rest),
-        [sub, flag, raw] if sub == "mcp" && flag == "--socket" => {
+        [web, sub, help]
+            if web == "web"
+                && sub == "tunnel-config"
+                && matches!(help.as_str(), "--help" | "-h") =>
+        {
+            return Ok(Action::Help);
+        }
+        [web, sub, flag, raw]
+            if web == "web" && sub == "tunnel-config" && flag == "--web-config" =>
+        {
             let path = PathBuf::from(raw);
             if !path.is_absolute() {
-                return Err("Yesko socket path must be absolute");
+                return Err("Web config path must be absolute");
             }
-            return Ok(Action::Shim(path));
+            return Ok(Action::TunnelConfig(path));
+        }
+        [sub, rest @ ..] if sub == "tui" => return parse_tui(rest),
+        [sub, rest @ ..] if sub == "call" => return parse_call(rest),
+        [sub, rest @ ..]
+            if sub == "mcp" && rest.iter().step_by(2).any(|flag| flag == "--socket") =>
+        {
+            return parse_shim(rest);
         }
         [sub, flag]
             if (sub == "mcp" || sub == "serve") && matches!(flag.as_str(), "--help" | "-h") =>
@@ -187,13 +231,31 @@ fn main() -> ExitCode {
             println!("Yesko Rust {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Action::Shim(socket)) => match yesko_mcp::daemon::shim_stdio(&socket) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Yesko: Local socket transport unavailable: {error}");
-                ExitCode::FAILURE
+        Ok(Action::Shim { socket, root }) => {
+            let result = match root {
+                Some(root) => yesko_mcp::daemon::shim_stdio_at_root(&socket, &root),
+                None => yesko_mcp::daemon::shim_stdio(&socket),
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Yesko: Local socket transport unavailable: {error}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
+        Ok(Action::TunnelConfig(path)) => {
+            let output = yesko_mcp::daemon::web_tunnel_address(&path)
+                .and_then(yesko_integrations::openai_tunnel::web_tunnel_profile)
+                .and_then(|profile| io::stdout().lock().write_all(profile.as_bytes()));
+            match output {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Yesko Web tunnel-config: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(Action::Call {
             tool,
             arguments,
@@ -254,8 +316,35 @@ mod tests {
         let socket = "/run/user/1000/yesko.sock";
         assert_eq!(
             parse(&["mcp".into(), "--socket".into(), socket.into()]),
-            Ok(Action::Shim(PathBuf::from(socket)))
+            Ok(Action::Shim {
+                socket: PathBuf::from(socket),
+                root: None,
+            })
         );
+        let workspace = "/home/owner/my project";
+        assert_eq!(
+            parse(&[
+                "mcp".into(),
+                "--root".into(),
+                workspace.into(),
+                "--socket".into(),
+                socket.into(),
+            ]),
+            Ok(Action::Shim {
+                socket: PathBuf::from(socket),
+                root: Some(PathBuf::from(workspace)),
+            })
+        );
+        assert!(parse(&[
+            "mcp".into(),
+            "--socket".into(),
+            socket.into(),
+            "--root".into(),
+            workspace.into(),
+            "--root".into(),
+            workspace.into(),
+        ])
+        .is_err());
         assert!(parse(&["mcp".into(), "--socket".into(), "relative".into()]).is_err());
         assert_eq!(parse(&["mcp".into(), "--help".into()]), Ok(Action::Help));
         assert_eq!(parse(&["tui".into(), "--help".into()]), Ok(Action::Help));

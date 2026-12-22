@@ -1,0 +1,71 @@
+# Yesko owner pilot and rollback
+
+The source and schema-2 release candidate are opt-in. They do not start a
+service, change a client, or turn off either donor.
+
+## Owner-only pilot
+
+Use a clean checkout of the verified main commit; build the actual native
+binaries with the one-build coordinator.
+
+```sh
+python3 -B packaging/build_coordinator.py -- cargo +1.100.0 build --locked -p yesko-cli -p yesko-mcp -p yesko-platform -p yesko-exec --bin Yesko --bin yeskod --bin yesko-mcp --bin yesko-web --bin yesko-image-worker --bin yesko-search-worker --bin yesko-native-worker
+BIN="$PWD/target/debug"
+umask 077
+PILOT=$(mktemp -d "$XDG_RUNTIME_DIR/yesko-pilot.XXXXXXXX")
+mkdir -p "$PILOT/local" "$PILOT/web" "$PILOT/web-state" "$PILOT/codex"
+SOCK="$PILOT/yesko.sock"
+"$BIN/Yesko" tui --root "$PILOT/local"
+```
+
+Q exits the UI. In a dedicated terminal, launch only the foreground pilot:
+
+```sh
+"$BIN/yeskod" --root "$PILOT/local" --socket "$SOCK"
+```
+
+Use the current authenticated owner's Wayland/Hyprland session. For the
+read-only native desktop canary: `"$BIN/Yesko" call desktop_snapshot --socket "$SOCK"`.
+In a headless fixture a display failure is a failed live gate, not a missing tool.
+
+## Same-daemon Local clients
+
+Register direct STDIO command `/absolute/path/Yesko mcp --socket /absolute/path/yesko.sock`.
+Do not use the standalone legacy installer in the same client profile;
+the older Codex/OpenCode packaging launches its own stdio server with --root,
+not the daemon shim.
+
+- Codex isolated profile: `CODEX_HOME="$PILOT/codex" codex mcp add yesko -- "$BIN/Yesko" mcp --socket "$SOCK"`, then `CODEX_HOME="$PILOT/codex" codex mcp list`. Remove the pilot entry using the same CODEX_HOME and `codex mcp remove yesko`.
+- OpenCode: place a direct local MCP entry in a separate pilot project's config, matching the installed client version ([MCP server guide](https://opencode.ai/docs/mcp-servers/)). Do not register the legacy plugin and direct MCP simultaneously. Check tool inventory and a real read-only call.
+- Claude Code: isolated private MCP JSON `{"mcpServers":{"yesko":{"type":"stdio","command":"/absolute/path/Yesko","args":["mcp","--socket","/absolute/path/yesko.sock"]}}}`. Launch with `claude --strict-mcp-config --mcp-config /absolute/pilot/claude-mcp.json`. Inspect /mcp; verify actual read-only call.
+
+These are pilot instructions, not a claim that live clients have been tested.
+
+## Web on the same daemon
+
+Follow the README private Web configuration with exact owner-registered
+HTTPS resource and client callback, a separate canonical workspace and a
+0700 state directory outside both exposed scopes. Initially enable only
+`list_files`. Pass `--web-config /private/yesko-web.json` to the single
+foreground daemon, not a second gateway. Use `yesko-web pending` and
+`yesko-web decide` from the same release as local owner sidecar commands for
+the exact state directory; never write a token into the repo. Verify anonymous
+/mcp and /utcp deny; owner-approved PKCE, exact scoped tool list, harmless read,
+revocation denial. For tunnel config use the documented dry-run generator if
+present; never start a public tunnel just to test it. See [Web/UTCP](yesko-web-utcp.md).
+
+## Release and rollback
+
+Schema 2 opt-in package uses `--profile release --include-web --include-daemon`
+and a private target/output outside the checkout. Verify archive hash,
+manifest, and binary inventory. Release readiness additionally needs the
+existing check receipts plus independently reviewed daemon_cohost_e2e evidence;
+a valid archive does not imply production approval.
+
+Rollback the pilot without touching normal client configuration: close pilot
+clients, stop only the foreground pilot daemon with Ctrl-C, verify its socket
+is removed, and confirm the client fails closed. Retain normal profiles and
+donor services. Before a later production cutover, separately back up exact
+affected configurations and prove old clients can be restored; do not overwrite
+existing profiles during this pilot. Live Hyprland/clipboard/full tool parity,
+actual client auth and secure-tunnel validation remain separate gates.

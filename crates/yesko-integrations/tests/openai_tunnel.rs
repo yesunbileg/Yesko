@@ -114,12 +114,31 @@ fn web_tunnel_routes_to_existing_yesko_http_without_a_child_server() {
     assert!(!cmd.get_args().any(|arg| arg == "synthetic-only"));
     assert!(cmd.get_envs().any(|(key, val)| key == "MCP_SERVER_URL"
         && val == Some(std::ffi::OsStr::new("http://127.0.0.1:18790/mcp"))));
-    assert!(cmd
-        .get_envs()
-        .any(|(key, val)| key == "MCP_COMMAND" && val.is_none()));
-    assert!(cmd
-        .get_envs()
-        .any(|(key, val)| key == "MCP_EXTRA_HEADERS" && val.is_none()));
+    for key in [
+        "MCP_COMMAND",
+        "MCP_EXTRA_HEADERS",
+        "MCP_DISCOVERY_EXTRA_HEADERS",
+        "TUNNEL_CLIENT_CONFIG",
+    ] {
+        assert!(!cmd
+            .get_envs()
+            .any(|(name, value)| name == key && value.is_some()));
+    }
+    let custom = cfg
+        .start_web_command_at(client, workdir, "[::1]:19237".parse().unwrap())
+        .unwrap();
+    let args: Vec<_> = custom.get_args().collect();
+    assert!(args
+        .windows(2)
+        .any(|pair| pair[0] == "--mcp.server-url" && pair[1] == "http://[::1]:19237/mcp"));
+    assert!(args.contains(&std::ffi::OsStr::new("--control-plane.poll-channel=main")));
+    assert!(args.contains(&std::ffi::OsStr::new("--log.http-raw-unsafe=false")));
+    assert!(cfg
+        .start_web_command_at(client, workdir, "0.0.0.0:19237".parse().unwrap())
+        .is_err());
+    assert!(cfg
+        .start_web_command_at(client, workdir, "127.0.0.1:0".parse().unwrap())
+        .is_err());
     assert!(cfg
         .start_web_command(Path::new("tunnel-client"), workdir)
         .is_err());

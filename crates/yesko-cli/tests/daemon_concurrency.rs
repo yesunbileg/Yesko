@@ -619,3 +619,244 @@ mod modern_local {
         assert_eq!(standalone, daemon);
     }
 }
+
+mod per_client_roots {
+    use super::*;
+    use std::{
+        net::Shutdown,
+        os::unix::{ffi::OsStrExt, fs::symlink, net::UnixStream},
+    };
+
+    fn rooted(fixture: &Fixture, root: &Path) -> Command {
+        let mut cmd = fixture.shim();
+        cmd.arg("--root").arg(root);
+        cmd
+    }
+
+    fn expected_profile() -> BTreeSet<&'static str> {
+        BTreeSet::from([
+            "capture_screenshot",
+            "desktop_snapshot",
+            "desktop_zoom",
+            "window_action",
+        ])
+    }
+
+    fn begin(shim: &mut Shim, protocol: &str) {
+        shim.send(initialize(protocol));
+        assert_eq!(shim.recv(1)["result"]["protocolVersion"], protocol);
+        shim.send(initialized());
+    }
+
+    fn replace(path: &Path) {
+        // Keep the old inode alive at a different path. The replacement at
+        // the same canonical pathname may not inherit the earlier grant.
+        fs::rename(path, path.with_extension("old")).unwrap();
+        private_dir(path);
+    }
+
+    #[test]
+    fn two_selected_roots_pin_independent_identities_without_changing_raw_profile() {
+        let fixture = Fixture::new();
+        let a = fixture.root.join("alpha");
+        let b = fixture.root.join("bravo");
+        private_dir(&a);
+        private_dir(&b);
+        let (_daemon, _) = fixture.daemon(None);
+        let mut alpha = Shim::spawn(rooted(&fixture, &a));
+        let mut bravo = Shim::spawn(rooted(&fixture, &b));
+        let mut raw = Shim::spawn(fixture.shim());
+        begin(&mut alpha, "2025-06-18");
+        begin(&mut bravo, "2025-03-26");
+        begin(&mut raw, "2024-11-05");
+        // Use the same request IDs on all simultaneous connections.
+        for client in [&mut alpha, &mut bravo, &mut raw] {
+            client.send(tools_list(2));
+        }
+        for client in [&alpha, &bravo, &raw] {
+            assert_eq!(tool_names(&client.recv(2)), expected_profile());
+        }
+
+        replace(&a);
+        for client in [&mut alpha, &mut bravo, &mut raw] {
+            client.send(tools_list(3));
+        }
+        assert!(tool_names(&alpha.recv(3)).is_empty());
+        assert_eq!(tool_names(&bravo.recv(3)), expected_profile());
+        assert_eq!(tool_names(&raw.recv(3)), expected_profile());
+
+        // An explicit new connection may select the new inode, never the
+        // existing grant. Replace the second root to check it was also pinned
+        // independently rather than silently bound to the configured parent.
+        let mut alpha_new = Shim::spawn(rooted(&fixture, &a));
+        begin(&mut alpha_new, "2025-06-18");
+        replace(&b);
+        for client in [&mut alpha, &mut alpha_new, &mut bravo, &mut raw] {
+            client.send(tools_list(4));
+        }
+        assert!(tool_names(&alpha.recv(4)).is_empty());
+        assert_eq!(tool_names(&alpha_new.recv(4)), expected_profile());
+        assert!(tool_names(&bravo.recv(4)).is_empty());
+        assert_eq!(tool_names(&raw.recv(4)), expected_profile());
+    }
+
+    fn assert_refused(fixture: &Fixture, root: &Path) {
+        let mut cmd = rooted(fixture, root);
+        let mut child = Running(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start rejected-root shim fixture"),
+        );
+        // With no input, even an incorrectly accepted root may exit with
+        // empty stdout. Probe initialize to distinguish refusal from a quiet
+        // connection or accidental fallback to the parent scope.
+        let mut input = child.0.stdin.take().unwrap();
+        match writeln!(input, "{}", initialize("2025-06-18")) {
+            Ok(()) => {}
+            Err(error) if closed(&error) => {}
+            Err(error) => panic!("unexpected rejected-root probe error: {error}"),
+        }
+        drop(input);
+        let status = wait_for("refused root shim exit", || child.0.try_wait().unwrap());
+        assert!(!status.success(), "accepted invalid root: {root:?}");
+        let mut stdout = Vec::new();
+        child
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .unwrap();
+        assert!(
+            stdout.is_empty(),
+            "denied private preface leaked to MCP stdout"
+        );
+    }
+
+    #[test]
+    fn socket_root_rejects_escape_alias_and_non_directory_without_fallback() {
+        let fixture = Fixture::new();
+        let a = fixture.root.join("alpha");
+        let sibling = fixture.root.with_file_name("root-sibling");
+        private_dir(&a);
+        private_dir(&sibling);
+        let inside_alias = fixture.root.join("inside-alias");
+        let outside_alias = fixture.root.join("outside-alias");
+        symlink(&a, &inside_alias).unwrap();
+        symlink(&sibling, &outside_alias).unwrap();
+        private_dir(&a.join("nested"));
+        let regular_file = fixture.root.join("regular-file");
+        fs::write(&regular_file, b"test fixture, not a directory").unwrap();
+        let (_daemon, _) = fixture.daemon(None);
+        for invalid in [
+            PathBuf::from("alpha"),
+            sibling,
+            inside_alias.clone(),
+            inside_alias.join("nested"),
+            outside_alias,
+            a.join("../alpha"),
+            regular_file,
+            fixture.root.join("absent"),
+        ] {
+            assert_refused(&fixture, &invalid);
+        }
+        let mut healthy = Shim::spawn(rooted(&fixture, &a));
+        begin(&mut healthy, "2025-06-18");
+        healthy.send(tools_list(2));
+        assert_eq!(tool_names(&healthy.recv(2)), expected_profile());
+    }
+
+    fn selection(root: &Path) -> Vec<u8> {
+        // Independent wire fixture: verify byte order and handshake framing,
+        // rather than calling the implementation's encoder.
+        let payload = root.as_os_str().as_bytes();
+        let mut frame = b"\0YESKO-LOCAL\x01".to_vec();
+        frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn raw_recv(stream: &mut BufReader<UnixStream>) -> Option<Value> {
+        let mut line = String::new();
+        match stream.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(serde_json::from_str(&line).expect("MCP stdout remains newline JSON")),
+            Err(error) if closed(&error) => None,
+            Err(error) => panic!("expected bounded MCP reply or intentional shutdown: {error}"),
+        }
+    }
+
+    fn closed(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        )
+    }
+
+    fn raw_send(stream: &mut BufReader<UnixStream>, frame: &Value) {
+        writeln!(stream.get_mut(), "{frame}").unwrap();
+    }
+
+    #[test]
+    fn a_second_private_preface_cannot_rebind_an_open_mcp_connection() {
+        let fixture = Fixture::new();
+        let a = fixture.root.join("alpha");
+        let b = fixture.root.join("bravo");
+        private_dir(&a);
+        private_dir(&b);
+        let (_daemon, _) = fixture.daemon(None);
+        let mut peer = UnixStream::connect(&fixture.socket).unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        peer.set_write_timeout(Some(TIMEOUT)).unwrap();
+        peer.write_all(&selection(&a)).unwrap();
+        let mut admitted = [0u8; 1];
+        peer.read_exact(&mut admitted).unwrap();
+        assert_eq!(admitted, [1]);
+        let mut peer = BufReader::new(peer);
+        raw_send(&mut peer, &initialize("2025-06-18"));
+        assert_eq!(
+            raw_recv(&mut peer).unwrap()["result"]["protocolVersion"],
+            "2025-06-18"
+        );
+        raw_send(&mut peer, &initialized());
+        raw_send(&mut peer, &tools_list(2));
+        assert_eq!(
+            tool_names(&raw_recv(&mut peer).unwrap()),
+            expected_profile()
+        );
+        replace(&a);
+        raw_send(&mut peer, &tools_list(3));
+        assert!(tool_names(&raw_recv(&mut peer).unwrap()).is_empty());
+
+        let mut second_preface = selection(&b);
+        second_preface.push(b'\n');
+        writeln!(&mut second_preface, "{}", tools_list(4)).unwrap();
+        match peer.get_mut().write_all(&second_preface) {
+            Ok(()) => {
+                // Shutdown or a normal framing error is safe. If it stays
+                // open, the original invalidated root still has no tools.
+                let _ = peer.get_mut().shutdown(Shutdown::Write);
+                if let Some(first) = raw_recv(&mut peer) {
+                    if first["id"] == 4 {
+                        assert!(tool_names(&first).is_empty());
+                    } else {
+                        assert!(first["error"].is_object(), "second preface was accepted");
+                        if let Some(list) = raw_recv(&mut peer) {
+                            assert_eq!(list["id"], 4);
+                            assert!(tool_names(&list).is_empty());
+                        }
+                    }
+                }
+            }
+            Err(error) if closed(&error) => {}
+            Err(error) => panic!("unexpected root-rebind outcome: {error}"),
+        }
+
+        let mut healthy = Shim::spawn(rooted(&fixture, &b));
+        begin(&mut healthy, "2025-03-26");
+        healthy.send(tools_list(2));
+        assert_eq!(tool_names(&healthy.recv(2)), expected_profile());
+    }
+}

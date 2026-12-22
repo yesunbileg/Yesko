@@ -9,15 +9,19 @@ pub use output_helpers::{complete_json, require_ok, CommandFault, CompleteJsonEr
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const WORKSPACE_MAX_BYTES: usize = 32 * 1024;
+pub const FRAMED_MAX_INPUT_BYTES: usize = 64 * 1024;
+const FRAMED_MAX_TIMEOUT: Duration = Duration::from_secs(600);
 pub const OMNI_MAX_BYTES: usize = 100_000;
 pub const OMNI_MAX_LINES: usize = 1_000;
 const GRACE: Duration = Duration::from_millis(1500);
@@ -219,14 +223,36 @@ impl CommandResult {
     }
 }
 
+/// Owner-authorized framed runs keep raw stdin out of argv and state files.
+pub struct FramedCommandResult {
+    pub command: CommandResult,
+    /// Diagnostic identity only. This is not a handle for signalling a job.
+    pub child_identity: Option<crate::jobs::Identity>,
+    /// Bytes accepted by the private stdin channel, not necessarily consumed.
+    pub stdin_bytes_sent: usize,
+}
+
+impl FramedCommandResult {
+    fn not_started(capture: Capture, outcome: Outcome) -> Self {
+        Self {
+            command: CommandResult::empty(capture, outcome),
+            child_identity: None,
+            stdin_bytes_sent: 0,
+        }
+    }
+}
+
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
-fn cwd(spec: &CommandSpec) -> io::Result<PathBuf> {
+fn cwd(spec: &CommandSpec, framed: bool) -> io::Result<PathBuf> {
     let base = match &spec.root {
         Some(p) => p.canonicalize()?,
         None => std::env::current_dir()?,
     };
+    if framed && base == Path::new("/") {
+        return Err(invalid("framed command root must not be filesystem root"));
+    }
     let input = spec
         .cwd
         .as_deref()
@@ -282,6 +308,52 @@ fn pipe() -> io::Result<(File, OwnedFd)> {
     }
     Ok((read, write))
 }
+// A descriptor-only socket pair supplies private stdin and lets the writer
+// suppress SIGPIPE per send. No filesystem socket or public listener exists.
+fn private_stdin() -> io::Result<(Stdio, UnixStream)> {
+    let (writer, reader) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    writer.shutdown(Shutdown::Read)?;
+    reader.shutdown(Shutdown::Write)?;
+    let reader: OwnedFd = reader.into();
+    Ok((Stdio::from(reader), writer))
+}
+
+fn write_frame(writer: &mut Option<UnixStream>, frame: &[u8], sent: &mut usize) {
+    let Some(socket) = writer.as_ref() else {
+        return;
+    };
+    let remaining = &frame[*sent..];
+    if remaining.is_empty() {
+        *writer = None; // close the write half: EOF completes the frame
+        return;
+    }
+    // SAFETY: writer is owned and remaining points to a valid read-only slice.
+    let written = unsafe {
+        libc::send(
+            socket.as_raw_fd(),
+            remaining.as_ptr().cast(),
+            remaining.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if written > 0 {
+        *sent += written as usize;
+        if *sent == frame.len() {
+            *writer = None;
+        }
+    } else if written == 0
+        || !matches!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        )
+    {
+        // Child closed its input or another unrecoverable I/O error occurred.
+        // Report the short write, and keep draining/reaping the owned child.
+        *writer = None;
+    }
+}
+
 fn drain(stream: &mut Option<File>, budget: &mut OutputBudget, dest: &mut Vec<u8>) -> bool {
     let mut buf = [0; 8192];
     // Bound work per iteration so a flood cannot starve timeout or cancellation.
@@ -367,17 +439,58 @@ fn signal_group(pid: i32, sig: i32) -> io::Result<()> {
 }
 
 pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult> {
+    run_inner(spec, None, cancel).map(|result| result.command)
+}
+
+/// Run a single raw stdin frame, then close stdin so the child observes EOF.
+/// Requires a preauthorized absolute executable and workspace; this is not an
+/// OS sandbox. The child inherits no environment, and stdout/stderr each have
+/// a WORKSPACE_MAX_BYTES budget. This is not registered as an MCP operation.
+pub fn run_framed(
+    spec: &CommandSpec,
+    input: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<FramedCommandResult> {
+    if !Path::new(&spec.program).is_absolute()
+        || spec.root.as_ref().is_none_or(|path| !path.is_absolute())
+        || spec.profile != Profile::Workspace
+        || spec.timeout > FRAMED_MAX_TIMEOUT
+        || input.len() > FRAMED_MAX_INPUT_BYTES
+    {
+        return Err(invalid("invalid framed command or input"));
+    }
+    run_inner(spec, Some(input), cancel)
+}
+
+fn account(result: &mut CommandResult, stdout: &OutputBudget, stderr: Option<&OutputBudget>) {
+    result.total_bytes = stdout.total_bytes();
+    result.dropped_bytes = stdout.dropped_bytes();
+    if let Some(stderr) = stderr {
+        result.total_bytes = result.total_bytes.saturating_add(stderr.total_bytes());
+        result.dropped_bytes = result.dropped_bytes.saturating_add(stderr.dropped_bytes());
+    }
+}
+
+fn run_inner(
+    spec: &CommandSpec,
+    frame: Option<&[u8]>,
+    cancel: &AtomicBool,
+) -> io::Result<FramedCommandResult> {
+    let framed = frame.is_some();
     let capture = spec.profile.capture();
     if cancel.load(Ordering::Acquire) {
-        return Ok(CommandResult::empty(capture, Outcome::Cancelled));
+        return Ok(FramedCommandResult::not_started(
+            capture,
+            Outcome::Cancelled,
+        ));
     }
     if spec.deadline.is_some_and(|d| Instant::now() >= d) || spec.timeout.is_zero() {
-        return Ok(CommandResult::empty(capture, Outcome::Timeout));
+        return Ok(FramedCommandResult::not_started(capture, Outcome::Timeout));
     }
     if spec.program.is_empty() {
         return Err(invalid("empty executable"));
     }
-    let working_dir = cwd(spec)?;
+    let working_dir = cwd(spec, framed)?;
     // Fail before spawning when procfs is unavailable.
     proc_state(PathBuf::from("/proc/self/stat"))?.ok_or_else(|| invalid("procfs unavailable"))?;
     let (out, out_write) = pipe()?;
@@ -387,31 +500,61 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
         let (r, w) = pipe()?;
         (Some(r), w)
     };
+    let (stdin, mut writer) = if framed {
+        let (stdin, writer) = private_stdin()?;
+        (stdin, Some(writer))
+    } else {
+        (Stdio::null(), None)
+    };
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(working_dir)
         .env_clear()
-        .envs(std::env::vars_os().filter(|(k, _)| allowed_env(k)))
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::from(out_write))
-        .stderr(Stdio::from(err_write))
-        .process_group(0);
+        .stderr(Stdio::from(err_write));
+    if framed {
+        // SAFETY: setsid does not allocate or acquire locks before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    } else {
+        cmd.envs(std::env::vars_os().filter(|(k, _)| allowed_env(k)))
+            .process_group(0);
+    }
     if spec.profile == Profile::Omni {
         cmd.env("PAGER", "cat").env("SYSTEMD_PAGER", "cat");
     }
     if cancel.load(Ordering::Acquire) {
-        return Ok(CommandResult::empty(capture, Outcome::Cancelled));
+        return Ok(FramedCommandResult::not_started(
+            capture,
+            Outcome::Cancelled,
+        ));
     }
     if spec.deadline.is_some_and(|d| Instant::now() >= d) {
-        return Ok(CommandResult::empty(capture, Outcome::Timeout));
+        return Ok(FramedCommandResult::not_started(capture, Outcome::Timeout));
     }
     let mut child = cmd.spawn()?;
-    drop(cmd); // close the parent's copies of the write ends
+    drop(cmd); // close the parent's copies of child-side endpoints
     let pid = child.id() as i32;
     let started = Instant::now();
+    let child_identity = if framed {
+        crate::jobs::native_worker::capture_spawned_session_identity(child.id()).ok()
+    } else {
+        None
+    };
+    let identity_ok = !framed || child_identity.is_some();
+    let mut stdin_bytes_sent = 0;
     let mut r = CommandResult::empty(capture, Outcome::Failed);
     r.pid = Some(child.id());
     let mut budget = spec.profile.budget();
+    let mut stderr_budget = framed.then(|| spec.profile.budget());
     let mut out = Some(out);
     let mut err = err;
     let mut capture_ok = true;
@@ -419,7 +562,11 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
     let mut forced = false;
     loop {
         capture_ok &= drain(&mut out, &mut budget, &mut r.stdout);
-        capture_ok &= drain(&mut err, &mut budget, &mut r.stderr);
+        capture_ok &= drain(
+            &mut err,
+            stderr_budget.as_mut().unwrap_or(&mut budget),
+            &mut r.stderr,
+        );
         let now = Instant::now();
         let leader_dead = matches!(proc_state(PathBuf::from(format!("/proc/{pid}/stat"))), Ok(Some((s, _))) if dead(s));
         let quiet = leader_dead && matches!(group_quiet(pid), Ok(true));
@@ -427,7 +574,9 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
             break;
         }
         if stopped.is_none() {
-            let reason = if cancel.load(Ordering::Acquire) {
+            let reason = if !identity_ok {
+                Some(Outcome::BackendError)
+            } else if cancel.load(Ordering::Acquire) {
                 Some(Outcome::Cancelled)
             } else if started.elapsed() >= spec.timeout || spec.deadline.is_some_and(|d| now >= d) {
                 Some(Outcome::Timeout)
@@ -436,7 +585,13 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
             };
             if let Some(reason) = reason {
                 stopped = Some((reason, now));
+                writer = None;
                 let _ = signal_group(pid, SIGTERM);
+            }
+        }
+        if stopped.is_none() {
+            if let Some(frame) = frame {
+                write_frame(&mut writer, frame, &mut stdin_bytes_sent);
             }
         }
         if let Some((reason, at)) = stopped {
@@ -449,21 +604,24 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
                 if quiet {
                     break;
                 }
-                r.outcome = if reason == Outcome::Cancelled {
-                    Outcome::CancellationPending
-                } else {
-                    Outcome::TimeoutPending
+                r.outcome = match reason {
+                    Outcome::Cancelled => Outcome::CancellationPending,
+                    Outcome::Timeout => Outcome::TimeoutPending,
+                    _ => Outcome::BackendError,
                 };
                 r.still_running = true;
                 r.may_have_partially_completed = true;
                 r.truncated = true;
-                r.total_bytes = budget.total_bytes();
-                r.dropped_bytes = budget.dropped_bytes();
+                account(&mut r, &budget, stderr_budget.as_ref());
                 // Reap the leader if it eventually exits; no automatic retry or further signal.
                 let _ = thread::Builder::new().spawn(move || {
                     let _ = child.wait();
                 });
-                return Ok(r);
+                return Ok(FramedCommandResult {
+                    command: r,
+                    child_identity,
+                    stdin_bytes_sent,
+                });
             }
         }
         thread::sleep(Duration::from_millis(10));
@@ -471,18 +629,27 @@ pub fn run(spec: &CommandSpec, cancel: &AtomicBool) -> io::Result<CommandResult>
     let status = child.wait()?;
     r.code = status.code();
     r.signal = status.signal();
-    r.total_bytes = budget.total_bytes();
-    r.dropped_bytes = budget.dropped_bytes();
-    r.truncated = budget.truncated() || !capture_ok || out.is_some() || err.is_some();
+    account(&mut r, &budget, stderr_budget.as_ref());
+    let input_ok = frame.is_none_or(|frame| stdin_bytes_sent == frame.len());
+    r.truncated = budget.truncated()
+        || stderr_budget.as_ref().is_some_and(OutputBudget::truncated)
+        || !capture_ok
+        || out.is_some()
+        || err.is_some();
     r.outcome = if let Some((reason, _)) = stopped {
         reason
-    } else if !capture_ok {
+    } else if !capture_ok || !input_ok || !identity_ok {
         Outcome::BackendError
     } else if r.code.is_some_and(|code| spec.accepted.contains(&code)) {
         Outcome::Ok
     } else {
         Outcome::Failed
     };
-    r.may_have_partially_completed = stopped.is_some() || r.signal.is_some() || !capture_ok;
-    Ok(r)
+    r.may_have_partially_completed =
+        stopped.is_some() || r.signal.is_some() || !capture_ok || !input_ok || !identity_ok;
+    Ok(FramedCommandResult {
+        command: r,
+        child_identity,
+        stdin_bytes_sent,
+    })
 }

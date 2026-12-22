@@ -34,9 +34,19 @@ impl Response {
     }
 }
 fn request(addr: SocketAddr, method: &str, target: &str, headers: &str, body: &str) -> Response {
+    request_with_host(addr, "fixture.example", method, target, headers, body)
+}
+fn request_with_host(
+    addr: SocketAddr,
+    host: &str,
+    method: &str,
+    target: &str,
+    headers: &str,
+    body: &str,
+) -> Response {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
-    write!(s,"{method} {target} HTTP/1.1\r\nHost: fixture.example\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    write!(s,"{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len()).unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     let (headers, body) = out.split_once("\r\n\r\n").unwrap();
@@ -46,6 +56,71 @@ fn request(addr: SocketAddr, method: &str, target: &str, headers: &str, body: &s
         body: body.into(),
     }
 }
+#[test]
+fn listener_authority_is_exact_without_loosening_web_auth() {
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let fixture = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fixture.path().join("workspace");
+    let state = fixture.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let (_server, addr) = start(&root, &state);
+    let bound_host = addr.to_string();
+    let metadata = "/.well-known/oauth-protected-resource/mcp";
+    assert_eq!(
+        request_with_host(addr, &bound_host, "GET", metadata, "", "").status,
+        200
+    );
+    assert_eq!(request(addr, "GET", metadata, "", "").status, 200);
+    let wire = "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n";
+    let init = init();
+    let body = init.to_string();
+    assert_eq!(
+        request_with_host(addr, &bound_host, "POST", "/mcp", wire, &body).status,
+        401
+    );
+    assert_eq!(
+        request_with_host(addr, &bound_host, "GET", "/utcp", "", "").status,
+        401
+    );
+    let code = code(&approve(
+        addr,
+        &state,
+        &authorize("exact-loopback", "a"),
+        "--allow",
+    ));
+    let issue = token(addr, &code, "a", VERIFIER).json();
+    let access = issue["access_token"].as_str().unwrap();
+    let auth = format!("Authorization: Bearer {access}\r\n");
+    let headers = format!("{wire}{auth}");
+    let legacy = request_with_host(addr, &bound_host, "POST", "/mcp", &headers, &body);
+    assert_eq!(legacy.status, 200);
+    assert_eq!(legacy.json()["result"]["protocolVersion"], "2025-03-26");
+    assert!(legacy.header("mcp-session-id").is_some());
+    assert_eq!(
+        request_with_host(addr, &bound_host, "GET", "/utcp", &auth, "").status,
+        200
+    );
+    let origin = format!("{headers}Origin: https://fixture.example\r\n");
+    assert_eq!(
+        request_with_host(addr, &bound_host, "POST", "/mcp", &origin, &body).status,
+        403
+    );
+    let wrong = if addr.port() == 18790 {
+        "127.0.0.1:18791"
+    } else {
+        "127.0.0.1:18790"
+    };
+    assert_eq!(
+        request_with_host(addr, wrong, "POST", "/mcp", &headers, &body).status,
+        403
+    );
+    assert_eq!(
+        request_with_host(addr, wrong, "GET", metadata, "", "").status,
+        403
+    );
+}
+
 fn form(fields: &[(&str, &str)]) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(fields.iter().copied())
