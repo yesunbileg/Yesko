@@ -5,16 +5,16 @@ use serde_json::Value;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 use crate::{
     command_tools,
     desktop_tools::{self, LOCAL_TOOL_IDS},
-    dispatch::{serve, Registry},
+    dispatch::{serve, serve_until_shutdown, Gate, Registry},
     file_backups::BackupStore,
     file_mutations,
     read_capabilities::{self, WEB_TOOL_IDS},
-    session_core::SessionBinding,
+    session_core::{RootIdentity, SessionBinding},
 };
 use yesko_auth::session::Capability;
 use yesko_exec::jobs::native_runtime::Runtime;
@@ -41,6 +41,8 @@ pub struct ServerConfig {
     pub image_worker: Option<PathBuf>,
     pub search_worker: PathBuf,
     pub(crate) jobs: Arc<Mutex<Option<Runtime>>>,
+    pub(crate) local_root: Option<Arc<RootIdentity>>,
+    pub(crate) shared_gate: Option<Arc<Gate>>,
 }
 
 impl ServerConfig {
@@ -61,6 +63,8 @@ impl ServerConfig {
             image_worker: bin_dir.as_ref().map(|dir| dir.join("yesko-image-worker")),
             search_worker: bin_dir.map_or_else(PathBuf::new, |dir| dir.join("yesko-search-worker")),
             jobs: Arc::default(),
+            local_root: None,
+            shared_gate: None,
         }
     }
 
@@ -106,7 +110,7 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     }
     let root = cfg.root.clone();
     let session = SessionBinding::local(&root, &WEB_TOOL_IDS)?;
-    let mut reg = Registry::new();
+    let mut reg = Registry::with_shared_gate(cfg.shared_gate.clone());
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
     command_tools::register(&mut reg, &root, &cfg)?;
     let backups = BackupStore::new(cfg.backup_dir, root.clone(), cfg.state_dir.clone());
@@ -126,8 +130,8 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
 
 pub fn build_local_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let root = admit_mcp_root(&cfg.root)?;
-    let session = SessionBinding::local(&root, &LOCAL_TOOL_IDS)?;
-    let mut reg = Registry::new();
+    let session = SessionBinding::local_with_root(&root, &LOCAL_TOOL_IDS, cfg.local_root)?;
+    let mut reg = Registry::with_shared_gate(cfg.shared_gate);
     desktop_tools::register_local(&mut reg, cfg.image_worker)?;
     reg.bind_session(session)?;
     Ok(reg)
@@ -160,6 +164,17 @@ pub fn serve_rw<R: BufRead, W: Write + Send>(
     let reg =
         build_local_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     serve(reader, writer, &reg)
+}
+
+pub(crate) fn serve_socket<R: BufRead, W: Write + Send>(
+    reader: R,
+    writer: &mut W,
+    cfg: ServerConfig,
+    shutdown: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    let registry =
+        build_local_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    serve_until_shutdown(reader, writer, &registry, Some(shutdown))
 }
 
 #[cfg(test)]

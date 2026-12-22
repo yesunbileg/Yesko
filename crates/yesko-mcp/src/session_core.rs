@@ -5,7 +5,10 @@ use std::{
     fs::{File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use yesko_auth::session::{Action, Principal, Scope, SessionGrant, SessionIdentity};
@@ -18,6 +21,7 @@ fn now() -> Result<f64, ToolFailure> {
         .map_err(|_| ToolFailure::PermissionRequired)
 }
 /// Keep an open directory handle so its inode cannot be reused while granted.
+#[derive(Debug)]
 pub(crate) struct RootIdentity(File);
 impl RootIdentity {
     pub(crate) fn pin(root: &Path) -> Result<Self, &'static str> {
@@ -46,11 +50,11 @@ pub(crate) struct SessionBinding {
     identity: SessionIdentity,
     scope: Scope,
     grant: SessionGrant,
-    root: Option<RootIdentity>,
+    root: Option<Arc<RootIdentity>>,
 }
 impl SessionBinding {
     pub(crate) fn new(identity: SessionIdentity, scope: Scope, grant: SessionGrant) -> Self {
-        let root = RootIdentity::pin(scope.workspace()).ok();
+        let root = RootIdentity::pin(scope.workspace()).ok().map(Arc::new);
         Self {
             identity,
             scope,
@@ -59,6 +63,13 @@ impl SessionBinding {
         }
     }
     pub(crate) fn local(root: &Path, tools: &[&str]) -> Result<Self, &'static str> {
+        Self::local_with_root(root, tools, None)
+    }
+    pub(crate) fn local_with_root(
+        root: &Path,
+        tools: &[&str],
+        pinned: Option<Arc<RootIdentity>>,
+    ) -> Result<Self, &'static str> {
         let principal = Principal::local("trusted-local-stdio-launcher")
             .map_err(|_| "invalid local principal")?;
         let sequence = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
@@ -76,6 +87,17 @@ impl SessionBinding {
             f64::MAX,
         )
         .map_err(|_| "invalid local grant")?;
+        if let Some(pinned) = pinned {
+            if !pinned.matches(root) {
+                return Err("workspace identity changed");
+            }
+            return Ok(Self {
+                identity,
+                scope,
+                grant,
+                root: Some(pinned),
+            });
+        }
         let binding = Self::new(identity, scope, grant);
         if binding.root.is_none() {
             return Err("cannot bind workspace identity");

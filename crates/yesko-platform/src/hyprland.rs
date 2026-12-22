@@ -5,10 +5,13 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, fs,
     io::Read,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
+
+mod socket;
+pub use socket::CommandRunner;
+
+const SNAPSHOT_BATCH: &str =
+    "j/monitors ; j/workspaces ; j/clients ; j/activewindow ; j/cursorpos ; j/layers";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -481,76 +484,13 @@ pub trait Runner {
     fn session(&self) -> Option<&str> {
         None
     }
-}
-/// Explicit instance selection; no shell and no ambient session discovery.
-pub struct CommandRunner {
-    session: String,
-}
-impl CommandRunner {
-    pub fn new(session: &str) -> Result<Self, Error> {
-        if session.is_empty()
-            || !session
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(Error::Invalid("session"));
-        }
-        Ok(Self {
-            session: session.to_owned(),
-        })
-    }
-}
-impl Runner for CommandRunner {
-    fn session(&self) -> Option<&str> {
-        Some(&self.session)
-    }
-    fn run(&mut self, argv: &[String]) -> Result<String, Error> {
-        let mut child = Command::new("hyprctl")
-            .arg("-i")
-            .arg(&self.session)
-            .args(argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| Error::Ipc)?;
-        let mut stdout = child.stdout.take().ok_or(Error::Ipc)?;
-        let reader = thread::spawn(move || {
-            let mut data = Vec::new();
-            stdout
-                .by_ref()
-                .take(16 * 1024 * 1024 + 1)
-                .read_to_end(&mut data)
-                .map(|_| data)
-        });
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if start.elapsed() < Duration::from_secs(5) => {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                result => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(if result.is_err() {
-                        Error::Ipc
-                    } else {
-                        Error::Timeout
-                    });
-                }
-            }
-        };
-        let data = reader
-            .join()
-            .map_err(|_| Error::Ipc)?
-            .map_err(|_| Error::Ipc)?;
-        if !status?.success() || data.len() > 16 * 1024 * 1024 {
-            return Err(Error::Ipc);
-        }
-        String::from_utf8(data)
-            .map(|s| s.trim().to_owned())
-            .map_err(|_| Error::Json)
+    fn dispatch_window(
+        &mut self,
+        action: WindowAction,
+        provider: Provider,
+        address: &str,
+    ) -> Result<String, Error> {
+        self.run(&action.argv(provider, address)?)
     }
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -614,10 +554,7 @@ impl<R: Runner> Hyprland<R> {
         birth: impl Fn(u64) -> Option<u64>,
     ) -> Result<Value, Error> {
         self.check_session(refs)?;
-        let raw = self.run(&[
-            "--batch",
-            "j/monitors ; j/workspaces ; j/clients ; j/activewindow ; j/cursorpos ; j/layers",
-        ])?;
+        let raw = self.run(&["--batch", SNAPSHOT_BATCH])?;
         let v = decode_batch(&raw, 6)?;
         let mut snap = snapshot_from(&v[0], &v[1], &v[2], &v[3], &v[4], &v[5])?;
         refs.shorten_snapshot(&mut snap, array(&v[2])?, birth)?;
@@ -652,7 +589,7 @@ impl<R: Runner> Hyprland<R> {
         } else {
             None
         };
-        let reply = self.runner.run(&action.argv(provider, &address)?)?;
+        let reply = self.runner.dispatch_window(action, provider, &address)?;
         if reply.trim() != "ok" {
             return Err(Error::Ipc);
         }

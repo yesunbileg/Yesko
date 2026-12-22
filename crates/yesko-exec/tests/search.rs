@@ -213,12 +213,106 @@ fn cancellation_preserves_observed_state() {
     )
     .unwrap();
     let a = s.search_start(request(&t, "x")).unwrap();
-    assert!(s.search_stop(&a.id).unwrap().stopped);
+    let stop = s.search_stop(&a.id).unwrap();
+    if !stop.stopped {
+        // A busy machine need not schedule the worker within the stop wait.
+        assert!(!wait(&s, &a.id).running);
+    }
     assert_eq!(
         s.list_searches(25, 0).unwrap().searches[0].state,
         State::Cancelled
     );
     assert!(!s.search_results(&a.id, 0, 50).unwrap().running);
+}
+
+// A controllable stand-in owns a real PID and stays live until the test closes
+// its stdin. It cannot acknowledge a stop request, so success must not be
+// inferred merely because the cancellation marker was written.
+struct HeldWorker(std::process::Child);
+
+impl Drop for HeldWorker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn search_with_live_worker(t: &Temp, id: &str) -> (SearchStore, HeldWorker) {
+    use std::process::{Command, Stdio};
+
+    let data = t.0.join("data");
+    let state = t.0.join("state");
+    fs::create_dir(&data).unwrap();
+    let s = store(t);
+    assert!(s.list_searches(25, 0).unwrap().searches.is_empty());
+    let child = HeldWorker(
+        Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let ticks: u64 = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let meta = serde_json::json!({
+        "id": id,
+        "kind": "search",
+        "searchType": "files",
+        "directory": data,
+        "created_at": 0,
+        "processIdentity": {"pid": pid, "startTicks": ticks, "bootId": boot.trim()},
+    });
+    fs::write(state.join(format!("{id}.json")), meta.to_string()).unwrap();
+    fs::write(state.join(format!("{id}.log")), b"retained.txt\n").unwrap();
+    assert!(s.search_results(id, 0, 1).unwrap().running);
+    (s, child)
+}
+
+#[test]
+fn stop_keeps_live_worker_visible_until_it_exits() {
+    let t = Temp::new();
+    let id = "yesko-s-0000000000000010";
+    let (s, mut worker) = search_with_live_worker(&t, id);
+    assert!(!s.search_stop(id).unwrap().stopped);
+    assert!(t.0.join(format!("state/{id}.cancelled")).is_file());
+    assert_eq!(
+        s.list_searches(25, 0).unwrap().searches[0].state,
+        State::Running
+    );
+    let page = s.search_results(id, 0, 1).unwrap();
+    assert!(page.running && page.has_more);
+    assert_eq!(page.results, [serde_json::json!({"path": "retained.txt"})]);
+
+    drop(worker.0.stdin.take());
+    assert!(worker.0.wait().unwrap().success());
+    assert!(s.search_stop(id).unwrap().stopped);
+    let page = s.search_results(id, 0, 1).unwrap();
+    assert!(!page.running && !page.has_more);
+    assert_eq!(page.results, [serde_json::json!({"path": "retained.txt"})]);
+    assert_eq!(
+        s.list_searches(25, 0).unwrap().searches[0].state,
+        State::Cancelled
+    );
+}
+
+#[test]
+fn stop_does_not_claim_control_of_a_live_legacy_search() {
+    let t = Temp::new();
+    let id = "ud-s-0000000000000010";
+    let (s, _worker) = search_with_live_worker(&t, id);
+    assert!(!s.search_stop(id).unwrap().stopped);
+    assert!(!t.0.join(format!("state/{id}.cancelled")).exists());
+    assert!(s.search_results(id, 0, 1).unwrap().running);
 }
 
 #[test]

@@ -5,7 +5,6 @@ use super::*;
 use crate::server::{web_capability, ServerConfig};
 use std::sync::{Arc, Mutex};
 
-const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_REQUEST_IDS: usize = 4096;
 
 #[derive(Debug)]
@@ -172,26 +171,13 @@ impl RemoteHost {
             match method {
                 "ping" => Ok(result(id, json!({}))),
                 "initialize" if state.phase == Phase::New => {
-                    let Some(requested) = p.get("protocolVersion").and_then(Value::as_str) else {
+                    let Some(reply) =
+                        crate::dispatch::initialize_result(&p, crate::dispatch::WEB_INSTRUCTIONS)
+                    else {
                         return Ok(error(id, -32602, "Invalid params"));
-                    };
-                    let valid_info = p.get("clientInfo").is_some_and(|v| {
-                        v.get("name").and_then(Value::as_str).is_some()
-                            && v.get("version").and_then(Value::as_str).is_some()
-                    });
-                    if !valid_info || !p.get("capabilities").is_some_and(Value::is_object) {
-                        return Ok(error(id, -32602, "Invalid params"));
-                    }
-                    let protocol = if PROTOCOLS.contains(&requested) {
-                        requested
-                    } else {
-                        PROTOCOLS[0]
                     };
                     state.phase = Phase::Initializing;
-                    Ok(result(
-                        id,
-                        json!({"protocolVersion":protocol,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"Yesko","version":"0.3.0"},"instructions":crate::dispatch::WEB_INSTRUCTIONS}),
-                    ))
+                    Ok(result(id, reply))
                 }
                 "initialize" => Ok(error(id, -32600, "Already initialized")),
                 _ if state.phase != Phase::Ready => Ok(error(id, -32002, "Server not initialized")),
@@ -267,7 +253,7 @@ impl RemoteHost {
 /// Concrete backend for the same native tool handlers used by stdio.
 struct SharedBackend {
     scope: Scope,
-    registry: crate::dispatch::Registry,
+    registry: Arc<crate::dispatch::Registry>,
 }
 impl SharedBackend {
     fn new(scope: Scope, config: ServerConfig) -> Result<Self, &'static str> {
@@ -278,7 +264,7 @@ impl SharedBackend {
         {
             return Err("remote workspace must be a canonical existing directory");
         }
-        let registry = crate::server::build_web_registry(config)?;
+        let registry = Arc::new(crate::server::build_web_registry(config)?);
         Ok(Self { scope, registry })
     }
     fn descriptors(&self) -> Result<Vec<(Value, Capability)>, &'static str> {
@@ -357,8 +343,33 @@ impl SharedRemoteHost {
         grant: SessionGrant,
         config: ServerConfig,
     ) -> Result<Self, &'static str> {
-        let backend = SharedBackend::new(scope.clone(), config)?;
-        let host = RemoteHost::new(policy, session_id, scope, grant, backend.descriptors()?)?;
+        let backend = SharedBackend::new(scope, config)?;
+        Self::from_backend(policy, session_id, grant, backend)
+    }
+    /// The transport may share an already-bound registry for the same
+    /// owner-configured scope. No tool or HTTP request selects that registry.
+    pub(crate) fn with_registry(
+        policy: HttpPolicy,
+        session_id: &str,
+        scope: Scope,
+        grant: SessionGrant,
+        registry: Arc<crate::dispatch::Registry>,
+    ) -> Result<Self, &'static str> {
+        Self::from_backend(policy, session_id, grant, SharedBackend { scope, registry })
+    }
+    fn from_backend(
+        policy: HttpPolicy,
+        session_id: &str,
+        grant: SessionGrant,
+        backend: SharedBackend,
+    ) -> Result<Self, &'static str> {
+        let host = RemoteHost::new(
+            policy,
+            session_id,
+            backend.scope.clone(),
+            grant,
+            backend.descriptors()?,
+        )?;
         Ok(Self { host, backend })
     }
     pub fn revoke(&self) {

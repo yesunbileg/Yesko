@@ -5,6 +5,7 @@ use yesko_mcp::server::{admit_mcp_root, serve_stdio, ServerConfig};
 const HELP: &str = "Yesko Rust MCP
 Usage:
   Yesko mcp --root ABSOLUTE_DIRECTORY
+  Yesko mcp --socket ABSOLUTE_SOCKET
   Yesko serve --root ABSOLUTE_DIRECTORY
   Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY]
   Yesko --help | --version
@@ -18,6 +19,7 @@ enum Action {
     Help,
     Version,
     Serve(PathBuf),
+    Shim(PathBuf),
     Tui {
         root: PathBuf,
         web_state: Option<PathBuf>,
@@ -66,6 +68,13 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         [one] if matches!(one.as_str(), "--help" | "-h") => return Ok(Action::Help),
         [one] if one == "--version" => return Ok(Action::Version),
         [sub, rest @ ..] if sub == "tui" => return parse_tui(rest),
+        [sub, flag, raw] if sub == "mcp" && flag == "--socket" => {
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() {
+                return Err("Yesko socket path must be absolute");
+            }
+            return Ok(Action::Shim(path));
+        }
         [sub, flag]
             if (sub == "mcp" || sub == "serve") && matches!(flag.as_str(), "--help" | "-h") =>
         {
@@ -107,6 +116,13 @@ fn main() -> ExitCode {
             println!("Yesko Rust {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Ok(Action::Shim(socket)) => match yesko_mcp::daemon::shim_stdio(&socket) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Yesko: Local socket transport unavailable: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Action::Serve(root)) => {
             let cfg = ServerConfig::local(root);
             match serve_stdio(cfg) {
@@ -149,6 +165,19 @@ mod tests {
         assert_eq!(parse(&["--version".into()]), Ok(Action::Version));
         assert!(parse(&["mcp".into(), "--read-write".into()]).is_err());
         assert!(parse(&["act".into(), "write_file".into()]).is_err());
+    }
+    #[test]
+    fn socket_selection_preserves_tui_and_mcp_help() {
+        let socket = "/run/user/1000/yesko.sock";
+        assert_eq!(
+            parse(&["mcp".into(), "--socket".into(), socket.into()]),
+            Ok(Action::Shim(PathBuf::from(socket)))
+        );
+        assert!(parse(&["mcp".into(), "--socket".into(), "relative".into()]).is_err());
+        assert_eq!(parse(&["mcp".into(), "--help".into()]), Ok(Action::Help));
+        assert_eq!(parse(&["tui".into(), "--help".into()]), Ok(Action::Help));
+        assert!(HELP.contains("Yesko mcp --socket ABSOLUTE_SOCKET"));
+        assert!(HELP.contains("Yesko tui [--root"));
     }
     #[test]
     fn explicit_safe_root_and_rejections() {

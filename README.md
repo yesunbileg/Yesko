@@ -84,6 +84,51 @@ Start Codex from that shell to use `YESKO_MCP_ROOT`, or save a default workspace
 - Isolated smoke tests require the built binaries and the corresponding client CLI. `python3 packaging/codex/tests/live_smoke.py` checks the desktop catalog and dispatch through the registered launcher. `python3 packaging/opencode/tests/live_smoke.py` checks for an active plugin and connected MCP.
 - Plugin uninstall: `sh packaging/codex/uninstall.sh` or `sh packaging/opencode/uninstall.sh`.
 
+## Opt-in native daemon and Local shim
+
+`Yesko mcp --root /absolute/workspace` remains the standalone compatibility path.
+To test a single foreground Rust process, build the `yeskod` and `Yesko` binaries:
+
+```sh
+python3 -B packaging/build_coordinator.py -- cargo build --locked -p yesko-cli --bin yeskod --bin Yesko
+target/debug/yeskod --root /absolute/workspace
+# In a separate MCP client configuration:
+# command: /absolute/checkout/target/debug/Yesko
+# args: mcp --socket /run/user/<owner-uid>/yesko.sock
+```
+
+The default socket lives at `$XDG_RUNTIME_DIR/yesko.sock`. An explicit
+`yeskod --socket /absolute/private/yesko.sock` requires an existing owner-private
+directory. The socket is private to the daemon's user, and both the shim and
+daemon verify the other process's Linux user ID. With `--socket`, the shim
+relays to the already-running daemon; it never launches a fallback process or
+chooses a different workspace. Local sessions negotiate independently.
+
+To cohost Yesko Web in the same process, explicitly pass
+`--web-config /absolute/private/web.json` (owner-owned, mode `0600`). For example:
+
+```json
+{
+  "listen": "127.0.0.1:18790",
+  "resource": "https://owner.example/mcp",
+  "scope": "yesko:tools",
+  "root": "/absolute/canonical/web-workspace",
+  "state_dir": "/absolute/private/yesko-web-state",
+  "clients": [["client-id", "https://client.example/callback"]],
+  "capabilities": ["list_files"]
+}
+```
+
+Use an existing private state directory outside the Web workspace and keep the
+Local socket outside that workspace. The existing Yesko Web owner approval,
+PKCE, client allowlist, exact HTTPS resource, and capability scoping still
+apply. The loopback Web address is written to stderr only. Existing
+`yesko-web pending` and `yesko-web decide` commands can manage pending approval
+locally. This does not start a tunnel, change client configurations, or
+replace running services. See the separate Web instructions for transport
+and worker binaries. This pilot keeps the currently supported initialized MCP
+versions; it does not advertise the new stateless protocol.
+
 ## One-slot Rust compilation
 
 When running builds on the owner's shared Arch workstation, use the
@@ -106,6 +151,8 @@ group. Android cross-build depends on its Linux test job. GitHub concurrency
 admits only one running and one pending workflow in a group; newer pending
 runs can replace older pending runs. Verify the CI outcome for the exact
 release commit, not just the latest workflow status.
+
+See [Yesko Local + Web implementation plan](packaging/docs/YESKO_IMPLEMENTATION_PLAN.md) and [UTCP discovery and private transport](packaging/docs/yesko-web-utcp.md).
 
 ## Cloud CI and release review
 

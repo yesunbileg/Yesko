@@ -1,0 +1,76 @@
+# Yesko Local + Web — implementation plan
+
+**Goal:** One personal native Rust Yesko product, combining the useful capabilities of UD and OmniMCP without modifying or starting either donor. Yesko Local and Yesko Web are profiles of one shared execution core. Keep `Yesko tui` as the native terminal UI.
+
+Pinned source: Yesko 3f3f59c6d13e11164bd90ecbeed53e5bd01de92d; UD 095911cb7d46b139d1ac4e55aa1fffb0c84d9ced; OmniMCP f32cfd229f6603ada11f7ba68fda855f56bf323d. TUI source tree eb0e4fec07a0f389af719cbd7bc77f8c250d617c.
+
+## Architecture and boundaries
+
+```
+Claude Code / OpenCode / Codex -> Yesko mcp --socket -> owner-private Unix socket
+Web AI -> authenticated transport -> loopback HTTP
+                                                    |
+                           yeskod (one foreground native process)
+                           shared handlers + effect coordination
+                           Local / Web schema profiles
+```
+
+- Rust first, Linux/Wayland/Hyprland. No Node donor process, extra execution engine, ChatGPT Direct API/agent, SQLite, status tools, Memory bridge, or X11.
+- Maintain existing private paths, scoped auth, socket ownership, and loopback bindings. A hidden URL alone is not authentication. Do not introduce public anonymous shell or automatic changes to live services.
+- Local connection contexts remain isolated; current daemon has one fixed Local workspace, with a separately configured optional Web workspace. Per-client Local cwd/workspace selection remains pending. Web tools require existing authenticated profile and workspace scope. Read-only work can proceed concurrently; mutation effects need a coherent shared gate.
+- Cloud first; use exactly one Rust compilation/testing slot. Never modify a donor checkout or live config as part of this port. Report proposed code separately from runtime-verified behavior.
+
+## Donor mapping
+
+| Area | Keep / merge / drop |
+| --- | --- |
+| UD Web | Keep get_file_info/list_files/read_file/read_multiple_files/view_image; create_directory/write_file/edit_block/move_file/delete_file; run_command/run_long_command/process_start/process_input/process_output/process_sessions/process_stop; search_start/search_results/search_stop/list_searches; capture_screenshot. Keep Yesko search_text. |
+| UD removed | Drop machine_status, remote_tool_history, remote_security_status, remote_security_update, developer_route, workspace, chatgpt_agent and opt-in Memory wrappers. Keep underlying workspace and safety enforcement. |
+| Omni desktop | Merge desktop.state/screenshot/hypr/focus/close into native desktop_snapshot/capture_screenshot/window_action. Port typed pointer/keyboard/UI/marks/zoom/binds/wait/click/launch/sequence/clipboard only through existing platform capabilities. |
+| Omni files/jobs | Reuse Web file/command/job equivalents. No raw unscoped compositor commands or arbitrary external process admission. Optional authorized OpenCode/codex exec only after standalone verification; never import ChatGPT agent. |
+| Other donor features | Do not port unrelated admin/network/package/container/SSH/Bluetooth, X11, raw browser automation or legacy agent flows by default. |
+
+## Verification and milestones
+
+### 0. Baseline and donor inventory
+- [x] Pinned GitHub CI: 386/386 Rust tests, 25/25 release tests. Reported legacy / workspace timeout was not reproduced by exact main CI.
+- [x] Scan 186/186 tracked text files at pinned Yesko: chatgpt_agent only appears in absence tests/removed inventory, no implementation to import. Preserve negative tests.
+- [ ] Refresh full Local/Web inventory and benchmark on final candidate; establish cold/warm startup, p95 IPC and RSS, process count. Distinguish cloud from real Hyprland.
+
+### A. Native TUI
+- [x] Donor dashboard layout, responsive panels, shortcuts, input/signal cleanup, native Rust Yesko tui. Exact source tree passed 393/393 workspace tests and 25/25 release tests in isolated prior validation.
+- [ ] Re-verify integrated candidate TUI and its CLI/stdout contracts. Native Web approval count is not donor pairing code/tunnel start; unavailable controls remain explicit.
+- [ ] Do not call this live service parity until owner-authorized E2E passes.
+
+### B. Single daemon and Local/Web profiles
+- [ ] Validate staged yeskod listener, same-UID socket/shim, owner-private socket path, one authenticated cohosted Web listener, shared effect gate, legacy MCP compatibility.
+- [ ] Three simultaneously connected Local shims; session/root isolation, missing-socket fail-closed, cancellation/EOF and no duplicate effects; authenticated Web and Local cohost. Run `cargo test --locked -p yesko-cli --test daemon_concurrency`.
+- [ ] Remove duplicate runtime paths only after real cutover; legacy standalone MCP remains a migration path. Complete modern MCP 2026-07-28 stateless discover and per-request metadata with explicit old/new protocol fixtures; not implemented just by version string.
+- [ ] Native performance targets: three clients, one daemon; shim RSS <5 MiB and incremental IPC p95 <2 ms. Use `python3 packaging/docs/measure_local_daemon.py --help` with built binaries and a pinned inline baseline. Measured values required.
+
+### C. Desktop parity
+- [ ] Verify staged native Hyprland socket1 IPC; current typed desktop APIs must work without spawning hyprctl. Hermetic test then owner-approved real compositor smoke.
+- [ ] Implement and expose missing typed platform capabilities (pointer, keyboard, accessibility UI, marks, zoom, clipboard, wait/sequence, launch/binds) in Local/Web, with stale ref, resize, input release, serial mutation and cancellation tests. Stop action must release only its own held input.
+- [ ] Preserve native xdg/Wayland session behavior; no X11.
+
+### D. Web terminal/file/search parity
+- [ ] Verify staged truthful asynchronous search stop, bounded elapsed time, live output and retained results. `cargo test --locked -p yesko-exec --test search`.
+- [ ] Verify native durable PTY/job reconnect and scoped file operations; Local does not duplicate host client's generic terminal/files.
+- [ ] Optional native local provider adapter for authorized OpenCode/codex exec; not ChatGPT agent. Verify integration before enabling.
+
+### E. Web / UTCP
+- [ ] Validate authenticated GET /utcp generated from the same enabled Web registry and existing authenticated /mcp route; denial/revocation/catalog equality tests.
+- [ ] Verify HTTP-target official tunnel command builder without spawning donor Node or second MCP instance. Separate live OAuth/tunnel control-plane checks. See [UTCP guide](yesko-web-utcp.md).
+- [ ] Complete Yesko call CLI only against shared validated transport contract. Never put literal token in docs or test outputs.
+- [ ] Real secure tunnel and owner-approved temporary read/write QA after code gates pass; no public unauthenticated access.
+
+### F. Integrated release and migration
+- [ ] Serialized fmt, locked check, workspace tests, Clippy, packaging tests; exact candidate source tree/inventory. Keep old package inventory compatible; yeskod source-built pilot now, explicit daemon packaging and matching receipts before release binary cutover.
+- [ ] Gate real socket/HTTP/PTY tests on a normal authorized environment if own sandbox denies socket or PTY access. Report blocked tests as blocked; do not weaken tests to force green.
+- [ ] Verify production local clients, Web auth, real device performance and rollback before touching owner service/config. Donor services remain untouched until user approves cutover.
+- [ ] Commit tested Yesko changes to main with fast-forward, no force. An isolated tested patch is not a pushed commit.
+
+## References
+- [MCP 2026-07-28 changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels.md)
+- [UTCP](https://www.utcp.io/)

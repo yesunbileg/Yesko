@@ -2,6 +2,7 @@
 mod command_tools;
 pub mod compact;
 pub mod compact_cli;
+pub mod daemon;
 pub mod dispatch;
 mod file_backups;
 mod file_mutations;

@@ -72,7 +72,7 @@ fn transport_error(stage: &str, error: &io::Error) -> Value {
 
 // Nonblocking Linux AF_UNIX connect: unlike stream read/write timeouts, this
 // also bounds waiting for an exhausted listener backlog. No request is sent here.
-fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+pub(crate) fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: sockaddr_un is a C POD; zero is a valid initial representation.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -166,7 +166,7 @@ fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
     // SAFETY: ucred is a C POD; getsockopt fills the initialized buffer.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut size = std::mem::size_of_val(&cred) as libc::socklen_t;

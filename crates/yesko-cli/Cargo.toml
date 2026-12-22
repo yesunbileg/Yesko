@@ -9,6 +9,10 @@ autobins = false
 name = "Yesko"
 path = "src/bin/yesko.rs"
 
+[[bin]]
+name = "yeskod"
+path = "src/bin/yeskod.rs"
+
 [dependencies]
 serde_json = "1"
 libc.workspace = true

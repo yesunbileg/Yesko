@@ -184,6 +184,33 @@ impl Config {
         let root = mcp_dir
             .parent()
             .ok_or_else(|| invalid("project directory unavailable"))?;
+        let mut command = self.runtime_command(&mcp_dir.join("bin/tunnel-client-runtime"), root)?;
+        command.env("MCP_COMMAND", rust_mcp_command);
+        Ok(command)
+    }
+
+    /// Prepare the official client to forward HTTP to the already running Yesko
+    /// Web gateway on its default loopback address. Never launch another MCP
+    /// server or convert the tunnel credential into a Web authorization token.
+    /// Constructing the command does not connect, start, or configure a tunnel.
+    pub fn start_web_command(
+        &self,
+        tunnel_client: &Path,
+        project_dir: &Path,
+    ) -> io::Result<Command> {
+        if !tunnel_client.is_absolute() || !project_dir.is_absolute() {
+            return Err(invalid("absolute tunnel-client and project paths required"));
+        }
+        let mut command = self.runtime_command(tunnel_client, project_dir)?;
+        command
+            .env("MCP_SERVER_URL", "http://127.0.0.1:18790/mcp")
+            .env_remove("MCP_COMMAND")
+            .env_remove("MCP_EXTRA_HEADERS")
+            .env_remove(LEGACY_KEY_FILE);
+        Ok(command)
+    }
+
+    fn runtime_command(&self, executable: &Path, root: &Path) -> io::Result<Command> {
         if let Some(path) = &self.key_file {
             // Resolve relative credential paths from the runtime's working directory.
             let path = root.join(path);
@@ -197,14 +224,13 @@ impl Config {
                 "set CONTROL_PLANE_API_KEY or YESKO_TUNNEL_API_KEY_FILE",
             ));
         }
-        let mut command = Command::new(mcp_dir.join("bin/tunnel-client-runtime"));
+        let mut command = Command::new(executable);
         command
             .current_dir(root)
             .args(self.client_args())
             .env("CONTROL_PLANE_TUNNEL_ID", &self.tunnel_id)
             .env("DASHBOARD_PORT", self.dashboard_port.to_string())
             .env("HEALTH_LISTEN_ADDR", &self.health_addr)
-            .env("MCP_COMMAND", rust_mcp_command)
             .env_remove("NODE_ENV")
             .env_remove("YESKO_TEST_ROOT")
             .env_remove("UD_TEST_ROOT");

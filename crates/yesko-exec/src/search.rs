@@ -15,12 +15,14 @@ use std::{
         Arc,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const LOG_CAP: usize = 4 * 1024 * 1024;
 const META_CAP: usize = 16 * 1024;
 const PAGE_CAP: usize = 2 * LOG_CAP;
+const CANCEL_POLL: Duration = Duration::from_millis(15);
+const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub struct SearchError(pub &'static str);
@@ -236,6 +238,7 @@ pub struct Inventory {
 #[derive(Debug, Serialize)]
 pub struct Stopped {
     pub id: String,
+    /// False means the worker was still active when the stop request returned.
     pub stopped: bool,
 }
 
@@ -602,11 +605,13 @@ impl SearchStore {
                 };
             }
         }
-        if cancelled(&self.file(&m.id, "cancelled")) {
-            return State::Cancelled;
-        }
+        // A cancellation request is not proof that the worker has exited.
+        // Keep the result page live until the worker is no longer writing.
         if m.worker_running() {
             return State::Running;
+        }
+        if cancelled(&self.file(&m.id, "cancelled")) {
+            return State::Cancelled;
         }
         State::Unknown
     }
@@ -728,14 +733,37 @@ impl SearchStore {
         })
     }
     pub fn search_stop(&self, id: &str) -> io::Result<Stopped> {
+        if !valid_id(id) {
+            return Err(rejected("Invalid session ID"));
+        }
+        ensure_state(&self.state)?;
+        let lock = state_lock(&self.state)?;
+        // The start path publishes the worker identity under the same lock.
         let m = self.meta(id)?;
-        let _lock = state_lock(&self.state)?;
-        if self.state_of(&m, false) == State::Running {
-            atomic(&self.file(id, "cancelled"), b"1")?;
+        let mut stopped = self.state_of(&m, false) != State::Running;
+        // Imported UD records are readable, but their tmux workers do not
+        // observe the native cancellation marker. Do not claim to stop them.
+        if !stopped && id.starts_with("yesko-s-") {
+            let marker = self.file(id, "cancelled");
+            if !cancelled(&marker) {
+                atomic(&marker, b"1")?;
+            }
+            // The worker also takes this lock on completion. Release it
+            // before waiting so that the worker can actually exit.
+            drop(lock);
+            let deadline = Instant::now() + STOP_CONFIRM_TIMEOUT;
+            loop {
+                stopped = !m.worker_running();
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if stopped || remaining.is_zero() {
+                    break;
+                }
+                thread::sleep(CANCEL_POLL.min(remaining));
+            }
         }
         Ok(Stopped {
             id: id.into(),
-            stopped: true,
+            stopped,
         })
     }
     pub fn list_searches(&self, limit: usize, offset: usize) -> io::Result<Inventory> {
@@ -873,7 +901,7 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 break child.wait()?;
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(CANCEL_POLL);
         };
         reader
             .join()

@@ -742,3 +742,109 @@ fn executable_full_oauth_lifecycle() {
     std::fs::create_dir(&root).unwrap();
     rejected_launch(command(&root, &state, "127.0.0.1:0"));
 }
+
+#[test]
+fn utcp_discovery_is_authenticated_and_matches_the_web_registry() {
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let state = tmp.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("utcp.txt"), "UTCP shared backend fixture").unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let (_running, addr) = start(&root, &state);
+
+    let anonymous = request(addr, "GET", "/utcp", "", "");
+    assert_eq!(anonymous.status, 401);
+    assert!(anonymous
+        .header("www-authenticate")
+        .is_some_and(|h| h.contains("oauth-protected-resource/mcp")));
+
+    let auth_code = code(&approve(addr, &state, &authorize("utcp", "a"), "--allow"));
+    let issued = token(addr, &auth_code, "a", VERIFIER);
+    assert_eq!(issued.status, 200);
+    let issued = issued.json();
+    let access = issued["access_token"].as_str().unwrap();
+    let auth = format!("Authorization: Bearer {access}\r\n");
+    let denied_origin = format!("{auth}Origin: https://fixture.example\r\n");
+    assert_eq!(
+        request(addr, "GET", "/utcp", &denied_origin, "").status,
+        403
+    );
+    let bad_method = request(addr, "POST", "/utcp", &auth, "");
+    assert_eq!(bad_method.status, 405);
+    assert_eq!(bad_method.header("allow"), Some("GET"));
+
+    let discovery = request(addr, "GET", "/utcp", &auth, "");
+    assert_eq!(discovery.status, 200);
+    assert_eq!(discovery.header("cache-control"), Some("no-store"));
+    assert!(!discovery.body.contains(access));
+    let manual = discovery.json();
+    assert_eq!(manual["manual_version"], "1.0.0");
+    assert_eq!(manual["utcp_version"], "1.0.1");
+    let manifest = manual["tools"].as_array().unwrap();
+
+    let initialized = mcp(addr, access, None, init());
+    assert_eq!(initialized.status, 200);
+    let sid = initialized.header("mcp-session-id").unwrap();
+    assert_eq!(
+        mcp(
+            addr,
+            access,
+            Some(sid),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .status,
+        202
+    );
+    let listed = mcp(addr, access, Some(sid), rpc(2, "tools/list", json!({}))).json();
+    let advertised = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(manifest.len(), advertised.len());
+    for descriptor in advertised {
+        let id = descriptor["name"].as_str().unwrap();
+        let name = format!("yesko.{id}");
+        let tool = manifest
+            .iter()
+            .find(|tool| tool["name"].as_str() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("missing approved tool {id}"));
+        assert_eq!(tool["inputs"], descriptor["inputSchema"]);
+        let route = &tool["tool_call_template"];
+        assert_eq!(route["call_template_type"], "mcp");
+        let remote = &route["config"]["mcpServers"]["yesko"];
+        assert_eq!(remote["transport"], "http");
+        assert_eq!(remote["url"], RESOURCE);
+        assert_eq!(
+            remote["headers"]["Authorization"],
+            "Bearer ${YESKO_WEB_ACCESS_TOKEN}"
+        );
+    }
+    assert!(!manifest
+        .iter()
+        .any(|tool| tool["name"] == "yesko.delete_file"));
+    assert!(!manifest
+        .iter()
+        .any(|tool| tool["name"] == "yesko.desktop_snapshot"));
+
+    let read = mcp(
+        addr,
+        access,
+        Some(sid),
+        rpc(
+            3,
+            "tools/call",
+            json!({"name":"read_file","arguments":{"path":"utcp.txt"}}),
+        ),
+    );
+    assert_eq!(read.status, 200);
+    assert!(read.body.contains("UTCP shared backend fixture"));
+
+    let revoke = request(
+        addr,
+        "POST",
+        "/revoke",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form(&[("token", access), ("client_id", "a")]),
+    );
+    assert_eq!(revoke.status, 200);
+    assert_eq!(request(addr, "GET", "/utcp", &auth, "").status, 401);
+}

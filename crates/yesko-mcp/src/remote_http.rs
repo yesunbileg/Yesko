@@ -1,12 +1,13 @@
 //! Bounded HTTP/1.1 loopback MCP gateway. Issuer is supplied by the trusted
 //! owner. Optional static-client OAuth lifecycle is provided by remote_oauth;
 //! tunnel deployment and TLS termination remain outside the process.
+use crate::dispatch::{Gate, Registry};
 use crate::http_policy::{
     remote_host::{Reply, SharedRemoteHost},
     Admission, Claims, HttpPolicy, Rejection, Request as PilotRequest, HEADER_TIMEOUT, MAX_BODY,
     MAX_HEADER, MAX_OAUTH_BODY, REQUEST_TIMEOUT, TOOLS_SCOPE, TOOL_TIMEOUT,
 };
-use crate::server::{web_capability, ServerConfig};
+use crate::server::{build_web_registry, web_capability, ServerConfig};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
@@ -38,6 +39,8 @@ use yesko_auth::{
 
 #[path = "remote_oauth.rs"]
 mod remote_oauth;
+#[path = "remote_utcp.rs"]
+mod remote_utcp;
 pub use remote_oauth::{owner_decide, owner_pending, OwnerRequest, WebConfig};
 
 const MAX_CONNECTIONS: usize = 8;
@@ -72,6 +75,7 @@ struct Entry {
 pub struct Gateway {
     resource: String,
     server: ServerConfig,
+    daemon_registry: Option<Arc<Registry>>,
     oauth_scope: String,
     scope: Scope,
     root_identity: crate::session_core::RootIdentity,
@@ -126,6 +130,7 @@ impl Gateway {
         Ok(Self {
             resource: resource.into(),
             server,
+            daemon_registry: None,
             oauth_scope: oauth_scope.into(),
             scope,
             root_identity,
@@ -142,6 +147,19 @@ impl Gateway {
     pub fn with_image_worker(mut self, path: PathBuf) -> Self {
         self.server.image_worker = Some(path);
         self
+    }
+    /// Cohost mode builds once after private OAuth and worker settings are
+    /// finalized. Each HTTP session still owns only its own OAuth grant.
+    pub(crate) fn with_daemon_gate(mut self, gate: Arc<Gate>) -> Result<Self, &'static str> {
+        self.server.shared_gate = Some(gate);
+        self.daemon_registry = Some(Arc::new(build_web_registry(self.server.clone())?));
+        Ok(self)
+    }
+    fn shared_or_new_registry(&self) -> Result<Arc<Registry>, &'static str> {
+        match &self.daemon_registry {
+            Some(registry) => Ok(Arc::clone(registry)),
+            None => build_web_registry(self.server.clone()).map(Arc::new),
+        }
     }
     fn policy(&self) -> Result<HttpPolicy, &'static str> {
         HttpPolicy::with_admission(
@@ -280,8 +298,11 @@ impl Gateway {
         let Ok(p) = self.policy() else {
             return failure(500, "policy_unavailable");
         };
+        let Ok(registry) = self.shared_or_new_registry() else {
+            return failure(503, "tool_core_unavailable");
+        };
         let Ok(host) =
-            SharedRemoteHost::with_config(p, &sid, self.scope.clone(), grant, self.server.clone())
+            SharedRemoteHost::with_registry(p, &sid, self.scope.clone(), grant, registry)
         else {
             return failure(503, "tool_core_unavailable");
         };
@@ -366,8 +387,14 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
     if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
         return failure(404, "not_found");
     }
-    let mcp = parts.uri.path() == "/mcp" && parts.uri.query().is_none();
-    if !mcp && g.oauth_routes.is_none() {
+    let path = parts.uri.path();
+    let query_free = parts.uri.query().is_none();
+    let mcp = path == "/mcp" && query_free;
+    let utcp = path == "/utcp" && query_free;
+    if path == "/utcp" && !utcp {
+        return failure(404, "not_found");
+    }
+    if !mcp && !utcp && g.oauth_routes.is_none() {
         return failure(404, "not_mcp");
     }
     // Reject ambiguous fields rather than choose one; hyper handles wire framing.
@@ -387,7 +414,7 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
     let get = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     // Apply the same exact authority and no-Origin boundary to OAuth routes.
     // The resource is trusted owner config, never forwarded header input.
-    if !mcp {
+    if !mcp && !utcp {
         let Ok(url) = url::Url::parse(&g.resource) else {
             return failure(503, "policy_unavailable");
         };
@@ -420,7 +447,13 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
     {
         return failure(406, "accept_required");
     }
-    let body_limit = if mcp { MAX_BODY } else { MAX_OAUTH_BODY };
+    let body_limit = if mcp {
+        MAX_BODY
+    } else if utcp {
+        0
+    } else {
+        MAX_OAUTH_BODY
+    };
     if get("content-length")
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|n| n > body_limit as u64)
@@ -454,7 +487,7 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
     let work = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let get = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-        if !mcp {
+        if !mcp && !utcp {
             if cancel.load(Ordering::Acquire) {
                 return failure(408, "cancelled");
             }
@@ -476,14 +509,18 @@ async fn request(g: Arc<Gateway>, peer: SocketAddr, req: Request<Incoming>) -> H
         let request = PilotRequest {
             peer: peer.ip(),
             host: get("host"),
-            target: "/mcp",
+            target: parts.uri.path(),
             origin_present: parts.headers.contains_key("origin"),
-            method: "POST",
+            method: parts.method.as_str(),
             authorization: get("authorization"),
             content_type: get("content-type"),
             body: &data,
         };
-        g.handle(&request, get(SESSION_HEADER), get(PROTOCOL_HEADER), &cancel)
+        if utcp {
+            remote_utcp::handle(&g, &request, &cancel)
+        } else {
+            g.handle(&request, get(SESSION_HEADER), get(PROTOCOL_HEADER), &cancel)
+        }
     });
     match timeout(TOOL_TIMEOUT, work).await {
         Ok(Ok(r)) => r,

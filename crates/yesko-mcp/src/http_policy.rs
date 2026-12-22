@@ -181,16 +181,7 @@ impl HttpPolicy {
         r
     }
 
-    /// Body must be bounded at the socket adapter before buffering. Set
-    /// Cache-Control: no-store on every response, including OAuth responses.
-    /// Reject duplicate/ambiguous HTTP headers in the adapter.
-    pub fn admit<'a>(
-        &'a self,
-        r: &Request<'_>,
-        now: f64,
-        verify: impl FnOnce(&str) -> Option<Claims>,
-        allowed: impl FnOnce(&str) -> bool,
-    ) -> Result<Admission<'a>, Rejection> {
+    fn check_peer_and_host(&self, r: &Request<'_>) -> Result<(), Rejection> {
         if r.peer != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
             && r.peer != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
         {
@@ -199,9 +190,16 @@ impl HttpPolicy {
         if !r.host.is_some_and(|h| valid_host(h, &self.authority)) {
             return Err(Rejection::new(403, "host_not_allowed"));
         }
-        if r.target != "/mcp" {
-            return Ok(Admission::OAuth);
-        }
+        Ok(())
+    }
+
+    fn authenticate<'r>(
+        &self,
+        r: &Request<'r>,
+        now: f64,
+        verify: impl FnOnce(&str) -> Option<Claims>,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> Result<(McpPermit, &'r str, Claims), Rejection> {
         if r.origin_present {
             return Err(Rejection::new(403, "origin_not_allowed"));
         }
@@ -216,6 +214,49 @@ impl HttpPolicy {
         if !auth.scopes.contains(&self.scope) {
             return Err(Rejection::new(403, "insufficient_scope"));
         }
+        Ok((permit, token, auth))
+    }
+
+    /// Discovery shares the Web bearer/host/origin boundary. It never creates a
+    /// tool session and cannot authorize an invocation.
+    pub(crate) fn admit_utcp_manual(
+        &self,
+        r: &Request<'_>,
+        now: f64,
+        verify: impl FnOnce(&str) -> Option<Claims>,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> Result<McpPermit, Rejection> {
+        self.check_peer_and_host(r)?;
+        if r.target != "/utcp" {
+            return Err(Rejection::new(404, "not_found"));
+        }
+        let (permit, _, _) = self.authenticate(r, now, verify, allowed)?;
+        if r.method != "GET" {
+            let mut err = Rejection::new(405, "method_not_allowed");
+            err.allow = Some("GET");
+            return Err(err);
+        }
+        if !r.body.is_empty() {
+            return Err(Rejection::new(400, "invalid_body"));
+        }
+        Ok(permit)
+    }
+
+    /// Body must be bounded at the socket adapter before buffering. Set
+    /// Cache-Control: no-store on every response, including OAuth responses.
+    /// Reject duplicate/ambiguous HTTP headers in the adapter.
+    pub fn admit<'a>(
+        &'a self,
+        r: &Request<'_>,
+        now: f64,
+        verify: impl FnOnce(&str) -> Option<Claims>,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> Result<Admission<'a>, Rejection> {
+        self.check_peer_and_host(r)?;
+        if r.target != "/mcp" {
+            return Ok(Admission::OAuth);
+        }
+        let (permit, token, auth) = self.authenticate(r, now, verify, allowed)?;
         if r.method != "POST" {
             let mut err = Rejection::new(405, "method_not_allowed");
             err.allow = Some("POST");

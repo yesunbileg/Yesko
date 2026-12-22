@@ -151,6 +151,19 @@ pub fn runtime_dir(configured: Option<&Path>) -> io::Result<PathBuf> {
     }
     fallback_dir()
 }
+/// Read-only validation for a leaf whose containing directory must be
+/// owner-private. Ancestors are traversed without following symlinks.
+pub fn verify_private_parent(path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(deny());
+    }
+    let (dir, _) = parent(path, false)?;
+    check_dir(&dir)
+}
+
 pub fn open_private_file(path: &Path, flags: libc::c_int, mode: u32) -> io::Result<File> {
     let (p, leaf) = parent(path, false)?;
     let truncate = flags & libc::O_TRUNC != 0;

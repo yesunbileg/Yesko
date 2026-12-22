@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::time::Duration;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_PENDING: usize = 16;
@@ -69,10 +70,15 @@ impl ToolFailure {
 #[derive(Clone)]
 pub struct CallContext {
     cancelled: Arc<AtomicBool>,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 impl CallContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+            || self
+                .shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
     pub(crate) fn cancel_flag(&self) -> &AtomicBool {
         &self.cancelled
@@ -133,10 +139,17 @@ impl Tool {
 pub struct Registry {
     tools: BTreeMap<String, Tool>,
     session: Option<SessionBinding>,
+    shared_gate: Option<Arc<Gate>>,
 }
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub(crate) fn with_shared_gate(gate: Option<Arc<Gate>>) -> Self {
+        Self {
+            shared_gate: gate,
+            ..Self::default()
+        }
     }
     pub fn register(&mut self, tool: Tool) -> Result<(), &'static str> {
         let name = tool.descriptor["name"]
@@ -174,14 +187,59 @@ impl Registry {
         args: Value,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Value, ToolFailure> {
-        self.invoke(name, args, &CallContext { cancelled })
+        // Web performs a fresh grant check before invocation. Never wait
+        // behind another effect after that check; let the client see Busy.
+        self.invoke(
+            name,
+            args,
+            &CallContext {
+                cancelled,
+                shutdown: None,
+            },
+            false,
+        )
     }
-    fn invoke(&self, name: &str, args: Value, context: &CallContext) -> Result<Value, ToolFailure> {
+    fn acquire(
+        &self,
+        read_only: bool,
+        context: &CallContext,
+        wait: bool,
+    ) -> Result<Option<Held<'_>>, ToolFailure> {
+        let Some(gate) = &self.shared_gate else {
+            return Ok(None);
+        };
+        loop {
+            if context.is_cancelled() {
+                return Err(ToolFailure::PossiblyCompleted);
+            }
+            let acquired = if read_only {
+                gate.try_read().map(Held::Read).map_err(map_try_lock)
+            } else {
+                gate.try_write().map(Held::Write).map_err(map_try_lock)
+            };
+            match acquired {
+                Ok(held) => return Ok(Some(held)),
+                Err(LockFailure::Poisoned) => return Err(ToolFailure::Backend),
+                Err(LockFailure::Busy) if !wait => {
+                    return Err(ToolFailure::External("Yesko execution is busy."));
+                }
+                Err(LockFailure::Busy) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+    fn invoke(
+        &self,
+        name: &str,
+        args: Value,
+        context: &CallContext,
+        wait: bool,
+    ) -> Result<Value, ToolFailure> {
         let tool = self.tools.get(name).ok_or(ToolFailure::InvalidArguments)?;
         if context.is_cancelled() {
             return Err(ToolFailure::PossiblyCompleted);
         }
         (tool.validate)(&args)?;
+        let _guard = self.acquire(tool.is_read_only(), context, wait)?;
         if let Some(session) = &self.session {
             session.authorize(name, &args)?;
         }
@@ -212,6 +270,27 @@ impl Registry {
 fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
+pub(crate) fn initialize_result(params: &Value, instructions: &str) -> Option<Value> {
+    let requested = params.get("protocolVersion")?.as_str()?;
+    let info = params.get("clientInfo")?;
+    info.get("name")?.as_str()?;
+    info.get("version")?.as_str()?;
+    if !params.get("capabilities").is_some_and(Value::is_object) {
+        return None;
+    }
+    let protocol = if PROTOCOLS.contains(&requested) {
+        requested
+    } else {
+        PROTOCOLS[0]
+    };
+    Some(json!({
+        "protocolVersion": protocol,
+        "capabilities": {"tools": {"listChanged": false}},
+        "serverInfo": {"name": "Yesko", "version": "0.3.0"},
+        "instructions": instructions
+    }))
+}
+
 fn result(id: Value, value: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":value})
 }
@@ -296,7 +375,7 @@ fn execute_work<W: Write>(
 ) -> io::Result<()> {
     let mut response = error(work.id.clone(), -32800, "Request cancelled");
     if !work.context.is_cancelled() {
-        let outcome = registry.invoke(&work.name, work.args, &work.context);
+        let outcome = registry.invoke(&work.name, work.args, &work.context, true);
         let value = outcome.unwrap_or_else(ToolFailure::result);
         response = result(work.id.clone(), value);
     }
@@ -313,7 +392,17 @@ fn execute_work<W: Write>(
     send(writer, &response)
 }
 
-type Gate = RwLock<()>;
+pub(crate) type Gate = RwLock<()>;
+enum LockFailure {
+    Busy,
+    Poisoned,
+}
+fn map_try_lock<T>(error: TryLockError<T>) -> LockFailure {
+    match error {
+        TryLockError::Poisoned(_) => LockFailure::Poisoned,
+        TryLockError::WouldBlock => LockFailure::Busy,
+    }
+}
 #[allow(dead_code)]
 enum Held<'a> {
     Read(RwLockReadGuard<'a, ()>),
@@ -379,6 +468,7 @@ fn dispatch<W: Write>(
     pending: &Pending,
     tx: &mpsc::SyncSender<Work>,
     writer: &Mutex<&mut W>,
+    shutdown: Option<&Arc<AtomicBool>>,
 ) -> io::Result<()> {
     let invalid = || error(Value::Null, -32600, "Invalid Request");
     // Requests and notifications cannot also be response envelopes.
@@ -430,26 +520,11 @@ fn dispatch<W: Write>(
             let Some(p) = params else {
                 return send(writer, &bad_params());
             };
-            let Some(requested) = p.get("protocolVersion").and_then(Value::as_str) else {
+            let Some(reply) = initialize_result(p, LOCAL_INSTRUCTIONS) else {
                 return send(writer, &bad_params());
-            };
-            let valid_info = p.get("clientInfo").is_some_and(|info| {
-                info.get("name").and_then(Value::as_str).is_some()
-                    && info.get("version").and_then(Value::as_str).is_some()
-            });
-            if !valid_info || !p.get("capabilities").is_some_and(Value::is_object) {
-                return send(writer, &bad_params());
-            }
-            let protocol = if PROTOCOLS.contains(&requested) {
-                requested
-            } else {
-                PROTOCOLS[0]
             };
             *phase = Phase::Initializing;
-            result(
-                id.clone(),
-                json!({"protocolVersion":protocol,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"Yesko","version":"0.3.0"},"instructions":LOCAL_INSTRUCTIONS}),
-            )
+            result(id.clone(), reply)
         }
         "initialize" => error(id.clone(), -32600, "Already initialized"),
         _ if *phase != Phase::Ready => error(id.clone(), -32002, "Server not initialized"),
@@ -486,7 +561,10 @@ fn dispatch<W: Write>(
                 name: name.to_owned(),
                 args,
                 read_only: registry.tools.get(name).is_some_and(Tool::is_read_only),
-                context: CallContext { cancelled: flag },
+                context: CallContext {
+                    cancelled: flag,
+                    shutdown: shutdown.cloned(),
+                },
             };
             if tx.try_send(work).is_err() {
                 active.remove(&key);
@@ -504,9 +582,18 @@ fn dispatch<W: Write>(
 /// arrival order; the reader remains available for cancellation.
 /// Use stdout exclusively for protocol frames; handlers must not print to stdout.
 pub fn serve<R: BufRead, W: Write + Send>(
+    reader: R,
+    writer: &mut W,
+    registry: &Registry,
+) -> io::Result<()> {
+    serve_until_shutdown(reader, writer, registry, None)
+}
+
+pub(crate) fn serve_until_shutdown<R: BufRead, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
     registry: &Registry,
+    shutdown: Option<&Arc<AtomicBool>>,
 ) -> io::Result<()> {
     let writer = Mutex::new(writer);
     let pending = Pending::default();
@@ -523,15 +610,15 @@ pub fn serve<R: BufRead, W: Write + Send>(
                         &error(Value::Null, -32700, "Invalid or oversized frame"),
                     )?,
                     Frame::Complete(bytes) => match serde_json::from_slice(&bytes) {
-                        Ok(message) => {
-                            dispatch(message, &mut phase, registry, &pending, &tx, &writer)?
-                        }
+                        Ok(message) => dispatch(
+                            message, &mut phase, registry, &pending, &tx, &writer, shutdown,
+                        )?,
                         Err(_) => send(&writer, &error(Value::Null, -32700, "Parse error"))?,
                     },
                 }
             }
         })();
-        if read_result.is_err() {
+        if read_result.is_err() || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             if let Ok(active) = pending.lock() {
                 for flag in active.values() {
                     flag.store(true, Ordering::Release);
@@ -539,6 +626,10 @@ pub fn serve<R: BufRead, W: Write + Send>(
             }
         }
         drop(tx);
+        // A daemon shim can half-close stdin while keeping its reply socket
+        // open. Release the reader normally; queued calls keep observing the
+        // daemon stop flag while the dispatcher waits for them to drain.
+        drop(reader);
         let worker_result = handle
             .join()
             .map_err(|_| io::Error::other("MCP worker panicked"))?;
@@ -673,5 +764,131 @@ mod session_core_tests {
                 Err(ToolFailure::PermissionRequired)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_gate_tests {
+    use super::*;
+
+    #[test]
+    fn half_closed_session_drains_normally_but_cancels_queued_effect_on_daemon_stop() {
+        use std::{
+            io::{BufReader, Cursor, Read},
+            sync::atomic::AtomicUsize,
+        };
+        const REQUESTS: &str = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe","arguments":{}}}"#,
+            "\n",
+        );
+
+        struct DrainReader {
+            input: Cursor<&'static [u8]>,
+            drained: mpsc::SyncSender<()>,
+        }
+
+        impl Read for DrainReader {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.input.read(bytes)
+            }
+        }
+
+        impl Drop for DrainReader {
+            fn drop(&mut self) {
+                let _ = self.drained.send(());
+            }
+        }
+
+        for stopping in [false, true] {
+            let gate = Arc::new(Gate::new(()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            let mut registry = Registry::with_shared_gate(Some(Arc::clone(&gate)));
+            registry
+                .register(
+                    Tool::new(
+                        json!({"name": "probe", "inputSchema": {"type": "object"}}),
+                        |_| Ok(()),
+                        move |_, _| {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            Ok(json!({"content": []}))
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let blocker = gate.write().unwrap();
+            let (drained, ready) = mpsc::sync_channel(1);
+            let input = BufReader::new(DrainReader {
+                input: Cursor::new(REQUESTS.as_bytes()),
+                drained,
+            });
+            let bytes = std::thread::scope(|scope| {
+                let session = scope.spawn(|| {
+                    let mut output = Vec::new();
+                    serve_until_shutdown(input, &mut output, &registry, Some(&stop)).unwrap();
+                    output
+                });
+                // The reader drops after EOF was processed, but the effect
+                // remains queued behind another daemon session's gate.
+                let finished_reading = ready.recv_timeout(Duration::from_secs(5));
+                stop.store(stopping, Ordering::Release);
+                drop(blocker);
+                finished_reading.expect("EOF processed before the queued effect drains");
+                session.join().unwrap()
+            });
+
+            let frames: Vec<Value> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[1]["id"], 2);
+            if stopping {
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                assert_eq!(frames[1]["error"]["code"], -32800);
+            } else {
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                assert_eq!(frames[1]["result"]["content"], json!([]));
+            }
+        }
+    }
+
+    #[test]
+    fn registries_share_readers_and_serialise_effects_without_web_waiting() {
+        let gate = Arc::new(Gate::new(()));
+        let local = Registry::with_shared_gate(Some(Arc::clone(&gate)));
+        let web = Registry::with_shared_gate(Some(gate));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = CallContext {
+            cancelled: Arc::clone(&cancel),
+            shutdown: None,
+        };
+
+        let read_a = local.acquire(true, &ctx, false).unwrap().unwrap();
+        let read_b = web.acquire(true, &ctx, false).unwrap().unwrap();
+        assert!(matches!(
+            web.acquire(false, &ctx, false),
+            Err(ToolFailure::External("Yesko execution is busy."))
+        ));
+        drop(read_a);
+        drop(read_b);
+        let change = local.acquire(false, &ctx, false).unwrap().unwrap();
+        assert!(matches!(
+            web.acquire(true, &ctx, false),
+            Err(ToolFailure::External("Yesko execution is busy."))
+        ));
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            web.acquire(true, &ctx, true),
+            Err(ToolFailure::PossiblyCompleted)
+        ));
+        drop(change);
     }
 }

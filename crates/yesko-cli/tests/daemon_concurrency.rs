@@ -1,0 +1,488 @@
+//! Shipped-entrypoint smoke tests for the shared Local/Web daemon.
+#![cfg(target_os = "linux")]
+
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    fs::{self, DirBuilder, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+use yesko_mcp::{
+    http_policy::TOOLS_SCOPE,
+    remote_http::{owner_decide, owner_pending},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for<T>(description: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn private_dir(path: &Path) {
+    DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+struct Fixture {
+    root: PathBuf,
+    socket: PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        // Web's private path policy also covers ancestor directories. Use the
+        // system fixture area instead of assuming writable project mounts.
+        let temp = tempfile::Builder::new()
+            .prefix("yk-qa-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        let runtime = base.join("run");
+        private_dir(&root);
+        private_dir(&runtime);
+        Self {
+            root,
+            socket: runtime.join("yesko.sock"),
+            _temp: temp,
+        }
+    }
+
+    fn command(&self, binary: &str) -> Command {
+        let mut cmd = Command::new(binary);
+        cmd.env_clear()
+            .env("HOME", &self.root)
+            .env("XDG_RUNTIME_DIR", self.socket.parent().unwrap())
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .current_dir(&self.root);
+        cmd
+    }
+
+    fn daemon(&self, web_config: Option<&Path>) -> (Running, Option<SocketAddr>) {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_yeskod"));
+        cmd.arg("--root")
+            .arg(&self.root)
+            .arg("--socket")
+            .arg(&self.socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        if let Some(config) = web_config {
+            cmd.arg("--web-config").arg(config).stderr(Stdio::piped());
+        }
+        let mut daemon = Running(cmd.spawn().expect("start same-user daemon fixture"));
+        let web_addr = daemon.0.stderr.take().map(|stderr| {
+            let (send, recv) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Some(addr) = line.strip_prefix("LISTEN ") {
+                        let _ = send.try_send(addr.parse::<SocketAddr>());
+                    }
+                }
+            });
+            let addr = recv
+                .recv_timeout(TIMEOUT)
+                .expect("Web listener receipt")
+                .expect("Web listener address");
+            assert!(addr.ip().is_loopback());
+            addr
+        });
+        wait_for("private daemon socket", || {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                panic!("daemon exited before publishing its socket: {status}");
+            }
+            fs::symlink_metadata(&self.socket).ok().and_then(|meta| {
+                (meta.file_type().is_socket() && meta.permissions().mode() & 0o777 == 0o600)
+                    .then_some(())
+            })
+        });
+        (daemon, web_addr)
+    }
+
+    fn shim(&self) -> Command {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_Yesko"));
+        cmd.args(["mcp", "--socket"]).arg(&self.socket);
+        cmd
+    }
+}
+
+struct Shim {
+    stdin: ChildStdin,
+    _child: Running,
+    replies: Receiver<io::Result<String>>,
+}
+
+impl Shim {
+    fn spawn(mut cmd: Command) -> Self {
+        let mut child = Running(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start shim fixture"),
+        );
+        let stdin = child.0.stdin.take().unwrap();
+        let stdout = child.0.stdout.take().unwrap();
+        let (tx, replies) = mpsc::sync_channel(8);
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            stdin,
+            _child: child,
+            replies,
+        }
+    }
+
+    fn send(&mut self, frame: Value) {
+        writeln!(self.stdin, "{frame}").expect("write MCP frame");
+        self.stdin.flush().expect("flush MCP frame");
+    }
+
+    fn recv(&self, id: u64) -> Value {
+        let line = self
+            .replies
+            .recv_timeout(TIMEOUT)
+            .expect("working shim has a bounded reply")
+            .expect("UTF-8 protocol reply");
+        let frame: Value = serde_json::from_str(&line).expect("stdout is JSON-RPC only");
+        assert_eq!(frame["jsonrpc"], "2.0");
+        assert_eq!(frame["id"], id);
+        frame
+    }
+}
+
+fn initialize(protocol: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": protocol,
+            "clientInfo": {"name": "yesko-test", "version": "1"},
+            "capabilities": {}
+        }
+    })
+}
+
+fn initialized() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+}
+
+fn tools_list(id: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}})
+}
+
+fn tool_names(reply: &Value) -> BTreeSet<&str> {
+    let tools = reply["result"]["tools"].as_array().expect("tool result");
+    let names: BTreeSet<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(names.len(), tools.len());
+    names
+}
+
+#[test]
+fn three_live_shims_keep_negotiation_and_ids_isolated() {
+    let fixture = Fixture::new();
+    let (_daemon, web_addr) = fixture.daemon(None);
+    assert!(web_addr.is_none());
+    let mut shims: Vec<_> = (0..3).map(|_| Shim::spawn(fixture.shim())).collect();
+    let versions = ["2025-06-18", "2025-03-26", "2024-11-05"];
+    for (shim, protocol) in shims.iter_mut().zip(versions).take(2) {
+        shim.send(initialize(protocol));
+    }
+    for (shim, protocol) in shims.iter().zip(versions).take(2) {
+        let reply = shim.recv(1);
+        assert_eq!(reply["result"]["protocolVersion"], protocol);
+        assert_eq!(reply["result"]["serverInfo"]["name"], "Yesko");
+    }
+    for shim in &mut shims[..2] {
+        shim.send(initialized());
+    }
+    // Leave the other two sessions open and initialized while checking the third.
+    shims[2].send(tools_list(42));
+    assert_eq!(shims[2].recv(42)["error"]["code"], -32002);
+    shims[2].send(initialize(versions[2]));
+    assert_eq!(shims[2].recv(1)["result"]["protocolVersion"], versions[2]);
+    shims[2].send(initialized());
+    for shim in &mut shims {
+        shim.send(tools_list(2));
+    }
+    let replies: Vec<_> = shims.iter().map(|shim| shim.recv(2)).collect();
+    let reference = tool_names(&replies[0]);
+    for local in ["capture_screenshot", "desktop_snapshot", "window_action"] {
+        assert!(reference.contains(local), "missing Local {local}");
+    }
+    for excluded in ["read_file", "run_command", "chatgpt_agent"] {
+        assert!(!reference.contains(excluded), "unexpected Local {excluded}");
+    }
+    for reply in &replies[1..] {
+        assert_eq!(tool_names(reply), reference);
+    }
+    // Ending a client must not end the shared daemon or the other sessions.
+    drop(shims.pop().unwrap());
+    shims[0].send(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
+    assert_eq!(shims[0].recv(3)["result"], json!({}));
+}
+
+#[test]
+fn an_explicit_missing_socket_never_falls_back_to_an_inline_engine() {
+    let fixture = Fixture::new();
+    let mut child = Running(
+        fixture
+            .shim()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start missing-socket shim fixture"),
+    );
+    // Keep input open: an inline server would block rather than exit on EOF.
+    let status = wait_for("failed shim with absent socket", || {
+        child.0.try_wait().unwrap()
+    });
+    assert!(!status.success());
+    assert!(!fixture.socket.exists());
+    let mut stdout = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    assert!(stdout.is_empty());
+}
+
+struct HttpReply {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+impl HttpReply {
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .expect("fixture HTTP response header")
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).expect("fixture HTTP JSON")
+    }
+}
+
+fn http(addr: SocketAddr, method: &str, target: &str, headers: &str, body: &str) -> HttpReply {
+    assert!(addr.ip().is_loopback());
+    let mut stream = TcpStream::connect_timeout(&addr, TIMEOUT).expect("connect fixture loopback");
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "{method} {target} HTTP/1.1\r\nHost: yesko.fixture\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("write fixture HTTP request");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap_or_else(|err| {
+        let route = target.split('?').next().unwrap_or("");
+        panic!(
+            "read fixture {method} {route}: {err} ({} bytes received)",
+            reply.len()
+        );
+    });
+    let (headers, body) = reply.split_once("\r\n\r\n").expect("HTTP response framing");
+    HttpReply {
+        status: headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        headers: headers.into(),
+        body: body.into(),
+    }
+}
+
+fn web_mcp(
+    addr: SocketAddr,
+    token: Option<&str>,
+    session: Option<&str>,
+    frame: Value,
+) -> HttpReply {
+    let mut headers = String::from(
+        "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n",
+    );
+    if let Some(token) = token {
+        headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(session) = session {
+        headers.push_str(&format!(
+            "Mcp-Session-Id: {session}\r\nMCP-Protocol-Version: 2025-03-26\r\n"
+        ));
+    }
+    http(addr, "POST", "/mcp", &headers, &frame.to_string())
+}
+
+#[test]
+fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
+    const RESOURCE: &str = "https://yesko.fixture/mcp";
+    const REDIRECT: &str = "https://client.fixture/callback";
+    // RFC PKCE example values, never used with an external endpoint.
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let fixture = Fixture::new();
+    let base = fixture.root.parent().unwrap();
+    let web_root = base.join("web");
+    let web_state = base.join("web-state");
+    private_dir(&web_root);
+    private_dir(&web_state);
+    fs::write(web_root.join("from-web.txt"), b"fixture only").unwrap();
+    let config = base.join("web.json");
+    let out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&config)
+        .unwrap();
+    serde_json::to_writer(
+        out,
+        &json!({
+            "listen": "127.0.0.1:0", "resource": RESOURCE,
+            "scope": TOOLS_SCOPE, "root": web_root, "state_dir": web_state,
+            "clients": [["fixture-client", REDIRECT]], "capabilities": ["list_files"]
+        }),
+    )
+    .unwrap();
+    let (_daemon, addr) = fixture.daemon(Some(&config));
+    let addr = addr.expect("Web cohost enabled");
+
+    let mut local = Shim::spawn(fixture.shim());
+    local.send(initialize("2025-06-18"));
+    assert_eq!(local.recv(1)["result"]["protocolVersion"], "2025-06-18");
+    local.send(initialized());
+    assert_eq!(
+        web_mcp(addr, None, None, initialize("2025-03-26")).status,
+        401
+    );
+
+    let authorize = format!(
+        concat!(
+            "/authorize?response_type=code&client_id=fixture-client",
+            "&redirect_uri=https%3A%2F%2Fclient.fixture%2Fcallback",
+            "&resource=https%3A%2F%2Fyesko.fixture%2Fmcp&scope=yesko%3Atools",
+            "&state=fixture-state&code_challenge={}&code_challenge_method=S256"
+        ),
+        CHALLENGE
+    );
+    assert_eq!(http(addr, "GET", &authorize, "", "").status, 200);
+    let pending = owner_pending(&web_state).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].workspace, web_root);
+    assert_eq!(pending[0].capabilities, vec!["list_files".to_owned()]);
+    owner_decide(&web_state, &pending[0].id, true).unwrap();
+    let approved = http(addr, "GET", &authorize, "", "");
+    assert_eq!(approved.status, 302);
+    let code = approved
+        .header("Location")
+        .strip_prefix(REDIRECT)
+        .and_then(|rest| rest.strip_prefix('?'))
+        .and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("code=")))
+        .expect("authorized fixture code");
+    assert!(!code.is_empty());
+    assert!(code
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)));
+    let form = format!(
+        concat!(
+            "grant_type=authorization_code&client_id=fixture-client&code={}",
+            "&code_verifier={}&redirect_uri=https%3A%2F%2Fclient.fixture%2Fcallback",
+            "&resource=https%3A%2F%2Fyesko.fixture%2Fmcp"
+        ),
+        code, VERIFIER
+    );
+    let issued = http(
+        addr,
+        "POST",
+        "/token",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &form,
+    );
+    assert_eq!(issued.status, 200);
+    let payload = issued.json();
+    let token = payload["access_token"].as_str().expect("fixture bearer");
+    let opened = web_mcp(addr, Some(token), None, initialize("2025-03-26"));
+    assert_eq!(opened.status, 200);
+    let session = Some(opened.header("Mcp-Session-Id"));
+    assert_eq!(
+        web_mcp(addr, Some(token), session, initialized()).status,
+        202
+    );
+    let web_list = web_mcp(addr, Some(token), session, tools_list(2));
+    assert_eq!(web_list.status, 200);
+    assert_eq!(tool_names(&web_list.json()), BTreeSet::from(["list_files"]));
+    assert_eq!(http(addr, "GET", "/utcp", "", "").status, 401);
+    let discovery = http(
+        addr,
+        "GET",
+        "/utcp",
+        &format!("Authorization: Bearer {token}\r\n"),
+        "",
+    );
+    assert_eq!(discovery.status, 200);
+    let manual = discovery.json();
+    assert_eq!(manual["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(manual["tools"][0]["name"], "yesko.list_files");
+    assert_eq!(
+        manual["tools"][0]["inputs"],
+        web_list.json()["result"]["tools"][0]["inputSchema"]
+    );
+    let listed = web_mcp(
+        addr,
+        Some(token),
+        session,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "list_files", "arguments": {"path": "."}}
+        }),
+    );
+    assert_eq!(listed.status, 200);
+    let listed = listed.json();
+    assert_ne!(listed["result"]["isError"], true);
+    let files: Value =
+        serde_json::from_str(listed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(files["entries"][0]["name"], "from-web.txt");
+
+    local.send(tools_list(2));
+    let local_list = local.recv(2);
+    let local_tools = tool_names(&local_list);
+    assert!(local_tools.contains("desktop_snapshot"));
+    assert!(!local_tools.contains("list_files"));
+}

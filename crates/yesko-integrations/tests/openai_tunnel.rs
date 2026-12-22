@@ -100,6 +100,32 @@ fn launch_uses_rust_command_and_does_not_put_inline_key_in_argv() {
 }
 
 #[test]
+fn web_tunnel_routes_to_existing_yesko_http_without_a_child_server() {
+    let cfg = Config::from_settings(&settings(&[
+        ("CONTROL_PLANE_TUNNEL_ID", "fixture"),
+        ("CONTROL_PLANE_API_KEY", "synthetic-only"),
+    ]))
+    .unwrap();
+    let client = Path::new("/fixture/bin/tunnel-client");
+    let workdir = Path::new("/fixture/yesko");
+    let cmd = cfg.start_web_command(client, workdir).unwrap();
+    assert_eq!(cmd.get_program(), client.as_os_str());
+    assert_eq!(cmd.get_current_dir(), Some(workdir));
+    assert!(!cmd.get_args().any(|arg| arg == "synthetic-only"));
+    assert!(cmd.get_envs().any(|(key, val)| key == "MCP_SERVER_URL"
+        && val == Some(std::ffi::OsStr::new("http://127.0.0.1:18790/mcp"))));
+    assert!(cmd
+        .get_envs()
+        .any(|(key, val)| key == "MCP_COMMAND" && val.is_none()));
+    assert!(cmd
+        .get_envs()
+        .any(|(key, val)| key == "MCP_EXTRA_HEADERS" && val.is_none()));
+    assert!(cfg
+        .start_web_command(Path::new("tunnel-client"), workdir)
+        .is_err());
+}
+
+#[test]
 fn dotenv_is_literal_not_shell() {
     let parsed = parse_settings(
         "# comment\nexport DASHBOARD_PORT=18789\nCONTROL_PLANE_TUNNEL_ID='synthetic id'\n",
