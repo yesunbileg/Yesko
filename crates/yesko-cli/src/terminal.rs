@@ -143,7 +143,8 @@ pub struct Hit {
 #[derive(Debug, Default)]
 pub struct Frame {
     pub rows: Vec<String>,
-    pub(crate) tones: Vec<Tone>,
+    pub(crate) styles: Vec<Vec<Span>>,
+    approval_actions_visible: bool,
     pub hits: Vec<Hit>,
     generation: Option<u64>,
 }
@@ -155,12 +156,47 @@ pub(crate) enum Tone {
     Muted,
     Good,
     Notice,
+    Pale,
+    Failure,
+    Dim,
+    Primary,
+    Secondary,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub tone: Tone,
 }
 
 impl Frame {
     fn push(&mut self, text: String, tone: Tone) {
-        self.rows.push(text);
-        self.tones.push(tone);
+        self.push_styled([(text, tone)]);
+    }
+
+    fn push_styled(&mut self, parts: impl IntoIterator<Item = (String, Tone)>) {
+        let mut line = String::new();
+        let mut spans: Vec<Span> = Vec::new();
+        for (text, tone) in parts {
+            if text.is_empty() {
+                continue;
+            }
+            let start = line.len();
+            line.push_str(&text);
+            let end = line.len();
+            if let Some(previous) = spans.last_mut().filter(|span| span.tone == tone) {
+                previous.end = end;
+            } else {
+                spans.push(Span { start, end, tone });
+            }
+        }
+        self.rows.push(line);
+        self.styles.push(spans);
+    }
+
+    /// A/D applies only while the fully identified selected request fits.
+    pub fn approval_actions_visible(&self) -> bool {
+        self.approval_actions_visible
     }
 }
 

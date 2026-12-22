@@ -41,3 +41,12 @@ connector/tunnel services are not owned by Yesko and are never changed. Activity
 counts and the last 16 tool names/outcomes/durations are RAM-only, reset on
 engine restart, and exposed only through the private owner-socket preface.
 There is no new MCP tool, HTTP telemetry route, or activity log on disk.
+
+The installed owner's dashboard connection panel shows the actual configured
+Web HTTPS resource and current local OAuth approval requests. `A`/`D` are
+explicit local actions against only the selected, still-valid request (the
+client's PKCE callback receives its authorization code); no donor pairing code
+or token is issued through the TUI. The public URL can be copied via `U` when
+`wl-copy` is installed. A bounded read-only Tailscale Funnel mapping check
+compares the configured HTTPS resource and loopback listener; it never changes
+Funnel or the external UD/GPT service.

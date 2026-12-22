@@ -97,13 +97,13 @@ fn random_id() -> Option<String> {
     getrandom::getrandom(&mut b).ok()?;
     Some(b.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn id_shape(s: &str) -> bool {
+pub(crate) fn valid_owner_request_id(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerRequest {
     pub id: String,
     pub client_id: String,
@@ -135,15 +135,38 @@ pub fn owner_pending(dir: &Path) -> io::Result<Vec<OwnerRequest>> {
 }
 /// Local owner selects an exact, still-pending random ID. No HTTP approval route.
 pub fn owner_decide(dir: &Path, id: &str, allow: bool) -> io::Result<()> {
-    safe_dir(dir)?;
-    let _lock = consent_lock(dir)?;
-    if !id_shape(id) || !owner_pending(dir)?.iter().any(|r| r.id == id) {
+    owner_decide_matching(dir, id, None, allow)
+}
+
+/// Native owner UI decisions must match the entire displayed pending request,
+/// including the still-live expiry and exact OAuth client/callback/scope.
+pub fn owner_decide_reviewed(dir: &Path, reviewed: &OwnerRequest, allow: bool) -> io::Result<()> {
+    owner_decide_matching(dir, &reviewed.id, Some(reviewed), allow)
+}
+
+fn owner_decide_matching(
+    dir: &Path,
+    id: &str,
+    reviewed: Option<&OwnerRequest>,
+    allow: bool,
+) -> io::Result<()> {
+    if !valid_owner_request_id(id) {
         return Err(bad());
     }
-    // One decision slot; never overwrite an unconsumed decision for a different
-    // still-pending request. Stale IDs are never reused across processes.
+    safe_dir(dir)?;
+    let _lock = consent_lock(dir)?;
+    let pending = owner_pending(dir)?;
+    let mut candidates = pending.iter().filter(|r| r.id == id);
+    if candidates
+        .next()
+        .is_none_or(|request| reviewed.is_some_and(|old| old != request))
+        || candidates.next().is_some()
+    {
+        return Err(bad());
+    }
+    // Preserve the existing one-decision slot. Never overwrite a live receipt.
     if let Some(old) = read::<Decision>(dir, DECISION_FILE)? {
-        if owner_pending(dir)?.iter().any(|r| r.id == old.id) {
+        if pending.iter().any(|r| r.id == old.id) {
             return Err(bad());
         }
     }
@@ -168,6 +191,52 @@ pub fn owner_decide(dir: &Path, id: &str, allow: bool) -> io::Result<()> {
     }
     Ok(())
 }
+fn state_in_scope(root: &Path, dir: &Path) -> bool {
+    !root.starts_with(dir)
+        && (!dir.starts_with(root)
+            || (yesko_exec::workspace_policy::state_can_be_inside_root(root, dir)
+                && dir.file_name()
+                    == Some(std::ffi::OsStr::new(
+                        yesko_exec::workspace_policy::PRIVATE_WEB_STATE,
+                    ))))
+}
+
+/// Validate the saved nonsecret binding, never the issuer or client secrets.
+/// The directory identity prevents a reviewed snapshot authorizing a new state.
+pub(crate) fn verify_owner_issuer_binding(
+    dir: &Path,
+    root: &Path,
+    resource: &str,
+    scope: &str,
+    clients: &[(String, String)],
+    capabilities: &[String],
+) -> io::Result<(u64, u64)> {
+    safe_dir(dir)?;
+    if !state_in_scope(root, dir) || root.canonicalize()?.as_path() != root {
+        return Err(bad());
+    }
+    let workspace = fs::metadata(root)?;
+    if !workspace.is_dir() {
+        return Err(bad());
+    }
+    let expected = json!({
+        "version":1, "resource":resource, "scope":scope, "root":root,
+        "root_dev":workspace.dev(), "root_ino":workspace.ino(),
+        "clients":clients, "capabilities":capabilities,
+    });
+    let bound = read::<Value>(dir, "web-binding.json")?.ok_or_else(bad)?;
+    if expected
+        .as_object()
+        .expect("literal issuer binding")
+        .iter()
+        .any(|(key, value)| bound.get(key) != Some(value))
+    {
+        return Err(bad());
+    }
+    let state = fs::symlink_metadata(dir)?;
+    Ok((state.dev(), state.ino()))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct AuthQuery {
     client: String,
@@ -197,14 +266,7 @@ impl OAuthRoutes {
         caps: &[Capability],
         client_expirations: BTreeMap<String, u64>,
     ) -> Result<Self, &'static str> {
-        if root.starts_with(&dir)
-            || (dir.starts_with(root)
-                && !(yesko_exec::workspace_policy::state_can_be_inside_root(root, &dir)
-                    && dir.file_name()
-                        == Some(std::ffi::OsStr::new(
-                            yesko_exec::workspace_policy::PRIVATE_WEB_STATE,
-                        ))))
-        {
+        if !state_in_scope(root, &dir) {
             return Err("issuer state and workspace must be disjoint");
         }
         let lock = open_private_file(

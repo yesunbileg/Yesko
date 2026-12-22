@@ -57,10 +57,12 @@ continue to work as before.
   opens Developer Tools from the dashboard; `?`/`H` opens help.
 - `Tab`: next overlay page. `Esc`/`Q`: back; `Q` on the dashboard or
   `Ctrl+C`: quit without stopping other services.
-- `C`: Web connection information. With the optional `--web-state-dir
-  /private/existing/state` it shows only the count of still-pending owner
-  approvals from the native Web host. Review the individual requests
-  outside the TUI using `yesko-web pending`. No code is issued or copied.
+- `C`: the installed Web endpoint and live OAuth owner requests. Use `Tab`
+  to select an exact visible request, `A` to approve or `D` to deny, and `U`
+  to explicitly copy the public URL. The legacy donor's pairing code is not
+  an OAuth credential; Yesko sends the client through its existing approved
+  PKCE flow. No pairing proof, token, or grant secret is printed or copied.
+  A non-managed `--web-state-dir` is a read-only count view only.
 - `R`: restart the verified, owner-managed `yesko-native.service` engine; a new
   process identity and owner Local MCP handshake must succeed. An unattached
   dashboard never restarts unrelated services. Managed Local/Web tool dispatch

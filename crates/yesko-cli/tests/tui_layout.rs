@@ -30,7 +30,7 @@ fn control_room_keeps_donor_panels_and_shortcuts_at_each_width() {
             "TUNNEL ONLINE",
             panel,
             "Q close",
-            "? help",
+            "? keyboard help",
         ] {
             assert!(
                 screen.contains(label),
@@ -119,10 +119,14 @@ fn compact_activity_puts_full_measured_counts_and_duration_on_screen() {
         "SUCCEEDED 250",
         "ATTENTION 5",
         "IN FLIGHT 0",
-        "AVG 405ms",
+        "AVG RESPONSE 405 ms",
     ] {
         assert!(
-            frame.rows.iter().any(|line| line.contains(wanted)),
+            frame.rows.iter().any(|line| {
+                line.split('│').nth(1).is_some_and(|panel| {
+                    panel.split_whitespace().collect::<Vec<_>>().join(" ") == wanted
+                })
+            }),
             "missing {wanted}"
         );
     }
@@ -143,7 +147,13 @@ fn unobserved_activity_is_not_zero_activity() {
 
     let empty = json!({"requests":0, "succeeded":0, "failed":0, "blocked":0, "interrupted":0, "active":0, "events":[]});
     let observed = render(&state, &empty, 80, 24).rows.join("\n");
-    assert!(observed.contains("REQUESTS 0") && observed.contains("No requests yet"));
+    assert!(
+        observed.lines().any(|line| {
+            line.split('│').nth(1).is_some_and(|panel| {
+                panel.split_whitespace().collect::<Vec<_>>() == ["REQUESTS", "0"]
+            })
+        }) && observed.contains("No requests yet")
+    );
     assert!(!observed.contains("Activity feed not attached"));
 }
 
@@ -168,4 +178,170 @@ fn local_and_tunnel_states_are_independent_and_actions_require_support() {
     let unknown = render(&state, &json!({}), 80, 24).rows.join("\n");
     assert!(unknown.contains("LOCAL NOT CHECKED") && unknown.contains("TUNNEL NOT CHECKED"));
     assert!(!unknown.contains("TUNNEL OFFLINE") && !unknown.contains("CONNECTED DEVICE"));
+}
+
+#[test]
+fn user_donor_main_grid_matches_panel_origins_height_and_blank_rows() {
+    let state = State::default();
+    let stats = json!({"host":"fixture-host","platform":"linux/x86_64 · Local MCP",
+        "daemonStatus":"connected","tunnelStatus":"ready","canRestartEngine":true,
+        "requests":261,"succeeded":256,"blocked":2,"failed":2,"interrupted":1,"active":0,
+        "averageDurationMs":397,"engineUptimeSeconds":6450,"uptimeSeconds":31,
+        "toolCalls":{"run_command":170},
+        "events":[{"tool":"run_command","status":"succeeded","durationMs":143,"ageSeconds":15}]});
+    // First: reference pixels 15/591/1167 at 16 px per cell imply indices 0/36/72.
+    for (w, h, panel_row, panel_columns, panel_bottom) in [
+        (118, 28, 4, [0, 36, 72], 19),
+        (132, 30, 7, [0, 26, 58], 23),
+        (80, 24, 4, [0, 25, 50], 17),
+    ] {
+        let frame = render(&state, &stats, w, h);
+        let top: Vec<_> = frame.rows[panel_row]
+            .chars()
+            .enumerate()
+            .filter_map(|(i, c)| (c == '╭').then_some(i))
+            .collect();
+        assert_eq!(top, panel_columns, "panel columns at {w}x{h}");
+        assert!(frame.rows[panel_bottom].starts_with('╰'));
+        assert!(frame.rows[panel_bottom + 1..h - 6]
+            .iter()
+            .all(|line| line.trim().is_empty()));
+        assert!(frame.rows[1].starts_with("│ ◉─◇─◉ YESKO"));
+        assert!(frame.rows[2].starts_with("│ LOCAL CONTROL ROOM   ● TUNNEL ONLINE   fixture-host"));
+        assert!(frame.rows[h - 5].trim_end().ends_with("01:47:30│"));
+        assert!(!frame.rows[h - 5].contains("UPTIME"));
+        assert!(frame.rows[h - 3].contains("dashboard · engine stays on   R restart engine"));
+        assert!(frame.rows[h - 2].contains("Space modules   C Web connection   ? keyboard help"));
+        assert!(!frame.rows[h - 3].contains("stop tunnel"));
+        assert_eq!(frame.rows.len(), h);
+        assert!(frame.rows.iter().all(|line| line.chars().count() == w));
+    }
+    let screen = render(&state, &stats, 118, 28);
+    assert!(screen.rows[4].trim_end().ends_with("15s ago╮"));
+    assert!(screen.rows[5].starts_with("│CONNECTED MACHINE"));
+    assert!(screen.rows[9].starts_with(&format!("│{:<30}261│", "REQUESTS")));
+    assert!(screen.rows[5].contains("✓ Terminal command  SUCCEEDED  143ms"));
+    assert!(screen.rows[15].contains("TOOL CALLS"));
+    assert!(screen.rows[18].contains("DELETE 0  TERM 170"));
+}
+
+#[test]
+fn donor_missing_observation_does_not_fake_age_uptime_or_live_status() {
+    let screen = render(
+        &State::default(),
+        &json!({"uptimeSeconds": 39,"daemonStatus":"unverified","tunnelStatus":"unmanaged"}),
+        118,
+        28,
+    );
+    assert!(screen.rows[23].contains("--:--:--"));
+    assert!(!screen.rows[23].contains("00:00:39"));
+    assert!(!screen.rows[4].contains("ago"));
+    assert!(screen.rows[2].contains("TUNNEL NOT MANAGED"));
+    assert!(screen.rows[10].contains("LOCAL NOT VERIFIED"));
+    assert!(!screen.rows.join("\n").contains("TUNNEL ONLINE"));
+}
+
+#[test]
+fn connection_only_enables_actions_for_the_exact_visible_request() {
+    let mut state = State::default();
+    state.key('c');
+    let id = state.connection_generation().unwrap();
+    state.connection_finished(id, false);
+    let values = json!({
+        "webUrl":"https://owner.example.ts.net/mcp","canCopyWebUrl":true,
+        "pendingApprovals":1,"approvalIndex":0,"canResolveApprovals":true,
+        "approvalRows":[{
+            "clientId":"owner-opencode","redirectUri":"http://127.0.0.1:7890/callback",
+            "scope":"yesko:tools","workspace":"/","capabilityCount":2,"expiresInSeconds":140,
+            "requestRef":"abcd1200","capabilities":["read_file","list_files"],
+            "proof":"hidden-proof", "requestId":"internal-id"
+        }]
+    });
+    let frame = render(&state, &values, 118, 28);
+    let screen = frame.rows.join("\n");
+    for text in [
+        "https://owner.example.ts.net/mcp",
+        "Pending owner approvals: 1",
+        "owner-opencode",
+        "http://127.0.0.1:7890/callback",
+        "yesko:tools",
+        "Workspace: /",
+        "2 capabilities",
+        "ID …abcd1200",
+        "Tools: read_file, list_files",
+        "Expires 02:20",
+        "[A] Allow",
+        "[D] Deny",
+    ] {
+        assert!(screen.contains(text), "missing {text:?}");
+    }
+    for hidden in ["hidden-proof", "internal-id", "PAIRING CODE"] {
+        assert!(!screen.contains(hidden));
+    }
+    assert!(frame.approval_actions_visible());
+    assert!(frame.hits.iter().any(|hit| hit.key == 'u'));
+    assert!(frame.hits.iter().any(|hit| hit.key == 'c'));
+    assert!(!frame.hits.iter().any(|hit| matches!(hit.key, 'a' | 'd')));
+    let tiny = render(&state, &values, 54, 15);
+    assert!(!tiny.approval_actions_visible());
+    assert!(!tiny.rows.join("\n").contains("[A] Allow"));
+
+    let mut unavailable = values.clone();
+    unavailable["webUrl"] = json!("https://owner.example.ts.net/mcp?token=not-public");
+    unavailable["approvalRows"][0]["redirectUri"] = serde_json::Value::Null;
+    let safe = render(&state, &unavailable, 118, 28);
+    assert!(!safe.approval_actions_visible());
+    assert!(!safe.hits.iter().any(|hit| hit.key == 'u'));
+    assert!(!safe.rows.join("\n").contains("not-public"));
+}
+
+#[test]
+fn donor_sized_connection_can_review_the_full_owner_web_profile() {
+    let mut state = State::default();
+    state.key('c');
+    state.connection_finished(state.connection_generation().unwrap(), true);
+    let capabilities = [
+        "capture_screenshot",
+        "create_directory",
+        "delete_file",
+        "edit_block",
+        "get_file_info",
+        "list_files",
+        "list_searches",
+        "move_file",
+        "process_input",
+        "process_output",
+        "process_sessions",
+        "process_start",
+        "process_stop",
+        "read_file",
+        "read_multiple_files",
+        "run_command",
+        "run_long_command",
+        "search_results",
+        "search_start",
+        "search_stop",
+        "search_text",
+        "view_image",
+        "write_file",
+    ];
+    let mut values = json!({"webUrl":"https://owner.example.ts.net/mcp",
+        "canCopyWebUrl":true,"pendingApprovals":1,"approvalIndex":0,"canResolveApprovals":true,
+        "approvalRows":[{"clientId":"owner-chat-client","redirectUri":"https://chat.example/client/oauth/callback",
+        "scope":"yesko:tools","workspace":"/","capabilityCount":capabilities.len(),
+        "capabilities":capabilities,"expiresInSeconds":120,"requestRef":"abcd1200"}]});
+    let frame = render(&state, &values, 118, 28);
+    assert!(
+        frame.approval_actions_visible(),
+        "{}",
+        frame.rows.join("\n")
+    );
+    for capability in capabilities {
+        assert!(
+            frame.rows.join("\n").contains(capability),
+            "missing {capability}"
+        );
+    }
+    values["approvalIndex"] = serde_json::Value::Null;
+    assert!(!render(&state, &values, 118, 28).approval_actions_visible());
 }

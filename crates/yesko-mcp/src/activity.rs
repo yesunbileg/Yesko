@@ -40,6 +40,9 @@ struct Event {
     tool: &'static str,
     status: Outcome,
     duration_ms: u64,
+    #[serde(skip)]
+    started: Instant,
+    age_seconds: u64,
 }
 
 #[derive(Serialize)]
@@ -103,6 +106,7 @@ impl Ledger {
     pub(crate) fn snapshot(&self) -> Option<Snapshot> {
         let state = self.state.lock().ok()?;
         let completed = state.requests.saturating_sub(state.active);
+        let now = Instant::now();
         Some(Snapshot {
             uptime_seconds: self.started.elapsed().as_secs(),
             web_listening: self.web_listening.load(Ordering::Relaxed),
@@ -117,7 +121,15 @@ impl Ledger {
                 .checked_div(u128::from(completed))
                 .map(|ns| cap_u64(ns / 1_000_000)),
             tool_calls: state.tool_calls.clone(),
-            events: state.recent.iter().copied().collect(),
+            events: state
+                .recent
+                .iter()
+                .copied()
+                .map(|mut event| {
+                    event.age_seconds = now.saturating_duration_since(event.started).as_secs();
+                    event
+                })
+                .collect(),
         })
     }
 
@@ -140,7 +152,7 @@ impl Ledger {
         })
     }
 
-    fn complete(&self, tool: &'static str, status: Outcome, elapsed: Duration) {
+    fn complete(&self, tool: &'static str, status: Outcome, started: Instant, elapsed: Duration) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -160,6 +172,8 @@ impl Ledger {
             tool,
             status,
             duration_ms: cap_u64(elapsed.as_millis()),
+            started,
+            age_seconds: 0,
         });
     }
 }
@@ -185,6 +199,7 @@ impl Invocation<'_> {
         self.ledger.complete(
             self.tool,
             status,
+            self.started,
             ended.saturating_duration_since(self.started),
         );
     }
@@ -193,8 +208,12 @@ impl Invocation<'_> {
 impl Drop for Invocation<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.ledger
-                .complete(self.tool, Outcome::Interrupted, self.started.elapsed());
+            self.ledger.complete(
+                self.tool,
+                Outcome::Interrupted,
+                self.started,
+                self.started.elapsed(),
+            );
         }
     }
 }
@@ -223,10 +242,12 @@ mod tests {
             during["toolCalls"],
             json!({"capture_screenshot": 1, "read_file": 1})
         );
-        assert_eq!(
-            during["events"],
-            json!([{"tool":"read_file","status":"succeeded","durationMs":7}])
-        );
+        let events = during["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["tool"], "read_file");
+        assert_eq!(events[0]["status"], "succeeded");
+        assert_eq!(events[0]["durationMs"], 7);
+        assert!(events[0]["ageSeconds"].as_u64().is_some());
 
         shot.finish_at(Outcome::Blocked, start + Duration::from_millis(9));
         let complete = to_value(ledger.snapshot().unwrap()).unwrap();

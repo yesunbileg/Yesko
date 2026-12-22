@@ -46,7 +46,10 @@ mod remote_modern;
 mod remote_oauth;
 #[path = "remote_utcp.rs"]
 mod remote_utcp;
-pub use remote_oauth::{owner_decide, owner_pending, OwnerRequest, WebConfig};
+pub use remote_oauth::{
+    owner_decide, owner_decide_reviewed, owner_pending, OwnerRequest, WebConfig,
+};
+pub(crate) use remote_oauth::{valid_owner_request_id, verify_owner_issuer_binding};
 
 const MAX_CONNECTIONS: usize = 8;
 const MAX_SESSIONS: usize = 32;

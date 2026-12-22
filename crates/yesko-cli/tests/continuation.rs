@@ -62,17 +62,22 @@ fn dashboard_renders_status_and_never_trusts_terminal_controls() {
 #[test]
 fn overlay_clicks_only_use_current_connection_hits() {
     let mut s = State::default();
-    let Effect::GenerateCode(id) = s.key('c') else {
+    let Effect::RefreshConnection(id) = s.key('c') else {
         panic!()
     };
     s.connection_finished(id, true);
-    let f = render(&s, &json!({}), 80, 24);
-    let hit = f.hits.iter().find(|h| h.key == 'y').unwrap();
+    let f = render(
+        &s,
+        &json!({"webUrl":"https://fixture.example.ts.net/mcp","pendingApprovals":0,"canCopyWebUrl":true}),
+        80,
+        24,
+    );
+    let hit = f.hits.iter().find(|h| h.key == 'u').unwrap();
     let click = Input::Click {
         x: hit.x1,
         y: hit.y,
     };
-    assert_eq!(dispatch_input(&mut s, &f, click), Effect::CopyCode(id));
+    assert_eq!(dispatch_input(&mut s, &f, click), Effect::CopyUrl(id));
     s.key('q');
     assert_eq!(dispatch_input(&mut s, &f, click), Effect::None);
     assert!(render(&s, &json!({}), 0, 0).rows.is_empty());

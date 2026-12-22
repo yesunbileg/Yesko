@@ -1,4 +1,8 @@
-use super::lifecycle::{self, ManagedDaemon, RestartError};
+use super::{
+    connection::{self, Connection},
+    lifecycle::{self, ManagedDaemon, RestartError},
+    tunnel,
+};
 use crate::{
     terminal::{dispatch_input, render, Decoder, Frame, Input, Tone},
     tui::{Effect, Page, State},
@@ -9,8 +13,9 @@ use std::{
     mem::{size_of, MaybeUninit},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
+    process::{Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use yesko_mcp::{remote_http::owner_pending, server::local_tool_ids};
 
@@ -74,24 +79,40 @@ impl<W: Write> Terminal<W> {
                 out.extend_from_slice(b"\r\n");
             }
             if self.color {
-                out.extend_from_slice(match frame.tones[i] {
-                    Tone::Gold => b"\x1b[38;2;226;180;106m",
-                    Tone::Text => b"\x1b[38;2;226;233;228m",
-                    Tone::Border => b"\x1b[38;2;79;92;85m",
-                    Tone::Muted => b"\x1b[38;2;133;147;140m",
-                    Tone::Good => b"\x1b[38;2;86;211;157m",
-                    Tone::Notice => b"\x1b[38;2;241;173;92m",
-                });
-            }
-            out.extend_from_slice(row.as_bytes());
-            if self.color {
+                let mut previous_button = false;
+                for span in &frame.styles[i] {
+                    if previous_button {
+                        out.extend_from_slice(b"\x1b[49m");
+                    }
+                    out.extend_from_slice(tone_color(span.tone));
+                    previous_button = matches!(span.tone, Tone::Primary | Tone::Secondary);
+                    out.extend_from_slice(&row.as_bytes()[span.start..span.end]);
+                }
                 out.extend_from_slice(b"\x1b[0m");
+            } else {
+                out.extend_from_slice(row.as_bytes());
             }
             out.extend_from_slice(b"\x1b[K");
         }
         out.extend_from_slice(b"\x1b[J");
         self.writer.write_all(&out)?;
         self.writer.flush()
+    }
+}
+
+fn tone_color(tone: Tone) -> &'static [u8] {
+    match tone {
+        Tone::Gold => b"\x1b[38;2;226;180;106m",
+        Tone::Pale => b"\x1b[38;2;244;216;166m",
+        Tone::Good => b"\x1b[38;2;86;211;157m",
+        Tone::Failure => b"\x1b[38;2;239;123;101m",
+        Tone::Notice => b"\x1b[38;2;232;179;103m",
+        Tone::Text => b"\x1b[38;2;226;233;228m",
+        Tone::Muted => b"\x1b[38;2;133;147;140m",
+        Tone::Dim => b"\x1b[38;2;85;100;94m",
+        Tone::Border => b"\x1b[38;2;79;92;85m",
+        Tone::Primary => b"\x1b[48;2;226;180;106m\x1b[38;2;18;22;20m",
+        Tone::Secondary => b"\x1b[48;2;35;44;40m\x1b[38;2;226;233;228m",
     }
 }
 
@@ -209,8 +230,34 @@ fn hostname() -> String {
     String::from_utf8_lossy(&name[..len]).into_owned()
 }
 
+fn consume_painted_approval(
+    receipt: &mut Option<(String, u64)>,
+    id: &str,
+    generation: u64,
+) -> bool {
+    receipt
+        .take()
+        .is_some_and(|(shown, gen)| shown == id && gen == generation)
+}
+
+#[cfg(test)]
+mod approval_input_tests {
+    use super::consume_painted_approval;
+    #[test]
+    fn only_the_painted_request_and_generation_can_be_decided_once() {
+        let mut receipt = Some(("request-a".into(), 4));
+        assert!(!consume_painted_approval(&mut receipt, "request-b", 4));
+        assert!(!consume_painted_approval(&mut receipt, "request-a", 4));
+        receipt = Some(("request-a".into(), 4));
+        assert!(!consume_painted_approval(&mut receipt, "request-a", 5));
+        receipt = Some(("request-a".into(), 4));
+        assert!(consume_painted_approval(&mut receipt, "request-a", 4));
+        assert!(!consume_painted_approval(&mut receipt, "request-a", 4));
+    }
+}
+
 enum EngineEvent {
-    Probe(Result<(ManagedDaemon, Option<Value>), RestartError>),
+    Probe(Result<(ManagedDaemon, Option<Value>, bool), RestartError>),
     Restart(Result<(), RestartError>),
 }
 
@@ -218,6 +265,9 @@ struct App<'a> {
     snapshot: Value,
     state: State,
     web_state: Option<&'a Path>,
+    connection: Option<Connection>,
+    approval_index: Option<usize>,
+    painted_approval: Option<(String, u64)>,
     notice_until: Option<Instant>,
     engine_job: Option<Receiver<EngineEvent>>,
     next_probe: Instant,
@@ -234,7 +284,7 @@ impl<'a> App<'a> {
         Self {
             snapshot: json!({
                 "host": hostname(),
-                "platform": format!("{}/{} · Local MCP", std::env::consts::OS, std::env::consts::ARCH),
+                "platform": format!("{} {}", std::env::consts::OS, if std::env::consts::ARCH == "x86_64" { "x64" } else { std::env::consts::ARCH }),
                 "workspace": root.to_string_lossy(),
                 "tunnelStatus": "unmanaged",
                 "daemonStatus": "unmanaged",
@@ -245,6 +295,9 @@ impl<'a> App<'a> {
             }),
             state: State::default(),
             web_state,
+            connection: None,
+            approval_index: None,
+            painted_approval: None,
             notice_until: None,
             engine_job: None,
             next_probe: Instant::now(),
@@ -258,18 +311,145 @@ impl<'a> App<'a> {
     }
 
     fn refresh_web(&mut self) {
+        self.painted_approval = None;
+        let selected = self
+            .approval_index
+            .and_then(|index| {
+                self.connection
+                    .as_ref()
+                    .and_then(|view| view.pending().get(index))
+            })
+            .map(|request| request.id.clone());
         self.snapshot["pendingApprovals"] = Value::Null;
-        self.snapshot["webApprovalNote"] = match self.web_state {
-            None => json!("For pending approvals, set --web-state-dir."),
-            Some(dir) => match owner_pending(dir) {
-                Ok(requests) => {
-                    // Only an aggregate crosses into the renderable state.
-                    self.snapshot["pendingApprovals"] = json!(requests.len());
-                    Value::Null
-                }
-                Err(_) => json!("Cannot read private Web approval state."),
-            },
+        self.snapshot["webUrl"] = Value::Null;
+        self.snapshot["approvalRows"] = json!([]);
+        self.snapshot["canResolveApprovals"] = json!(false);
+        self.snapshot["canCopyWebUrl"] = json!(false);
+        self.snapshot["webApprovalNote"] = Value::Null;
+        if let Some(dir) = self.web_state {
+            // Legacy explicit state view remains count-only. Only the verified
+            // installed config may authorize mutations of the living issuer.
+            self.connection = None;
+            if let Ok(requests) = owner_pending(dir) {
+                self.snapshot["pendingApprovals"] = json!(requests.len());
+            }
+            return;
+        }
+        self.connection = connection::load_installed().ok();
+        if let Some(view) = &self.connection {
+            // Never silently substitute a different client when the selected
+            // request expired/disappeared. Tab or explicit C review selects anew.
+            self.approval_index = selected
+                .as_ref()
+                .and_then(|id| view.pending().iter().position(|row| &row.id == id));
+        } else {
+            self.approval_index = None;
+        }
+        self.render_connection_fields();
+    }
+
+    fn render_connection_fields(&mut self) {
+        self.painted_approval = None;
+        if let Some(view) = &self.connection {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            self.snapshot["webUrl"] = json!(view.resource());
+            self.snapshot["pendingApprovals"] = json!(view.pending().len());
+            self.snapshot["approvalRows"] = json!(view.pending().iter().map(|request|
+                json!({"clientId":request.client_id, "scope":request.scope,
+                       "redirectUri":request.redirect_uri, "workspace":request.workspace,
+                       "capabilityCount":request.capabilities.len(), "capabilities":request.capabilities,
+                       "requestRef":request.id.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>(),
+                       "expiresInSeconds":request.expires_at.saturating_sub(now)}))
+                .collect::<Vec<_>>());
+            self.snapshot["approvalIndex"] = json!(self.approval_index);
+            self.snapshot["canResolveApprovals"] = json!(
+                self.engine_attached
+                    && self.snapshot["webListening"] == true
+                    && self.approval_index.is_some()
+                    && !self.restarting
+                    && !self.restart_queued
+            );
+            self.snapshot["canCopyWebUrl"] = json!(Path::new("/usr/bin/wl-copy").is_file());
+        }
+    }
+
+    fn approve_selected(&mut self, generation: u64, allow: bool) {
+        if self.snapshot["canResolveApprovals"] != true
+            || !self.engine_attached
+            || self.snapshot["webListening"] != true
+            || self.restart_queued
+            || self.restarting
+        {
+            self.painted_approval = None;
+            self.notice("No verified pending Web authorization.");
+            return;
+        }
+        let selected = self.approval_index.and_then(|index| {
+            self.connection.as_ref().and_then(|view| {
+                view.pending()
+                    .get(index)
+                    .map(|request| (view, request.id.as_str()))
+            })
+        });
+        // Consume only the exact request shown in the most recently painted
+        // card. A Tab+A or repeated AA in a single input batch cannot retarget.
+        let ok = selected.is_some_and(|(view, id)| {
+            consume_painted_approval(&mut self.painted_approval, id, generation)
+                && view.decide(id, allow).is_ok()
+        });
+        self.painted_approval = None;
+        if ok {
+            self.approval_index = None;
+            self.notice(if allow {
+                "Approval saved. Reload the client consent page."
+            } else {
+                "Denied selected Web authorization."
+            });
+        } else {
+            self.notice("Request changed, expired or unavailable; no decision made.");
+        }
+        self.refresh_web();
+    }
+
+    fn copy_web_url(&mut self) {
+        let Some(url) = self.connection.as_ref().map(|c| c.resource()) else {
+            return;
         };
+        if self.snapshot["canCopyWebUrl"] != true {
+            return;
+        }
+        // Explicit owner U key only. Public URL through stdin, no shell or secrets.
+        let copied = Command::new("/usr/bin/wl-copy")
+            .args(["--type", "text/plain"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .is_some_and(|mut child| {
+                let written = child
+                    .stdin
+                    .take()
+                    .is_some_and(|mut input| input.write_all(url.as_bytes()).is_ok());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while written && Instant::now() < deadline {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return status.success();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                false
+            });
+        self.notice(if copied {
+            "Web URL copied."
+        } else {
+            "Copy unavailable; select the URL manually."
+        });
     }
 
     fn notice(&mut self, message: &'static str) {
@@ -307,7 +487,11 @@ impl<'a> App<'a> {
                 let activity = yesko_mcp::daemon::default_socket()
                     .and_then(|socket| yesko_mcp::daemon::activity_snapshot(&socket, daemon.pid))
                     .ok();
-                (daemon, activity)
+                let tunnel_ready = activity.as_ref().is_some_and(|v| v["webListening"] == true)
+                    && connection::load_installed()
+                        .ok()
+                        .is_some_and(|view| tunnel::funnel_matches(view.resource(), view.listen()));
+                (daemon, activity, tunnel_ready)
             });
             let _ = tx.send(EngineEvent::Probe(probe));
         });
@@ -322,12 +506,15 @@ impl<'a> App<'a> {
         }
         if self.engine_job.is_some() {
             self.restart_queued = true;
+            self.painted_approval = None;
+            self.snapshot["canResolveApprovals"] = json!(false);
             return;
         }
         let Some(selected) = self.restart_selected.take() else {
             return;
         };
         self.restart_queued = false;
+        self.painted_approval = None;
         self.restarting = true;
         self.engine_attached = false;
         self.snapshot["canRestartEngine"] = json!(false);
@@ -348,7 +535,7 @@ impl<'a> App<'a> {
                 self.engine_job = None;
                 self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
                 match event {
-                    EngineEvent::Probe(Ok((daemon, activity))) => {
+                    EngineEvent::Probe(Ok((daemon, activity, tunnel_ready))) => {
                         self.managed_daemon = Some(daemon);
                         self.engine_attached = true;
                         self.snapshot["daemonStatus"] = json!("connected");
@@ -373,6 +560,11 @@ impl<'a> App<'a> {
                             self.snapshot["engineUptimeSeconds"] =
                                 activity["uptimeSeconds"].clone();
                         }
+                        self.snapshot["tunnelStatus"] =
+                            json!(if tunnel_ready { "ready" } else { "unmanaged" });
+                        if self.state.page() == Page::Connection {
+                            self.render_connection_fields();
+                        }
                         if self.restart_queued {
                             self.begin_restart();
                         }
@@ -386,6 +578,8 @@ impl<'a> App<'a> {
                         self.restart_queued = false;
                         self.engine_attached = false;
                         self.snapshot["daemonStatus"] = json!("unverified");
+                        self.snapshot["tunnelStatus"] = json!("unmanaged");
+                        self.snapshot["canResolveApprovals"] = json!(false);
                         self.snapshot["canRestartEngine"] = json!(false);
                         self.clear_activity();
                     }
@@ -418,6 +612,8 @@ impl<'a> App<'a> {
                 self.restarting = false;
                 self.restart_queued = false;
                 self.engine_attached = false;
+                self.painted_approval = None;
+                self.snapshot["canResolveApprovals"] = json!(false);
                 self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
                 self.snapshot["daemonStatus"] = json!("unreachable");
                 self.snapshot["canRestartEngine"] = json!(false);
@@ -437,8 +633,13 @@ impl<'a> App<'a> {
 
     fn update(&mut self, frame: &Frame, input: Input) -> Effect {
         let effect = dispatch_input(&mut self.state, frame, input);
+        if self.state.page() != Page::Connection {
+            self.painted_approval = None;
+        }
         match effect {
             Effect::RestartEngine => {
+                self.painted_approval = None;
+                self.snapshot["canResolveApprovals"] = json!(false);
                 if self.restarting || self.restart_queued {
                     self.notice("Restart already in progress.");
                 } else if self.engine_attached {
@@ -453,11 +654,45 @@ impl<'a> App<'a> {
             Effect::StopTunnel => {
                 self.notice("External tunnel unchanged. Manage it at its source.")
             }
-            Effect::GenerateCode(id) => {
-                self.state.connection_finished(id, false);
+            Effect::RefreshConnection(id) => {
                 self.refresh_web();
+                if self.approval_index.is_none()
+                    && self
+                        .connection
+                        .as_ref()
+                        .is_some_and(|view| !view.pending().is_empty())
+                {
+                    self.approval_index = Some(0);
+                    self.render_connection_fields();
+                }
+                self.state
+                    .connection_finished(id, self.connection.is_some());
             }
-            // No existing native API to issue, reveal or copy a pairing code.
+            Effect::NextApproval => {
+                if let Some(view) = &self.connection {
+                    if !view.pending().is_empty() {
+                        self.approval_index = Some(
+                            self.approval_index
+                                .map_or(0, |index| (index + 1) % view.pending().len()),
+                        );
+                        self.render_connection_fields();
+                    }
+                }
+            }
+            Effect::CopyUrl(_id) => self.copy_web_url(),
+            Effect::ApproveConnection(id)
+                if frame.approval_actions_visible() && matches!(input, Input::Key('a' | 'A')) =>
+            {
+                self.approve_selected(id, true)
+            }
+            Effect::DenyConnection(id)
+                if frame.approval_actions_visible() && matches!(input, Input::Key('d' | 'D')) =>
+            {
+                self.approve_selected(id, false)
+            }
+            Effect::ApproveConnection(_) | Effect::DenyConnection(_) => {
+                self.notice("Exact authorization details must be visible before deciding.")
+            }
             _ => {}
         }
         effect
@@ -473,7 +708,21 @@ impl<'a> App<'a> {
         }
         self.snapshot["uptimeSeconds"] = json!(self.dashboard_started.elapsed().as_secs());
         let (width, height) = screen_size();
-        render(&self.state, &self.snapshot, width, height)
+        let frame = render(&self.state, &self.snapshot, width, height);
+        self.painted_approval = if frame.approval_actions_visible() {
+            self.state.connection_generation().and_then(|generation| {
+                self.approval_index.and_then(|index| {
+                    self.connection.as_ref().and_then(|view| {
+                        view.pending()
+                            .get(index)
+                            .map(|request| (request.id.clone(), generation))
+                    })
+                })
+            })
+        } else {
+            None
+        };
+        frame
     }
 }
 
@@ -507,7 +756,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
         if tick {
             // No polling unless the owner explicitly selected private Web
             // state and is currently looking at the connection panel.
-            if app.state.page() == Page::Connection && app.web_state.is_some() {
+            if app.state.page() == Page::Connection {
                 app.refresh_web();
             }
             next_tick = now + REFRESH;
@@ -547,6 +796,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
             if signals.exit_requested()? {
                 return Ok(());
             }
+            app.painted_approval = None;
             dirty = true;
         }
         let inputs = if fds[0].revents & libc::POLLIN != 0 {

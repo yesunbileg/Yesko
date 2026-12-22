@@ -1,12 +1,16 @@
 //! Application adapter for the native owner terminal.
 //! The local dashboard can request a verified owner-managed engine restart.
-//! It never starts an arbitrary service, runs a shell, or writes approval state.
+//! It never starts an arbitrary service or runs a shell; approval state changes only by explicit local owner selection.
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod connection;
 #[cfg(target_os = "linux")]
 mod lifecycle;
 #[cfg(target_os = "linux")]
 mod tty;
+#[cfg(target_os = "linux")]
+mod tunnel;
 
 #[cfg(target_os = "linux")]
 pub fn run(root: &Path, web_state: Option<&Path>) -> std::io::Result<()> {

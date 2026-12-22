@@ -366,6 +366,13 @@ impl WebFile {
         Ok(addr)
     }
 
+    fn resource_origin(&self) -> io::Result<String> {
+        crate::http_policy::HttpPolicy::new(&self.resource, &self.scope, true)
+            .map_err(invalid)?
+            .canonical_resource_origin(&self.resource)
+            .ok_or_else(|| invalid("invalid exact HTTPS resource"))
+    }
+
     fn validate_network(&self, socket: &Path) -> io::Result<SocketAddr> {
         let addr = self.loopback_address()?;
         // Full-filesystem Web is the existing owner-shell profile. Its typed
@@ -411,12 +418,69 @@ pub fn web_tunnel_route(path: &Path) -> io::Result<(SocketAddr, String)> {
             "tunnel config requires a fixed nonzero Web listen port",
         ));
     }
-    let policy =
-        crate::http_policy::HttpPolicy::new(&file.resource, &file.scope, true).map_err(invalid)?;
-    let origin = policy
-        .canonical_resource_origin(&file.resource)
-        .ok_or_else(|| invalid("invalid exact HTTPS resource"))?;
-    Ok((address, origin))
+    Ok((address, file.resource_origin()?))
+}
+
+/// Configuration and issuer binding seen by the native owner console.
+#[derive(Clone, Eq, PartialEq)]
+pub struct OwnerWebConfig {
+    pub listen: SocketAddr,
+    pub resource: String,
+    pub state_dir: PathBuf,
+    root: PathBuf,
+    scope: String,
+    clients: Vec<(String, String)>,
+    capabilities: Vec<String>,
+    state_identity: (u64, u64),
+}
+
+impl OwnerWebConfig {
+    /// Do not offer an approval for even one field outside the configured
+    /// resource, exact callback, canonical workspace and enabled tool set.
+    pub fn matches_request(&self, request: &remote_http::OwnerRequest) -> bool {
+        remote_http::valid_owner_request_id(&request.id)
+            && request.resource == self.resource
+            && request.scope == self.scope
+            && request.workspace == self.root
+            && request.capabilities == self.capabilities
+            && self.clients.iter().any(|(client, redirect)| {
+                request.client_id == *client && request.redirect_uri == *redirect
+            })
+    }
+}
+
+/// Read only validated native Web configuration and its nonsecret binding.
+/// Does not open credentials, take a consent lock, bind a socket, or contact a URL.
+pub fn owner_web_config(path: &Path) -> io::Result<OwnerWebConfig> {
+    verify_private_parent(path)?;
+    let mut file = WebFile::read(path)?;
+    let listen = file.loopback_address()?;
+    if listen.port() == 0 {
+        return Err(invalid(
+            "Owner Web connection requires a fixed nonzero listen port",
+        ));
+    }
+    file.resource_origin()?;
+    file.clients.sort();
+    file.capabilities.sort();
+    let state_identity = remote_http::verify_owner_issuer_binding(
+        &file.state_dir,
+        &file.root,
+        &file.resource,
+        &file.scope,
+        &file.clients,
+        &file.capabilities,
+    )?;
+    Ok(OwnerWebConfig {
+        listen,
+        resource: file.resource,
+        state_dir: file.state_dir,
+        root: file.root,
+        scope: file.scope,
+        clients: file.clients,
+        capabilities: file.capabilities,
+        state_identity,
+    })
 }
 
 pub struct Daemon {

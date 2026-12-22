@@ -269,7 +269,7 @@ class CandidateTests(unittest.TestCase):
         def state():
             try:
                 return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 return None
         limit = time.monotonic() + 1
         observed = state()

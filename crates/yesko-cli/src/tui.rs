@@ -1,6 +1,6 @@
 //! Dashboard input reducer: no terminal, network, clipboard, or secret data.
-//! A host must validate code expiration, ownership, and policy before executing
-//! copy/reveal effects. The generation ID prevents stale completions.
+//! A host must bind approvals to the exact displayed request. The generation
+//! ID guards stale async results and old mouse hit maps.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     #[default]
@@ -19,11 +19,11 @@ pub enum Effect {
     ExitDashboard,
     RestartEngine,
     StopTunnel,
-    GenerateCode(u64),
-    ToggleReveal(u64),
-    CopyCode(u64),
+    RefreshConnection(u64),
     CopyUrl(u64),
-    CopyBoth(u64),
+    NextApproval,
+    ApproveConnection(u64),
+    DenyConnection(u64),
 }
 
 #[derive(Debug, Default)]
@@ -102,7 +102,7 @@ impl State {
                 self.open(Page::Connection);
                 self.pending = true;
                 self.available = false;
-                return Effect::GenerateCode(id);
+                return Effect::RefreshConnection(id);
             }
             '?' | 'h' => return self.open(Page::Help),
             ' ' => return self.open(Page::Home),
@@ -117,23 +117,21 @@ impl State {
         }
         match key {
             'q' | '\u{1b}' => self.open(Page::Dashboard),
+            '\t' if self.page == Page::Connection => Effect::NextApproval,
             '\t' => {
                 self.page_offset = self.page_offset.saturating_add(1);
                 Effect::Redraw
             }
             '1' if self.page == Page::Home => self.open(Page::Remote),
             '4' if self.page == Page::Home => self.open(Page::Tools),
-            'v' if self.page == Page::Connection && self.available => {
-                Effect::ToggleReveal(self.generation)
-            }
-            'y' if self.page == Page::Connection && self.available => {
-                Effect::CopyCode(self.generation)
-            }
             'u' if self.page == Page::Connection && self.available => {
                 Effect::CopyUrl(self.generation)
             }
-            'b' if self.page == Page::Connection && self.available => {
-                Effect::CopyBoth(self.generation)
+            'a' if self.page == Page::Connection && self.available => {
+                Effect::ApproveConnection(self.generation)
+            }
+            'd' if self.page == Page::Connection && self.available => {
+                Effect::DenyConnection(self.generation)
             }
             _ => Effect::None,
         }

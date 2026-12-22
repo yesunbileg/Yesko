@@ -148,14 +148,16 @@ fn dashboard_and_overlay_keys_are_distinct() {
 #[test]
 fn connection_generation_and_copy_are_guarded() {
     let mut state = State::default();
-    let Effect::GenerateCode(id) = state.key('c') else {
+    let Effect::RefreshConnection(id) = state.key('c') else {
         panic!("expected generation")
     };
     assert_eq!(state.key('c'), Effect::None);
     assert_eq!(state.key('y'), Effect::None);
     state.connection_finished(id, true);
-    assert_eq!(state.key('v'), Effect::ToggleReveal(id));
-    assert_eq!(state.key('b'), Effect::CopyBoth(id));
+    assert_eq!(state.key('u'), Effect::CopyUrl(id));
+    assert_eq!(state.key('a'), Effect::ApproveConnection(id));
+    assert_eq!(state.key('d'), Effect::DenyConnection(id));
+    assert_eq!(state.key('v'), Effect::None);
     assert_eq!(state.key('\u{1b}'), Effect::Redraw);
     state.connection_finished(id, true); // stale callback must not restore a code
     assert_eq!(state.key('y'), Effect::None);
