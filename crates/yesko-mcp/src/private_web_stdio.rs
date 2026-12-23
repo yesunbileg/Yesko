@@ -3,21 +3,31 @@
 //! authenticated tunnel parent, not a client-supplied MCP field, admits the
 //! caller to these pipes. Run only in an owner-controlled private workspace.
 use crate::{
+    activity::Ledger,
     dispatch::Registry,
     read_capabilities::is_secret_path,
-    server::{build_private_web_registry, secure_web_tool_ids, serve_stdio_registry, ServerConfig},
+    server::{
+        build_isolated_web_registry, build_private_web_registry, secure_web_tool_ids,
+        serve_stdio_registry, web_tool_ids, ServerConfig,
+    },
 };
 use serde::Deserialize;
 use std::{
     collections::HashSet,
     env,
-    io::{self, Read},
-    os::unix::fs::MetadataExt,
+    fs::{self, OpenOptions},
+    io::{self, BufReader, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use yesko_auth::private_paths::{open_private_file, verify_private_parent};
 
+use yesko_exec::workspace_policy::WorkspacePolicy;
+
 const MAX_PROFILE: u64 = 64 * 1024;
+const ISOLATED_PROFILE: &str = "/etc/yesko-secure-worker/profile.json";
+const ISOLATED_POLICY: &str = "/etc/yesko-secure-worker/workspace-policy.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,11 +68,16 @@ impl Profile {
         }
         let parsed: Self =
             serde_json::from_slice(&data).map_err(|_| bad("invalid private Web profile"))?;
-        parsed.validate(path)?;
+        parsed.validate_for(path, secure_web_tool_ids())?;
         Ok(parsed)
     }
 
+    #[cfg(test)]
     fn validate(&self, path: &Path) -> io::Result<()> {
+        self.validate_for(path, secure_web_tool_ids())
+    }
+
+    fn validate_for(&self, path: &Path, catalog: &[&str]) -> io::Result<()> {
         let root = &self.root;
         if !exact_absolute(root)
             || root.canonicalize().ok().as_ref() != Some(root)
@@ -96,23 +111,23 @@ impl Profile {
 
         let mut ids = HashSet::new();
         if self.capabilities.is_empty()
-            || self.capabilities.len() > secure_web_tool_ids().len()
+            || self.capabilities.len() > catalog.len()
             || self
                 .capabilities
                 .iter()
-                .any(|id| !ids.insert(id) || !secure_web_tool_ids().contains(&id.as_str()))
+                .any(|id| !ids.insert(id) || !catalog.contains(&id.as_str()))
         {
-            return Err(bad(
-                "private Web requires unique enabled typed tools; programs, jobs and background search are unsupported",
-            ));
+            return Err(bad(if catalog == secure_web_tool_ids() {
+                "private Web requires unique enabled typed tools; programs, jobs and background search are unsupported"
+            } else {
+                "isolated Web requires unique explicitly enabled Web tools"
+            }));
         }
         Ok(())
     }
 
     fn registry(self) -> io::Result<Registry> {
-        let mut cfg = ServerConfig::new(self.root, self.state_dir.join("search"));
-        cfg.backup_dir = self.state_dir.join("backups");
-        cfg.job_dir = self.state_dir.join("jobs");
+        let cfg = self.server_config();
         let allowed = self
             .capabilities
             .iter()
@@ -120,6 +135,52 @@ impl Profile {
             .collect::<Vec<_>>();
         build_private_web_registry(cfg, &allowed).map_err(bad)
     }
+
+    fn server_config(&self) -> ServerConfig {
+        let mut cfg = ServerConfig::new(self.root.clone(), self.state_dir.join("search"));
+        cfg.backup_dir = self.state_dir.join("backups");
+        cfg.job_dir = self.state_dir.join("jobs");
+        cfg
+    }
+}
+
+// Fixed values are provisioned by root. No worker or supervisor can rewrite
+// the selected files or their ancestors, including between check and open.
+fn root_provisioned(path: &Path, worker_gid: u32) -> io::Result<Vec<u8>> {
+    if !exact_absolute(path) {
+        return Err(bad("invalid provisioned path"));
+    }
+    let parents: Vec<_> = path.ancestors().skip(1).collect();
+    for parent in parents.into_iter().rev() {
+        let meta = fs::symlink_metadata(parent)?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(bad(
+                "provisioned path ancestors must be immutable to the worker",
+            ));
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != 0
+        || meta.gid() != worker_gid
+        || meta.mode() & 0o7777 != 0o640
+        || meta.nlink() != 1
+        || meta.len() > MAX_PROFILE
+    {
+        return Err(bad(
+            "provisioned files require single-link root:worker-group 0640 mode",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROFILE {
+        return Err(bad("provisioned file is too large"));
+    }
+    Ok(bytes)
 }
 
 /// Reject direct launches that inherit known parent credential references.
@@ -151,6 +212,61 @@ fn check_launch_environment() -> io::Result<()> {
 pub fn serve_private_web_stdio(path: &Path) -> io::Result<()> {
     check_launch_environment()?;
     serve_stdio_registry(&Profile::read(path)?.registry()?)
+}
+
+/// Full private Web, exposed only by the separately authenticated socket.
+/// Shell tools retain desktop account authority. The tunnel key belongs to
+/// a different account and isn't in the worker or subprocess environment.
+pub fn serve_isolated_web_socket(path: &Path, supervisor_uid: u32) -> io::Result<()> {
+    check_launch_environment()?;
+    if path.as_os_str() != ISOLATED_PROFILE || unsafe { libc::geteuid() } == 0 {
+        return Err(bad(
+            "isolated worker requires its fixed provisioned profile and a non-root owner",
+        ));
+    }
+    let worker_gid = unsafe { libc::getegid() };
+    let profile: Profile = serde_json::from_slice(&root_provisioned(path, worker_gid)?)
+        .map_err(|_| bad("invalid provisioned Web profile"))?;
+    profile.validate_for(path, web_tool_ids())?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or_else(|| bad("isolated worker requires the desktop home for its scope check"))?;
+    if home.starts_with(&profile.root) {
+        return Err(bad(
+            "isolated worker workspace must not contain the desktop home",
+        ));
+    }
+    let policy =
+        WorkspacePolicy::parse(&root_provisioned(Path::new(ISOLATED_POLICY), worker_gid)?)?;
+    if policy.allowed_directories.iter().any(|dir| {
+        !exact_absolute(dir)
+            || !dir.starts_with(&profile.root)
+            || dir.canonicalize().ok().as_ref() != Some(dir)
+            || !dir.is_dir()
+            || is_secret_path(dir)
+    }) {
+        return Err(bad(
+            "provisioned workspace policy must stay below the selected root",
+        ));
+    }
+    let ledger = Arc::new(Ledger::default());
+    let published = Mutex::new(false);
+    let mut cfg = profile.server_config();
+    cfg.shared_gate = Some(Arc::default());
+    cfg.isolated_policy = Some(Arc::new(policy));
+    cfg.activity = Some(ledger.clone());
+    crate::secure_tunnel_socket::serve_owner_socket(supervisor_uid, move |mut socket| {
+        let allowed: Vec<_> = profile.capabilities.iter().map(String::as_str).collect();
+        let registry = build_isolated_web_registry(cfg.clone(), &allowed).map_err(bad)?;
+        if let Ok(mut published) = published.lock() {
+            if !*published && crate::secure_activity::publish(&profile.state_dir, &ledger).is_ok() {
+                *published = true;
+            }
+        }
+        let input = BufReader::new(socket.try_clone()?);
+        crate::dispatch::serve(input, &mut socket, &registry)
+    })
 }
 
 #[cfg(test)]

@@ -57,10 +57,22 @@ fn tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
 
 fn secure_tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
     if snapshot["secureTunnelServiceActive"] == true {
-        ("SECURE SVC ACTIVE", Tone::Good)
+        if snapshot["secureTunnelMode"] == "isolated" {
+            ("SECURE SVCS ACTIVE", Tone::Good)
+        } else {
+            ("SECURE SVC ACTIVE", Tone::Good)
+        }
     } else {
         ("SECURE UNVERIFIED", Tone::Muted)
     }
+}
+
+fn secure_worker_activity(snapshot: &Value) -> Option<&Value> {
+    (snapshot["secureTunnelServiceActive"] == true
+        && snapshot["secureTunnelMode"] == "isolated"
+        && snapshot["secureTunnelWorkerActive"] == true
+        && snapshot["secureActivity"]["requests"].as_u64().is_some())
+    .then_some(&snapshot["secureActivity"])
 }
 
 fn tailscale_status(snapshot: &Value) -> (&'static str, Tone) {
@@ -466,7 +478,7 @@ fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines
         ]);
         return compact;
     }
-    vec![
+    let mut lines = vec![
         single("YESKO", Tone::Gold),
         single(field(snapshot, "host", "Waiting for device"), Tone::Pale),
         single(platform_label(snapshot), Tone::Muted),
@@ -478,9 +490,9 @@ fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines
         Line::new(),
         single(
             if wide {
-                "LOCAL ACTIVITY ONLY"
+                "LOCAL + TAILSCALE ACTIVITY"
             } else {
-                "LOCAL ACTIVITY"
+                "DAEMON ACTIVITY"
             },
             Tone::Muted,
         ),
@@ -492,7 +504,14 @@ fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines
             },
             Tone::Dim,
         ),
-    ]
+    ];
+    if let Some(activity) = secure_worker_activity(snapshot) {
+        lines.push(single(
+            format!("SECURE REQ {}", metric(activity, "requests")),
+            Tone::Muted,
+        ));
+    }
+    lines
 }
 
 fn pairs(snapshot: &Value, labels: &[(&str, &str); 2]) -> Line {
@@ -766,11 +785,11 @@ fn developer_tool_inventory() -> Vec<String> {
     let mut rows = vec![
         format!("Local MCP tools ({})", local.len()),
         local.join(" · "),
+        format!("Secure Tunnel tool catalog (max {})", web.len()),
         format!(
-            "Secure Tunnel tool catalog (max {})",
+            "ChatGPT: isolated worker, owner-configured subset. Same-owner canary max {}.",
             secure_web_tool_ids().len()
         ),
-        "ChatGPT: owner-configured subset; no process tools or background search.".into(),
         format!("Web MCP tool catalog ({})", web.len()),
         "Claude: Tailscale, configured tools and OAuth grant.".into(),
     ];
@@ -807,16 +826,43 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                 ),
                 "Web / ChatGPT: Secure MCP Tunnel (private stdio).".into(),
                 format!(
-                    "Up to {} supported tools; only the owner-enabled subset is exposed.",
+                    "Isolated: up to {} tools. Canary: up to {}. Only owner-enabled tools.",
+                    web_tool_ids().len(),
                     secure_web_tool_ids().len()
                 ),
-                if snapshot["secureTunnelServiceActive"] == true {
-                    "Local service running; ChatGPT access not tested.".into()
-                } else {
-                    "Local Secure Tunnel service not verified.".into()
-                },
-                "Web / Claude: Tailscale HTTPS with OAuth.".into(),
             ];
+            if snapshot["secureTunnelServiceActive"] == true
+                && snapshot["secureTunnelMode"] == "isolated"
+            {
+                let worker_active = snapshot["secureTunnelWorkerActive"] == true;
+                options.extend([
+                    if worker_active {
+                        "Isolated services active; private worker running.".into()
+                    } else {
+                        "Isolated services active; private worker idle (socket activation).".into()
+                    },
+                    "ChatGPT access not tested.".into(),
+                ]);
+                if let Some(activity) = secure_worker_activity(snapshot) {
+                    options.push(format!(
+                        "Private worker: requests {} | OK {} | attention {} | active {} | avg {}",
+                        metric(activity, "requests"),
+                        metric(activity, "succeeded"),
+                        attention(activity),
+                        metric(activity, "active"),
+                        average(activity)
+                    ));
+                } else if worker_active && snapshot["secureStatsConfigured"] != true {
+                    options.push("Private activity: provide --secure-state-dir to observe.".into());
+                } else {
+                    options.push("Private worker activity not observed.".into());
+                }
+            } else if snapshot["secureTunnelServiceActive"] == true {
+                options.push("Local service running; ChatGPT access not tested.".into());
+            } else {
+                options.push("Local Secure Tunnel service not verified.".into());
+            }
+            options.push("Web / Claude: Tailscale HTTPS with OAuth.".into());
             if snapshot["tunnelStatus"] == "ready" {
                 options.push(
                     "Funnel local route and OAuth challenge checked. Public reachability not tested."

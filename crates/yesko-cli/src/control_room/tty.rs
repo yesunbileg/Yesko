@@ -1,6 +1,6 @@
 use super::{
     connection::{self, Connection},
-    lifecycle::{self, ManagedDaemon, RestartError},
+    lifecycle::{self, ManagedDaemon, RestartError, SecureServices},
     tunnel,
 };
 use crate::{
@@ -29,6 +29,7 @@ const OUTPUT: libc::c_int = libc::STDOUT_FILENO;
 const ESCAPE_WAIT: Duration = Duration::from_millis(50);
 const REFRESH: Duration = Duration::from_secs(1);
 const ENGINE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const SECURE_SNAPSHOT_TTL: Duration = Duration::from_secs(8);
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h";
 const LEAVE: &[u8] = b"\x1b[0m\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
 
@@ -309,7 +310,7 @@ mod approval_input_tests {
     fn restart_clears_stale_tunnel_readiness_until_a_fresh_probe() {
         // Use a pending, in-process verification job: no service or socket
         // operation is needed to exercise dashboard state during a restart.
-        let mut app = App::new(Path::new("/"), None);
+        let mut app = App::new(Path::new("/"), None, None);
         app.engine_attached = true;
         app.snapshot["webListening"] = json!(true);
         app.snapshot["tunnelStatus"] = json!("ready");
@@ -331,18 +332,62 @@ mod approval_input_tests {
 
     #[test]
     fn secure_tunnel_probe_does_not_depend_on_local_and_replaces_old_state() {
-        use super::RestartError;
-        let mut app = App::new(Path::new("/"), None);
-        for active in [true, false] {
+        use super::{RestartError, SecureObservation, SecureServices};
+        let mut app = App::new(Path::new("/"), None, None);
+        for services in [
+            SecureServices::Canary,
+            SecureServices::Isolated { worker_pid: None },
+            SecureServices::Unverified,
+        ] {
             let (tx, rx) = mpsc::channel();
             app.engine_job = Some(rx);
-            tx.send(EngineEvent::Probe(Err(RestartError::NotReady), active))
-                .unwrap();
+            tx.send(EngineEvent::Probe(
+                Err(RestartError::NotReady),
+                SecureObservation {
+                    services,
+                    activity: None,
+                },
+            ))
+            .unwrap();
             assert!(app.poll_engine());
             assert_eq!(app.snapshot["daemonStatus"], "unverified");
             assert_eq!(app.snapshot["tunnelStatus"], "unmanaged");
-            assert_eq!(app.snapshot["secureTunnelServiceActive"], active);
+            assert_eq!(
+                app.snapshot["secureTunnelServiceActive"],
+                services != SecureServices::Unverified
+            );
+            assert!(app.snapshot["secureActivity"].is_null());
         }
+    }
+
+    #[test]
+    fn secure_activity_is_numeric_current_worker_data_only() {
+        use super::{SecureObservation, SecureServices, SECURE_SNAPSHOT_TTL};
+        use std::time::{Duration, Instant};
+        let mut app = App::new(Path::new("/"), None, None);
+        let stats = json!({"requests": 8, "succeeded": 7, "failed": 0, "blocked": 1,
+            "interrupted": 0, "active": 0, "averageDurationMs": 19, "private": "must-not-copy"});
+        let active = SecureServices::Isolated {
+            worker_pid: Some(101),
+        };
+        app.apply_secure_observation(SecureObservation {
+            services: active,
+            activity: Some((stats.clone(), Instant::now())),
+        });
+        assert_eq!(app.snapshot["secureActivity"]["requests"], 8);
+        assert!(app.snapshot["secureActivity"]["private"].is_null());
+        assert!(app.snapshot["requests"].is_null());
+        let stale = Instant::now() - SECURE_SNAPSHOT_TTL - Duration::from_secs(1);
+        app.apply_secure_observation(SecureObservation {
+            services: active,
+            activity: Some((stats.clone(), stale)),
+        });
+        assert!(app.snapshot["secureActivity"].is_null());
+        app.apply_secure_observation(SecureObservation {
+            services: SecureServices::Isolated { worker_pid: None },
+            activity: Some((stats, Instant::now())),
+        });
+        assert!(app.snapshot["secureActivity"].is_null());
     }
 
     #[test]
@@ -401,10 +446,35 @@ mod approval_input_tests {
     }
 }
 
+#[derive(Default)]
+struct SecureObservation {
+    services: SecureServices,
+    activity: Option<(Value, Instant)>,
+}
+
+fn secure_activity_fields(input: &Value) -> Option<Value> {
+    let mut fields = serde_json::Map::new();
+    for key in [
+        "requests",
+        "succeeded",
+        "failed",
+        "blocked",
+        "interrupted",
+        "active",
+    ] {
+        fields.insert(key.into(), json!(input[key].as_u64()?));
+    }
+    fields.insert(
+        "averageDurationMs".into(),
+        json!(input["averageDurationMs"].as_u64()),
+    );
+    Some(Value::Object(fields))
+}
+
 enum EngineEvent {
     Probe(
         Result<(ManagedDaemon, Option<Value>, bool), RestartError>,
-        bool,
+        SecureObservation,
     ),
     Restart(Result<(), RestartError>),
 }
@@ -425,6 +495,8 @@ struct App<'a> {
     snapshot: Value,
     state: State,
     web_state: Option<&'a Path>,
+    secure_state: Option<&'a Path>,
+    secure_activity_observed: Option<Instant>,
     connection: Option<Connection>,
     approval_index: Option<usize>,
     painted_approval: Option<(String, u64)>,
@@ -446,7 +518,7 @@ struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    fn new(root: &Path, web_state: Option<&'a Path>) -> Self {
+    fn new(root: &Path, web_state: Option<&'a Path>, secure_state: Option<&'a Path>) -> Self {
         Self {
             snapshot: json!({
                 "host": hostname(),
@@ -454,6 +526,7 @@ impl<'a> App<'a> {
                 "workspace": root.to_string_lossy(),
                 "tunnelStatus": "unmanaged",
                 "secureTunnelServiceActive": false,
+                "secureStatsConfigured": secure_state.is_some(),
                 "daemonStatus": "unmanaged",
                 "canRestartEngine": false,
                 "canStopTunnel": false,
@@ -462,6 +535,8 @@ impl<'a> App<'a> {
             }),
             state: State::default(),
             web_state,
+            secure_state,
+            secure_activity_observed: None,
             connection: None,
             approval_index: None,
             painted_approval: None,
@@ -757,6 +832,34 @@ impl<'a> App<'a> {
         }
     }
 
+    fn apply_secure_observation(&mut self, secure: SecureObservation) {
+        self.snapshot["secureTunnelServiceActive"] =
+            json!(secure.services != SecureServices::Unverified);
+        self.snapshot["secureTunnelMode"] = match secure.services {
+            SecureServices::Unverified => Value::Null,
+            SecureServices::Canary => json!("canary"),
+            SecureServices::Isolated { .. } => json!("isolated"),
+        };
+        let worker_active = matches!(
+            secure.services,
+            SecureServices::Isolated {
+                worker_pid: Some(_)
+            }
+        );
+        self.snapshot["secureTunnelWorkerActive"] = json!(worker_active);
+        if let Some((activity, observed)) = secure
+            .activity
+            .filter(|(_, timestamp)| worker_active && timestamp.elapsed() <= SECURE_SNAPSHOT_TTL)
+        {
+            self.snapshot["secureActivity"] =
+                secure_activity_fields(&activity).unwrap_or(Value::Null);
+            self.secure_activity_observed = Some(observed);
+        } else {
+            self.snapshot["secureActivity"] = Value::Null;
+            self.secure_activity_observed = None;
+        }
+    }
+
     fn start_probe(&mut self) {
         if self.engine_job.is_some() {
             return;
@@ -764,8 +867,20 @@ impl<'a> App<'a> {
         self.probe_epoch = self.probe_epoch.saturating_add(1);
         let (tx, rx) = mpsc::channel();
         self.engine_job = Some(rx);
+        let secure_state = self.secure_state.map(Path::to_path_buf);
         std::thread::spawn(move || {
-            let secure_active = lifecycle::secure_tunnel_service_running();
+            let services = lifecycle::observe_secure_services();
+            let activity = match (services, secure_state.as_deref()) {
+                (
+                    SecureServices::Isolated {
+                        worker_pid: Some(pid),
+                    },
+                    Some(state),
+                ) => yesko_mcp::daemon::secure_activity_snapshot(state, pid)
+                    .ok()
+                    .map(|value| (value, Instant::now())),
+                _ => None,
+            };
             let probe = lifecycle::probe_managed().map(|daemon| {
                 let activity = yesko_mcp::daemon::default_socket()
                     .and_then(|socket| yesko_mcp::daemon::activity_snapshot(&socket, daemon.pid))
@@ -776,7 +891,10 @@ impl<'a> App<'a> {
                         .is_some_and(|view| tunnel::funnel_matches(view.resource(), view.listen()));
                 (daemon, activity, tunnel_ready)
             });
-            let _ = tx.send(EngineEvent::Probe(probe, secure_active));
+            let _ = tx.send(EngineEvent::Probe(
+                probe,
+                SecureObservation { services, activity },
+            ));
         });
     }
 
@@ -826,8 +944,8 @@ impl<'a> App<'a> {
                     self.next_probe = Instant::now();
                 }
                 match event {
-                    EngineEvent::Probe(Ok((daemon, activity, tunnel_ready)), secure_active) => {
-                        self.snapshot["secureTunnelServiceActive"] = json!(secure_active);
+                    EngineEvent::Probe(Ok((daemon, activity, tunnel_ready)), secure) => {
+                        self.apply_secure_observation(secure);
                         if self
                             .managed_daemon
                             .as_ref()
@@ -868,8 +986,8 @@ impl<'a> App<'a> {
                             self.begin_restart();
                         }
                     }
-                    EngineEvent::Probe(Err(_), secure_active) => {
-                        self.snapshot["secureTunnelServiceActive"] = json!(secure_active);
+                    EngineEvent::Probe(Err(_), secure) => {
+                        self.apply_secure_observation(secure);
                         self.clear_pairing_context();
                         self.managed_daemon = None;
                         self.restart_selected = None;
@@ -923,7 +1041,7 @@ impl<'a> App<'a> {
                 self.snapshot["canResolveApprovals"] = json!(false);
                 self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
                 self.snapshot["daemonStatus"] = json!("unreachable");
-                self.snapshot["secureTunnelServiceActive"] = json!(false);
+                self.apply_secure_observation(SecureObservation::default());
                 self.snapshot["canRestartEngine"] = json!(false);
                 self.clear_activity();
                 self.notice("Managed engine status unavailable.");
@@ -1063,6 +1181,13 @@ impl<'a> App<'a> {
             self.snapshot["notice"] = Value::Null;
         }
         self.snapshot["uptimeSeconds"] = json!(self.dashboard_started.elapsed().as_secs());
+        if self
+            .secure_activity_observed
+            .is_some_and(|observed| observed.elapsed() > SECURE_SNAPSHOT_TTL)
+        {
+            self.snapshot["secureActivity"] = Value::Null;
+            self.secure_activity_observed = None;
+        }
         let expiry = self
             .pairing
             .as_ref()
@@ -1143,7 +1268,11 @@ fn pairing_expiry(expires_at: u64) -> Option<u64> {
     (1..=600).contains(&remaining).then_some(remaining)
 }
 
-pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
+pub(super) fn run(
+    root: &Path,
+    web_state: Option<&Path>,
+    secure_state: Option<&Path>,
+) -> io::Result<()> {
     let stdout = io::stdout();
     if !io::stdin().is_terminal() || !stdout.is_terminal() {
         return Err(io::Error::other(
@@ -1162,7 +1291,7 @@ pub(super) fn run(root: &Path, web_state: Option<&Path>) -> io::Result<()> {
     let mut next_tick = started + REFRESH;
     let mut escape_at: Option<Instant> = None;
     let mut decoder = Decoder::default();
-    let mut app = App::new(root, web_state);
+    let mut app = App::new(root, web_state, secure_state);
     let mut frame = Frame::default();
     let mut dirty = true;
 

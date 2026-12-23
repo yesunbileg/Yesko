@@ -19,6 +19,7 @@ use crate::{
 };
 use yesko_auth::session::Capability;
 use yesko_exec::jobs::native_runtime::Runtime;
+use yesko_exec::workspace_policy::WorkspacePolicy;
 
 /// Default Local desktop inventory; an opted-in daemon may advertise more.
 pub fn local_tool_ids() -> &'static [&'static str] {
@@ -72,6 +73,7 @@ pub struct ServerConfig {
     pub(crate) local_root: Option<Arc<RootIdentity>>,
     pub(crate) shared_gate: Option<Arc<Gate>>,
     pub(crate) activity: Option<Arc<Ledger>>,
+    pub(crate) isolated_policy: Option<Arc<WorkspacePolicy>>,
     #[cfg(feature = "native-clipboard")]
     pub(crate) local_clipboard: Option<Arc<crate::desktop_clipboard::LocalClipboard>>,
 }
@@ -97,6 +99,7 @@ impl ServerConfig {
             local_root: None,
             shared_gate: None,
             activity: None,
+            isolated_policy: None,
             #[cfg(feature = "native-clipboard")]
             local_clipboard: None,
         }
@@ -136,7 +139,7 @@ pub fn admit_mcp_root(root: &Path) -> Result<PathBuf, &'static str> {
 }
 
 pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
-    build_web_registry_for(cfg, None)
+    build_web_registry_for(cfg, WebIngress::PublicOAuth)
 }
 
 /// Owner-local stdio: the same Web handlers, but an independent narrowed grant
@@ -148,12 +151,46 @@ pub(crate) fn build_private_web_registry(
     if allowed.is_empty() || allowed.iter().any(|id| !secure_web_tool_ids().contains(id)) {
         return Err("invalid private Web capability");
     }
-    build_web_registry_for(cfg, Some(allowed))
+    build_web_registry_for(cfg, WebIngress::PrivateStdio(allowed))
+}
+
+/// The full catalog is reserved for the verified cross-UID socket worker.
+/// The caller verifies systemd activation and peer credentials before serving.
+pub(crate) fn build_isolated_web_registry(
+    cfg: ServerConfig,
+    allowed: &[&str],
+) -> Result<Registry, &'static str> {
+    let Some(policy) = cfg.isolated_policy.as_ref() else {
+        return Err("isolated Web requires a verified workspace policy");
+    };
+    if policy.allowed_directories.is_empty()
+        || policy.allowed_directories.iter().any(|dir| {
+            !dir.starts_with(&cfg.root)
+                || !dir.is_dir()
+                || dir.canonicalize().ok().as_ref() != Some(dir)
+        })
+    {
+        return Err("invalid isolated Web workspace policy");
+    }
+    let unique: std::collections::HashSet<_> = allowed.iter().copied().collect();
+    if allowed.is_empty()
+        || unique.len() != allowed.len()
+        || allowed.iter().any(|id| !web_tool_ids().contains(id))
+    {
+        return Err("invalid isolated Web capability");
+    }
+    build_web_registry_for(cfg, WebIngress::IsolatedSocket(allowed))
+}
+
+enum WebIngress<'a> {
+    PublicOAuth,
+    PrivateStdio(&'a [&'a str]),
+    IsolatedSocket(&'a [&'a str]),
 }
 
 fn build_web_registry_for(
     cfg: ServerConfig,
-    private: Option<&[&str]>,
+    ingress: WebIngress<'_>,
 ) -> Result<Registry, &'static str> {
     if !cfg.root.is_absolute()
         || !cfg.root.is_dir()
@@ -162,14 +199,23 @@ fn build_web_registry_for(
         return Err("Web root must be an existing canonical absolute directory");
     }
     let root = cfg.root.clone();
-    let session = match private {
-        Some(allowed) => SessionBinding::private_web_stdio(&root, allowed)?,
-        None => SessionBinding::local(&root, &WEB_TOOL_IDS)?,
+    let (session, private, confined_search) = match ingress {
+        WebIngress::PublicOAuth => (SessionBinding::local(&root, &WEB_TOOL_IDS)?, None, false),
+        WebIngress::PrivateStdio(allowed) => (
+            SessionBinding::private_web_stdio(&root, allowed)?,
+            Some(allowed),
+            false,
+        ),
+        WebIngress::IsolatedSocket(allowed) => (
+            SessionBinding::isolated_web_socket(&root, allowed)?,
+            Some(allowed),
+            true,
+        ),
     };
     let mut reg =
         Registry::with_shared_gate(cfg.shared_gate.clone()).with_activity(cfg.activity.clone());
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
-    if private.is_none() {
+    if private.is_none() || confined_search {
         command_tools::register(&mut reg, &root, &cfg)?;
     }
     let backups = BackupStore::new(cfg.backup_dir, root.clone(), cfg.state_dir.clone());
@@ -181,6 +227,10 @@ fn build_web_registry_for(
         cfg.state_dir,
         cfg.search_worker,
         false,
+        confined_search
+            .then_some(cfg.isolated_policy.as_ref())
+            .flatten()
+            .map(|policy| Arc::new(policy.allowed_directories.clone())),
         || Ok(()),
     )?;
     if let Some(allowed) = private {
@@ -279,6 +329,72 @@ mod tests {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"},\"capabilities\":{}}}\n",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n"
     );
+
+    #[test]
+    fn isolated_registry_full_wire_parity_requires_an_explicit_pinned_policy() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("proof.txt"), "synthetic scope marker").unwrap();
+        let cfg = ServerConfig::new(&root, tmp.path().join("search"));
+        assert!(build_isolated_web_registry(cfg.clone(), web_tool_ids()).is_err());
+        let public = build_web_registry(cfg.clone()).unwrap();
+        let mut cfg = cfg;
+        cfg.isolated_policy = Some(Arc::new(WorkspacePolicy {
+            allowed_directories: vec![root.clone()],
+            blocked_commands: vec!["yesko-blocked-fixture".into()],
+        }));
+        let full = build_isolated_web_registry(cfg.clone(), web_tool_ids()).unwrap();
+        let contract = |registry: &Registry| {
+            registry
+                .descriptors()
+                .into_iter()
+                .map(|tool| json!([tool["name"], tool["inputSchema"], tool["annotations"]]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(contract(&full), contract(&public));
+        assert_eq!(full.descriptors().len(), 24);
+        assert!(build_isolated_web_registry(cfg.clone(), &["desktop_snapshot"]).is_err());
+        assert!(build_isolated_web_registry(cfg, &["list_files", "list_files"]).is_err());
+        let request = [
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                "name":"list_files","arguments":{"path":"."}
+            }}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+                "name":"run_command","arguments":{"cwd":".","command":"/usr/bin/printf","args":["isolated proof"],"timeoutMs":1000}
+            }}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+                "name":"run_command","arguments":{"cwd":".","command":"yesko-blocked-fixture","args":[],"timeoutMs":1000}
+            }}),
+        ];
+        let wire = format!(
+            "{INIT}{}\n",
+            request
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let mut out = Vec::new();
+        serve(Cursor::new(wire), &mut out, &full).unwrap();
+        let frames = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let reply = |id| frames.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(reply(2)["result"]["tools"].as_array().unwrap().len(), 24);
+        assert!(reply(3).to_string().contains("proof.txt"));
+        assert!(
+            reply(4).to_string().contains("isolated proof"),
+            "{}",
+            reply(4)
+        );
+        assert_ne!(reply(4)["result"]["isError"], true);
+        assert!(reply(5)["error"].is_object() || reply(5)["result"]["isError"] == true);
+    }
 
     #[test]
     fn registry_builds_and_lists_tools() {

@@ -475,3 +475,107 @@ fn worker_records_the_actual_exit_at_or_beyond_the_output_cap() {
         assert_eq!(result.exit_code.as_deref(), Some(expected));
     }
 }
+
+/// This launches the shipped native search worker; no ripgrep is installed or
+/// consulted for these private workspace fixtures.
+#[test]
+fn confined_worker_lifecycle_keeps_only_scoped_typed_records() {
+    use std::os::unix::fs::symlink;
+    let t = Temp::new();
+    let root = t.0.join("data");
+    let narrow = root.join("allowed");
+    fs::create_dir_all(&narrow).unwrap();
+    fs::write(narrow.join("visible.txt"), "Marker one\nmarker two\n").unwrap();
+    fs::write(narrow.join(".env"), "marker reserved fixture\n").unwrap();
+    fs::write(
+        root.join("not-granted.txt"),
+        "marker outside allowed dirs\n",
+    )
+    .unwrap();
+    let outside = t.0.join("outside.txt");
+    fs::write(&outside, "marker outside root\n").unwrap();
+    symlink(&outside, narrow.join("alias.txt")).unwrap();
+    fs::hard_link(&outside, narrow.join("shared-inode.txt")).unwrap();
+
+    let state = t.0.join("private-search-state");
+    let worker = PathBuf::from(env!("CARGO_BIN_EXE_yesko-search-worker"));
+    let store = SearchStore::new(
+        &root,
+        vec![narrow.clone()],
+        &state,
+        worker.clone(),
+        t.0.join("not-an-rg-executable"),
+    )
+    .unwrap()
+    .with_confined_workspace()
+    .unwrap();
+    let mut q = request(&t, "marker");
+    assert!(
+        store.search_start(q.clone()).is_err(),
+        "fixed directories narrow the root"
+    );
+    q.directory = narrow.clone();
+    q.file_glob = Some("!*.txt".into());
+    assert!(
+        store.search_start(q.clone()).is_err(),
+        "unsupported globs fail closed"
+    );
+    assert!(
+        !state.exists(),
+        "invalid requests must not create search state"
+    );
+
+    q.file_glob = Some("**/*.txt".into());
+    let started = store.search_start(q.clone()).unwrap();
+    let result = wait(&store, &started.id);
+    assert_eq!(result.exit_code.as_deref(), Some("0"));
+    assert_eq!(result.total_so_far, 2);
+    assert_eq!(result.results[0]["text"], "Marker one");
+    assert_eq!(result.results[1]["line"], 2);
+    let raw_log = fs::read_to_string(state.join(format!("{}.log", started.id))).unwrap();
+    assert_eq!(raw_log.lines().count(), 2);
+    assert!(!raw_log.contains(".env"));
+    assert!(!raw_log.contains("outside"));
+    assert!(!raw_log.contains("alias"));
+    assert!(!raw_log.contains("shared-inode"));
+    assert_eq!(
+        store.search_results(&started.id, 0, 1).unwrap().next_offset,
+        Some(1)
+    );
+    assert_eq!(
+        store
+            .search_results(&started.id, 1, 1)
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+    assert!(store.search_stop(&started.id).unwrap().stopped);
+    let inventory = store.list_searches(10, 0).unwrap();
+    assert_eq!(inventory.searches.len(), 1);
+    assert_eq!(inventory.searches[0].result_count, Some(2));
+    assert_eq!(inventory.searches[0].state, State::Succeeded);
+
+    let public = SearchStore::new(
+        &root,
+        vec![root.clone()],
+        &state,
+        worker,
+        t.0.join("not-an-rg-executable"),
+    )
+    .unwrap();
+    assert!(
+        public.search_results(&started.id, 0, 20).is_err(),
+        "a public search store cannot read private worker logs"
+    );
+    let fake_legacy = "yesko-s-0000000000000004";
+    let meta = serde_json::json!({
+        "id": fake_legacy, "kind":"search","searchType":"content",
+        "directory":narrow, "created_at":0
+    });
+    fs::write(state.join(format!("{fake_legacy}.json")), meta.to_string()).unwrap();
+    assert!(
+        store.search_results(fake_legacy, 0, 10).is_err(),
+        "a private search store cannot return legacy ripgrep logs"
+    );
+}

@@ -18,6 +18,66 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod confined;
+
+/// Shared protected-path classification for typed and confined search tools.
+/// Use it before opening anything, independently of user-supplied patterns.
+pub fn is_sensitive_workspace_path(path: &Path) -> bool {
+    // Sensitive names are denied in workspace tools, including listings.
+    if crate::workspace_policy::is_private_web_state(path) {
+        return true;
+    }
+    let mut previous = String::new();
+    let mut previous2 = String::new();
+    for component in path.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            return true;
+        };
+        let name = name.to_ascii_lowercase();
+        let denied = matches!(
+            name.as_str(),
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".git"
+                | ".password-store"
+                | ".netrc"
+                | ".pgpass"
+                | ".npmrc"
+                | ".pypirc"
+                | ".env"
+                | ".envrc"
+                | "auth.json"
+                | "oauth-state.json"
+                | "token.txt"
+                | "id_rsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | ".bash_history"
+                | ".zsh_history"
+                | ".python_history"
+        ) || name.starts_with(".env.")
+            || (name.starts_with("id_") && !name.ends_with(".pub"))
+            || name.ends_with("_history")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.ends_with(".p12")
+            || name.ends_with(".pfx")
+            || name.ends_with(".kdbx")
+            || name.contains("secret")
+            || name.contains("credentials")
+            || (previous == ".config" && name == "gh")
+            || (previous2 == ".local" && previous == "share" && name == "keyrings");
+        if denied {
+            return true;
+        }
+        previous2 = std::mem::replace(&mut previous, name);
+    }
+    false
+}
+
 pub const LOG_CAP: usize = 4 * 1024 * 1024;
 const META_CAP: usize = 16 * 1024;
 const PAGE_CAP: usize = 2 * LOG_CAP;
@@ -428,6 +488,7 @@ pub struct SearchStore {
     worker: PathBuf,
     rg: PathBuf,
     policy_file: Option<PathBuf>,
+    confined: bool,
 }
 
 fn ensure_state(state: &Path) -> io::Result<()> {
@@ -493,6 +554,7 @@ impl SearchStore {
             worker,
             rg,
             policy_file: None,
+            confined: false,
         })
     }
 
@@ -501,7 +563,43 @@ impl SearchStore {
         self
     }
 
+    /// Opt in to the built-in search worker with this store's immutable scope
+    /// and allowed directories. Does not use rg or read mutable policy state.
+    pub fn with_confined_workspace(mut self) -> io::Result<Self> {
+        if self.state.starts_with(&self.root)
+            || self.root.starts_with(&self.state)
+            || self
+                .state
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || self.allowed.iter().any(|path| {
+                !path.starts_with(&self.root)
+                    || path.canonicalize().ok().as_deref() != Some(path)
+                    || !path.is_dir()
+                    || is_sensitive_workspace_path(path)
+            })
+        {
+            return Err(rejected(
+                "Invalid or overlapping private search workspace policy",
+            ));
+        }
+        confined::Scope::pin(&self.root)?.admit(&self.root)?;
+        self.confined = true;
+        Ok(self)
+    }
+
+    fn record_kind(&self) -> &'static str {
+        if self.confined {
+            confined::KIND
+        } else {
+            "search"
+        }
+    }
+
     fn allowed_directories(&self) -> io::Result<Cow<'_, [PathBuf]>> {
+        if self.confined {
+            return Ok(Cow::Borrowed(&self.allowed));
+        }
         let default = self.state.join("security-policy.json");
         let path = self.policy_file.as_deref().unwrap_or(&default);
         match crate::workspace_policy::WorkspacePolicy::read(path) {
@@ -521,6 +619,7 @@ impl SearchStore {
     fn scoped(&self, p: &Path, allowed: &[PathBuf]) -> bool {
         if !p.starts_with(&self.root)
             || crate::workspace_policy::is_private_web_state(p)
+            || (self.confined && is_sensitive_workspace_path(p))
             || !allowed.iter().any(|a| p.starts_with(a))
             || p.components().any(|c| c == std::path::Component::ParentDir)
         {
@@ -556,7 +655,7 @@ impl SearchStore {
             }
         })?;
         if m.id != id
-            || m.kind != "search"
+            || m.kind != self.record_kind()
             || !m.created_at.is_finite()
             || !self.scoped(&m.directory, &self.allowed_directories()?)
         {
@@ -585,7 +684,7 @@ impl SearchStore {
             }
             if let Ok(m) = load_json::<Meta>(&self.file(id, "json")) {
                 if m.id == id
-                    && m.kind == "search"
+                    && m.kind == self.record_kind()
                     && m.created_at.is_finite()
                     && inventory.is_none_or(|allowed| self.scoped(&m.directory, allowed))
                 {
@@ -604,7 +703,7 @@ impl SearchStore {
             if (1..=3).contains(&code.len()) && code.iter().all(u8::is_ascii_digit) {
                 return match code {
                     b"0" | b"1" => State::Succeeded,
-                    b"141" if capped => State::Truncated,
+                    b"141" if capped || self.confined => State::Truncated,
                     _ => State::Failed,
                 };
             }
@@ -633,7 +732,23 @@ impl SearchStore {
             }
             q.directory = self.root.join(q.directory);
         }
-        q.directory = q.directory.canonicalize()?;
+        let private_scope = if self.confined {
+            // Disallow lexical traversal and path aliases before canonicalizing.
+            // Normalize only harmless dot components (e.g. workspace/.).
+            if q.directory
+                .components()
+                .any(|p| p == std::path::Component::ParentDir)
+            {
+                return Err(rejected("Parent traversal prohibited"));
+            }
+            q.directory = q.directory.components().collect();
+            let scope = confined::Scope::pin(&self.root)?;
+            scope.admit(&q.directory)?;
+            Some(scope)
+        } else {
+            q.directory = q.directory.canonicalize()?;
+            None
+        };
         if !q.directory.starts_with(&self.root)
             || crate::workspace_policy::is_private_web_state(&q.directory)
         {
@@ -655,7 +770,9 @@ impl SearchStore {
         {
             return Err(rejected("Invalid file glob"));
         }
-        if !fs::metadata(&self.rg)
+        if self.confined {
+            confined::validate_matcher(&q)?;
+        } else if !fs::metadata(&self.rg)
             .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
         {
             return Err(rejected(
@@ -681,21 +798,31 @@ impl SearchStore {
             return Err(rejected("Search limit reached"));
         }
         let id = format!("yesko-s-{}", hex_id()?);
-        let payload = serde_json::to_vec(&q).map_err(other)?;
+        let directory = q.directory.clone();
+        let search_type = q.search_type;
+        let payload = match private_scope {
+            Some(scope) => serde_json::to_vec(&confined::Request { scope, query: q }),
+            None => serde_json::to_vec(&q),
+        }
+        .map_err(other)?;
         if payload.len() > META_CAP {
             return Err(invalid("Search request too large"));
         }
         let mut m = Meta {
             id: id.clone(),
-            kind: "search".into(),
-            directory: q.directory,
-            search_type: q.search_type,
+            kind: self.record_kind().into(),
+            directory,
+            search_type,
             created_at: now(),
             process_identity: Value::Null,
         };
         create_private(&self.file(&id, "log"))?;
         save_json(&self.file(&id, "json"), &m)?;
-        let mut child = Command::new(&self.worker)
+        let mut launcher = Command::new(&self.worker);
+        if self.confined {
+            launcher.env_clear();
+        }
+        let mut child = launcher
             .arg(&self.state)
             .arg(&id)
             .arg(&self.rg)
@@ -729,8 +856,15 @@ impl SearchStore {
         let (log, size) = open_regular(&self.file(id, "log"))?;
         let mut data = Vec::new();
         log.take(LOG_CAP as u64).read_to_end(&mut data)?;
-        let (total, records) = match_page(m.search_type, &data, offset, limit);
+        let (total, records) = if self.confined {
+            confined::page(m.search_type, &m.directory, &data, offset, limit)
+        } else {
+            match_page(m.search_type, &data, offset, limit)
+        };
         let next = (offset + limit < total).then_some(offset + limit);
+        let output_truncated = size >= LOG_CAP as u64
+            || data.len() == LOG_CAP
+            || (self.confined && exit_code.as_deref() == Some("141"));
         Ok(Results {
             id: id.into(),
             running,
@@ -738,7 +872,7 @@ impl SearchStore {
             total_so_far: total,
             next_offset: next,
             has_more: next.is_some() || running,
-            output_truncated: size >= LOG_CAP as u64 || data.len() == LOG_CAP,
+            output_truncated,
             results: records,
             exit_code,
         })
@@ -806,7 +940,11 @@ impl SearchStore {
                 if log.take(to_read as u64).read_to_end(&mut data).is_ok() {
                     remaining -= data.len();
                     capped = size >= LOG_CAP as u64;
-                    count = Some(captured_matches(m.search_type, &data));
+                    count = Some(if self.confined {
+                        confined::page(m.search_type, &m.directory, &data, 0, 0).0
+                    } else {
+                        captured_matches(m.search_type, &data)
+                    });
                 }
             }
             searches.push(InventoryItem {
@@ -846,7 +984,7 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
     let file = |suffix: &str| state.join(format!("{id}.{suffix}"));
     let result = (|| -> io::Result<i32> {
         let m: Meta = load_json(&file("json"))?;
-        if m.id != id || m.kind != "search" {
+        if m.id != id || !matches!(m.kind.as_str(), "search" | confined::KIND) {
             return Err(invalid("Invalid worker metadata"));
         }
         let mut payload = Vec::new();
@@ -856,7 +994,15 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
         if payload.len() > META_CAP {
             return Err(invalid("Search request too large"));
         }
-        let q: SearchRequest = serde_json::from_slice(&payload).map_err(other)?;
+        let (q, private_scope) = if m.kind == confined::KIND {
+            let request: confined::Request = serde_json::from_slice(&payload).map_err(other)?;
+            (request.query, Some(request.scope))
+        } else {
+            (
+                serde_json::from_slice::<SearchRequest>(&payload).map_err(other)?,
+                None,
+            )
+        };
         if q.directory != m.directory
             || q.search_type != m.search_type
             || q.directory.canonicalize()? != q.directory
@@ -874,6 +1020,11 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
         }
         if cancelled(&file("cancelled")) {
             return Ok(0);
+        }
+        if let Some(scope) = private_scope {
+            let code = confined::run(&scope, &q, &mut log, || cancelled(&file("cancelled")))?;
+            log.sync_all()?;
+            return Ok(code);
         }
         let mut child = match Command::new(rg)
             .args(args(&q))

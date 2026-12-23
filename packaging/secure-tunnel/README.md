@@ -119,20 +119,12 @@ two desktop tools. Seven command/process tools and four asynchronous
 search tools are deliberately not admitted. More tools cannot be enabled
 by adding them to the canary config.
 
-For full parity, first give the tunnel supervisor a dedicated OS identity
-that alone can access the control-plane credential. Its narrowly scoped
-stdio shim could connect to the owner tool worker through a Unix socket
-in a restricted directory. The worker must verify the peer UID with
-`SO_PEERCRED` and deny other peers; the configured directory permissions
-or ACL must allow only the intended identities. There must be no TCP
-listener and no inherited credential in the worker environment. Verify
-with synthetic credentials that neither owner tools nor their children can
-read the supervisor's key or process environment through a routed request,
-and that every tool follows the existing workspace/capability policy.
-Background search additionally needs the same protected-path enforcement
-as the typed file tools. This design still needs independent security
-review, owner-approved provisioning, and end-to-end validation. The
-packaging here does not create OS users or change any existing services.
+For the separately provisioned Linux deployment supporting up to 24 tools,
+see [Full Web tools over a private Secure MCP Tunnel](full-access.md). It
+uses a dedicated non-login tunnel UID and a root-owned, peer-checked Unix
+socket to a separate desktop-UID worker. Follow its operator review and
+validation gates. It does not change or automatically replace this typed
+canary setup.
 
 [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 · [Official client configuration](https://github.com/openai/tunnel-client/blob/master/docs/configuration.md)

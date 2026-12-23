@@ -40,6 +40,7 @@ pub fn web_allows_local_socket(workspace: &Path, socket: &Path) -> bool {
     !socket.starts_with(workspace)
 }
 
+#[derive(Debug)]
 pub struct WorkspacePolicy {
     pub allowed_directories: Vec<PathBuf>,
     pub blocked_commands: Vec<String>,
@@ -75,7 +76,12 @@ impl WorkspacePolicy {
         if bytes.len() as u64 > CAP {
             return Err(invalid());
         }
-        let policy: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        Self::parse(&bytes).map(Some)
+    }
+
+    pub fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid workspace policy");
+        let policy: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let allowed_directories = policy["allowedDirectories"]
             .as_array()
             .filter(|items| (1..=8).contains(&items.len()))
@@ -95,10 +101,10 @@ impl WorkspacePolicy {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        Ok(Some(Self {
+        Ok(Self {
             allowed_directories,
             blocked_commands,
-        }))
+        })
     }
 }
 

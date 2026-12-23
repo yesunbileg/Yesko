@@ -11,6 +11,8 @@ pub mod http_policy;
 pub(crate) mod modern_mcp;
 mod private_web_stdio;
 pub mod remote_http;
+mod secure_activity;
+pub mod secure_tunnel_socket;
 pub mod server;
 
 mod async_search;

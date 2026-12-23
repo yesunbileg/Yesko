@@ -18,7 +18,11 @@ fn tui_help_is_explicit_and_a_pipe_gets_no_terminal_control_bytes() {
     let help = Command::new(BIN).args(["tui", "--help"]).output().unwrap();
     assert!(help.status.success(), "{:?}", help);
     let help = String::from_utf8(help.stdout).unwrap();
-    assert!(help.contains("Yesko tui") && help.contains("--web-state-dir"));
+    assert!(
+        help.contains("Yesko tui")
+            && help.contains("--web-state-dir")
+            && help.contains("--secure-state-dir")
+    );
     let run = Command::new(BIN).arg("tui").output().unwrap();
     assert!(!run.status.success());
     assert!(run.stdout.is_empty());
@@ -209,9 +213,12 @@ fn actual_tui_handles_resize_modules_paste_copy_guard_and_clean_exit() {
     assert!(wide.contains("SECURE UNVERIFIED"), "{wide}");
     assert!(wide.contains("TAILSCALE UNVERIFIED"), "{wide}");
     tty.resize(80, 24);
-    tty.see("SESSION");
+    let compact = tty.see_frame("SESSION");
+    assert!(compact.contains("SECURE UNVERIFIED"), "{compact}");
+    assert!(compact.contains("TAILSCALE UNVERIFIED"), "{compact}");
     tty.resize(54, 15);
-    tty.see("RECENT ACTIVITY");
+    let narrow = tty.see_frame("RECENT ACTIVITY");
+    assert!(narrow.contains("SECURE UNVERIFIED"), "{narrow}");
     tty.send(b" ");
     tty.see("1 Remote Desktop");
     // A real 1 only opens Remote Desktop if the paste left us in Modules.

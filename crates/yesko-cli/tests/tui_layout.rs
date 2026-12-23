@@ -647,13 +647,51 @@ fn secure_service_and_tailscale_have_independent_local_statuses() {
 }
 
 #[test]
+fn isolated_secure_aggregates_are_separate_from_the_local_daemon_and_route_status() {
+    let active = json!({
+        "daemonStatus": "connected", "tunnelStatus": "ready",
+        "requests": 123, "succeeded": 121,
+        "secureTunnelServiceActive": true, "secureTunnelMode": "isolated",
+        "secureTunnelWorkerActive": true, "secureStatsConfigured": true,
+        "secureActivity": {"requests": 9, "succeeded": 8, "blocked": 1, "failed": 0,
+            "interrupted": 0, "active": 0, "averageDurationMs": 21,
+            "events": [{"arguments": "not-renderable"}]}
+    });
+    let dashboard = render(&State::default(), &active, 80, 24).rows.join("\n");
+    assert!(dashboard.contains("SECURE SVCS ACTIVE"), "{dashboard}");
+    assert!(dashboard.contains("TAILSCALE LOCAL OK"), "{dashboard}");
+    assert!(dashboard.contains("SECURE REQ 9"), "{dashboard}");
+    assert!(dashboard.lines().any(|line| {
+        line.split('│').nth(1).is_some_and(|panel| {
+            panel.split_whitespace().collect::<Vec<_>>() == ["REQUESTS", "123"]
+        })
+    }));
+    let mut state = State::default();
+    state.key(' ');
+    state.key('1');
+    let overlay = render(&state, &active, 132, 30).rows.join("\n");
+    assert!(overlay.contains("ChatGPT access not tested."), "{overlay}");
+    assert!(
+        overlay.contains("Private worker: requests 9 | OK 8 | attention 1 | active 0 | avg 21 ms"),
+        "{overlay}"
+    );
+    assert!(!overlay.contains("not-renderable"), "{overlay}");
+
+    let mut idle = active.clone();
+    idle["secureTunnelWorkerActive"] = json!(false);
+    let overlay = render(&state, &idle, 132, 30).rows.join("\n");
+    assert!(overlay.contains("private worker idle"), "{overlay}");
+    assert!(!overlay.contains("Private worker: requests 9"), "{overlay}");
+}
+
+#[test]
 fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access() {
     let mut state = State::default();
     state.key('d');
     let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
     let local = screen.find("Local MCP tools (4)").expect(&screen);
     let secure = screen
-        .find("Secure Tunnel tool catalog (max 13)")
+        .find("Secure Tunnel tool catalog (max 24)")
         .expect(&screen);
     let web = screen.find("Web MCP tool catalog (24)").expect(&screen);
     assert!(local < secure && secure < web, "{screen}");

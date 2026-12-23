@@ -15,13 +15,16 @@ Usage:
   Yesko mcp --socket ABSOLUTE_SOCKET [--root ABSOLUTE_CANONICAL_DIRECTORY]
   Yesko call <tool> [--args JSON_OBJECT] [--socket ABSOLUTE_SOCKET]
   Yesko serve --root ABSOLUTE_DIRECTORY
-  Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY]
+  Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY] [--secure-state-dir ABSOLUTE_DIRECTORY]
   Yesko web tunnel-config --web-config ABSOLUTE_PRIVATE_JSON
   Yesko web secure-stdio --web-config ABSOLUTE_PRIVATE_JSON
+  Yesko web secure-socket --web-config ABSOLUTE_PROVISIONED_JSON --supervisor-uid UID
+  Yesko web secure-shim --supervisor-gid GID
   Yesko --help | --version
 
 Web secure-stdio is a private, explicitly scoped Secure MCP Tunnel target.
 It does not open a network listener or replace the Tailscale OAuth server.
+Web secure-socket and secure-shim are the system-provisioned cross-UID route.
 Yesko call uses the existing Local daemon, with a read-only tool in a fresh session.
 Its default socket is $XDG_RUNTIME_DIR/.yesko-web-private/yesko.sock.
 A socket session uses the daemon root unless explicitly given a canonical descendant.
@@ -40,6 +43,13 @@ enum Action {
     },
     TunnelConfig(PathBuf),
     SecureWebStdio(PathBuf),
+    SecureWebSocket {
+        config: PathBuf,
+        supervisor_uid: u32,
+    },
+    SecureWebShim {
+        supervisor_gid: u32,
+    },
     Call {
         tool: String,
         arguments: Value,
@@ -48,6 +58,7 @@ enum Action {
     Tui {
         root: PathBuf,
         web_state: Option<PathBuf>,
+        secure_state: Option<PathBuf>,
     },
 }
 
@@ -57,6 +68,7 @@ fn parse_tui(args: &[String]) -> Result<Action, &'static str> {
     }
     let mut root = None;
     let mut web_state = None;
+    let mut secure_state = None;
     let mut options = args.iter();
     while let Some(key) = options.next() {
         let value = options
@@ -69,6 +81,7 @@ fn parse_tui(args: &[String]) -> Result<Action, &'static str> {
         match key.as_str() {
             "--root" if root.is_none() => root = Some(path),
             "--web-state-dir" if web_state.is_none() => web_state = Some(path),
+            "--secure-state-dir" if secure_state.is_none() => secure_state = Some(path),
             _ => return Err("unknown or repeated Yesko tui option"),
         }
     }
@@ -84,6 +97,7 @@ fn parse_tui(args: &[String]) -> Result<Action, &'static str> {
     Ok(Action::Tui {
         root: admit_mcp_root(&requested)?,
         web_state,
+        secure_state,
     })
 }
 
@@ -174,10 +188,35 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         [one] if one == "--version" => return Ok(Action::Version),
         [web, sub, help]
             if web == "web"
-                && matches!(sub.as_str(), "tunnel-config" | "secure-stdio")
+                && matches!(
+                    sub.as_str(),
+                    "tunnel-config" | "secure-stdio" | "secure-socket" | "secure-shim"
+                )
                 && matches!(help.as_str(), "--help" | "-h") =>
         {
             return Ok(Action::Help);
+        }
+        [web, sub, flag, raw, uid_flag, uid]
+            if web == "web"
+                && sub == "secure-socket"
+                && flag == "--web-config"
+                && uid_flag == "--supervisor-uid" =>
+        {
+            let config = PathBuf::from(raw);
+            if !config.is_absolute() {
+                return Err("Web config path must be absolute");
+            }
+            return Ok(Action::SecureWebSocket {
+                config,
+                supervisor_uid: numeric_identity(uid)?,
+            });
+        }
+        [web, sub, flag, gid]
+            if web == "web" && sub == "secure-shim" && flag == "--supervisor-gid" =>
+        {
+            return Ok(Action::SecureWebShim {
+                supervisor_gid: numeric_identity(gid)?,
+            });
         }
         [web, sub, flag, raw]
             if web == "web"
@@ -219,6 +258,17 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         _ => return Err("unsupported Yesko command"),
     };
     Ok(Action::Serve(admit_mcp_root(&requested_root)?))
+}
+
+fn numeric_identity(value: &str) -> Result<u32, &'static str> {
+    if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("expected an explicit non-root numeric supervisor identity");
+    }
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id != 0 && *id != u32::MAX)
+        .ok_or("expected an explicit non-root numeric supervisor identity")
 }
 
 fn main() -> ExitCode {
@@ -287,6 +337,25 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Action::SecureWebSocket {
+            config,
+            supervisor_uid,
+        }) => match yesko_mcp::daemon::serve_isolated_web_socket(&config, supervisor_uid) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Yesko Web secure-socket: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Action::SecureWebShim { supervisor_gid }) => {
+            match yesko_mcp::secure_tunnel_socket::shim_stdio(supervisor_gid) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Yesko Web secure-shim: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(Action::Call {
             tool,
             arguments,
@@ -309,8 +378,13 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Action::Tui { root, web_state }) => {
-            match yesko_cli::control_room::run(&root, web_state.as_deref()) {
+        Ok(Action::Tui {
+            root,
+            web_state,
+            secure_state,
+        }) => {
+            match yesko_cli::control_room::run(&root, web_state.as_deref(), secure_state.as_deref())
+            {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("Yesko tui: {error}");
@@ -344,7 +418,12 @@ mod tests {
     }
     #[test]
     fn secure_web_stdio_has_a_separate_explicit_entry_point() {
-        let args = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
         let path = "/private/tunnel-web.json";
         assert_eq!(
             parse(&args(&["web", "secure-stdio", "--web-config", path])),

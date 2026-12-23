@@ -48,16 +48,16 @@ struct Event {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
-    uptime_seconds: u64,
+    pub(crate) uptime_seconds: u64,
     web_listening: bool,
-    requests: u64,
-    succeeded: u64,
-    blocked: u64,
-    failed: u64,
-    interrupted: u64,
-    active: u64,
-    average_duration_ms: Option<u64>,
-    tool_calls: BTreeMap<&'static str, u64>,
+    pub(crate) requests: u64,
+    pub(crate) succeeded: u64,
+    pub(crate) blocked: u64,
+    pub(crate) failed: u64,
+    pub(crate) interrupted: u64,
+    pub(crate) active: u64,
+    pub(crate) average_duration_ms: Option<u64>,
+    pub(crate) tool_calls: BTreeMap<&'static str, u64>,
     events: Vec<Event>,
 }
 

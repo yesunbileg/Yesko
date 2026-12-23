@@ -45,6 +45,7 @@ pub(crate) fn register(
         job_dir: config.job_dir.clone(),
         worker: config.job_worker.clone(),
         runtime: Arc::clone(&config.jobs),
+        isolated_policy: config.isolated_policy.clone(),
     });
     for (name, description) in TOOLS {
         let mut descriptor = tools()[name].clone();
@@ -69,6 +70,7 @@ struct CommandTools {
     job_dir: PathBuf,
     worker: PathBuf,
     runtime: Arc<Mutex<Option<Runtime>>>,
+    isolated_policy: Option<Arc<WorkspacePolicy>>,
 }
 
 impl CommandTools {
@@ -119,6 +121,11 @@ impl CommandTools {
         if !cwd.starts_with(&self.root) || !cwd.is_dir() || is_secret_path(&cwd) {
             return Err(ToolFailure::PermissionRequired);
         }
+        if let Some(policy) = self.isolated_policy.as_deref() {
+            return command_in_policy(&cwd, command, policy)
+                .then_some(cwd)
+                .ok_or(ToolFailure::PermissionRequired);
+        }
         let configured = configured_path();
         if configured.is_none() && self.search_state.as_os_str().is_empty() {
             return Ok(cwd);
@@ -127,17 +134,7 @@ impl CommandTools {
         let policy_file = configured.as_deref().unwrap_or(&default);
         match WorkspacePolicy::read(policy_file) {
             Ok(Some(policy)) => {
-                if !policy
-                    .allowed_directories
-                    .iter()
-                    .any(|allowed| cwd.starts_with(allowed))
-                    || Path::new(command).file_name().is_some_and(|name| {
-                        policy
-                            .blocked_commands
-                            .iter()
-                            .any(|blocked| name == OsStr::new(blocked))
-                    })
-                {
+                if !command_in_policy(&cwd, command, &policy) {
                     return Err(ToolFailure::PermissionRequired);
                 }
             }
@@ -253,6 +250,19 @@ impl CommandTools {
             _ => unreachable!("registered process tool"),
         }
     }
+}
+
+fn command_in_policy(cwd: &Path, command: &str, policy: &WorkspacePolicy) -> bool {
+    policy
+        .allowed_directories
+        .iter()
+        .any(|allowed| cwd.starts_with(allowed))
+        && !Path::new(command).file_name().is_some_and(|name| {
+            policy
+                .blocked_commands
+                .iter()
+                .any(|blocked| name == OsStr::new(blocked))
+        })
 }
 
 fn number(args: &Value, key: &str) -> usize {

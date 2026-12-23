@@ -13,12 +13,20 @@ mod tty;
 mod tunnel;
 
 #[cfg(target_os = "linux")]
-pub fn run(root: &Path, web_state: Option<&Path>) -> std::io::Result<()> {
-    tty::run(root, web_state)
+pub fn run(
+    root: &Path,
+    web_state: Option<&Path>,
+    secure_state: Option<&Path>,
+) -> std::io::Result<()> {
+    tty::run(root, web_state, secure_state)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run(_root: &Path, _web_state: Option<&Path>) -> std::io::Result<()> {
+pub fn run(
+    _root: &Path,
+    _web_state: Option<&Path>,
+    _secure_state: Option<&Path>,
+) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "the control room requires a Linux interactive terminal",

@@ -18,8 +18,11 @@ use yesko_mcp::daemon::{default_socket, probe_local};
 
 const UNIT: &str = "yesko-native.service";
 const SECURE_TUNNEL_UNIT: &str = "yesko-secure-tunnel.service";
+const SECURE_SOCKET_UNIT: &str = "yesko-secure-tunnel.socket";
+const SECURE_WORKER_UNIT: &str = "yesko-secure-worker.service";
+const SECURE_SUPERVISOR_USER: &str = "yesko-tunnel";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
-const COMMON: &[&str] = &["--user", "--no-pager", "--no-ask-password"];
+const COMMON: &[&str] = &["--no-pager", "--no-ask-password"];
 const SHOW: &[&str] = &[
     "show",
     "--all",
@@ -41,6 +44,20 @@ const SHOW_SECURE_TUNNEL: &[&str] = &[
     "--property=MainPID",
     "--property=InvocationID",
     SECURE_TUNNEL_UNIT,
+];
+const SHOW_ISOLATED_SECURE_TUNNEL: &[&str] = &[
+    "show",
+    "--all",
+    "--property=Id",
+    "--property=LoadState",
+    "--property=ActiveState",
+    "--property=SubState",
+    "--property=MainPID",
+    "--property=InvocationID",
+    "--property=User",
+    SECURE_TUNNEL_UNIT,
+    SECURE_SOCKET_UNIT,
+    SECURE_WORKER_UNIT,
 ];
 const TRY_RESTART: &[&str] = &["--job-mode=fail", "try-restart", UNIT];
 const PROBE_BUDGET: Duration = Duration::from_secs(3);
@@ -181,12 +198,149 @@ pub(super) fn probe_managed() -> Result<ManagedDaemon, RestartError> {
     probe_with(&mut Systemd::new()?, Instant::now() + PROBE_BUDGET)
 }
 
-/// Observe only the fixed owner user service. This is evidence that systemd
-/// reports its process running, not that the stdio child, OpenAI polling, or
-/// an authorized ChatGPT tool call is ready. No logs, config, or secrets read.
-pub(super) fn secure_tunnel_service_running() -> bool {
+/// Only local systemd observations, never evidence of remote connectivity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum SecureServices {
+    #[default]
+    Unverified,
+    Canary,
+    Isolated {
+        worker_pid: Option<u32>,
+    },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct IsolatedSecureReceipt {
+    supervisor: ManagedDaemon,
+    socket_invocation: String,
+    worker: Option<ManagedDaemon>,
+}
+
+fn parse_isolated_secure_receipt(text: &str, owner: u32) -> Option<IsolatedSecureReceipt> {
+    let fields: Vec<BTreeMap<&str, &str>> = text
+        .trim()
+        .split("\n\n")
+        .take(4)
+        .map(|part| {
+            let mut entries = BTreeMap::new();
+            for line in part.lines() {
+                let (name, value) = line.split_once('=')?;
+                if !matches!(
+                    name,
+                    "Id" | "LoadState"
+                        | "ActiveState"
+                        | "SubState"
+                        | "MainPID"
+                        | "InvocationID"
+                        | "User"
+                ) || entries.insert(name, value).is_some()
+                {
+                    return None;
+                }
+            }
+            Some(entries)
+        })
+        .collect::<Option<_>>()?;
+    if fields.len() != 3 || owner == 0 {
+        return None;
+    }
+    let unit = |id: &str| {
+        fields.iter().find(|fields| {
+            fields.get("Id") == Some(&id) && fields.get("LoadState") == Some(&"loaded")
+        })
+    };
+    let supervisor = unit(SECURE_TUNNEL_UNIT)?;
+    let socket = unit(SECURE_SOCKET_UNIT)?;
+    let worker = unit(SECURE_WORKER_UNIT)?;
+    if supervisor.get("User") != Some(&SECURE_SUPERVISOR_USER)
+        || worker.get("User")?.parse::<u32>().ok() != Some(owner)
+        || socket.get("ActiveState") != Some(&"active")
+        || !matches!(
+            socket.get("SubState").copied(),
+            Some("listening" | "running")
+        )
+    {
+        return None;
+    }
+    let invocation = |fields: &BTreeMap<&str, &str>| {
+        let id = fields.get("InvocationID")?;
+        (id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && !id.bytes().all(|b| b == b'0'))
+        .then(|| id.to_ascii_lowercase())
+    };
+    let running = |fields: &BTreeMap<&str, &str>| {
+        if fields.get("ActiveState") != Some(&"active")
+            || fields.get("SubState") != Some(&"running")
+        {
+            return None;
+        }
+        let pid = fields.get("MainPID")?.parse::<u32>().ok()?;
+        (2..=i32::MAX as u32)
+            .contains(&pid)
+            .then_some(ManagedDaemon {
+                pid,
+                invocation_id: invocation(fields)?,
+            })
+    };
+    let worker = match (
+        worker.get("ActiveState").copied(),
+        worker.get("SubState").copied(),
+    ) {
+        (Some("active"), Some("running")) => Some(running(worker)?),
+        (Some("inactive"), Some("dead")) if worker.get("MainPID") == Some(&"0") => None,
+        _ => return None,
+    };
+    Some(IsolatedSecureReceipt {
+        supervisor: running(supervisor)?,
+        socket_invocation: invocation(socket)?,
+        worker,
+    })
+}
+
+fn proc_owner(pid: u32) -> Option<u32> {
+    let meta = fs::metadata(format!("/proc/{pid}")).ok()?;
+    meta.is_dir().then(|| meta.uid())
+}
+
+fn isolated_secure_services(owner: u32) -> Option<SecureServices> {
+    let deadline = Instant::now() + SECURE_TUNNEL_PROBE_BUDGET;
+    let inspect = || {
+        let output = systemctl_call(None, SHOW_ISOLATED_SECURE_TUNNEL, deadline).ok()?;
+        parse_isolated_secure_receipt(&output, owner)
+    };
+    let before = inspect()?;
+    if !proc_owner(before.supervisor.pid).is_some_and(|uid| uid != 0 && uid != owner)
+        || before
+            .worker
+            .as_ref()
+            .is_some_and(|worker| proc_owner(worker.pid) != Some(owner))
+        || !inspect().is_some_and(|after| after == before)
+    {
+        return None;
+    }
+    // Reuse the now-confirmed worker receipt instead of assuming this
+    // socket-activated worker runs while waiting for its first request.
+    Some(SecureServices::Isolated {
+        worker_pid: before.worker.map(|worker| worker.pid),
+    })
+}
+
+/// Probe the fixed-name isolated system services and the legacy owner user
+/// canary independently from the Local engine. No config, logs or key data.
+pub(super) fn observe_secure_services() -> SecureServices {
     // SAFETY: reading the effective uid has no memory effects.
     let owner = unsafe { libc::geteuid() };
+    isolated_secure_services(owner).unwrap_or_else(|| {
+        if secure_canary_running(owner) {
+            SecureServices::Canary
+        } else {
+            SecureServices::Unverified
+        }
+    })
+}
+
+fn secure_canary_running(owner: u32) -> bool {
     let Ok(runtime) = private_runtime(owner) else {
         return false;
     };
@@ -199,9 +353,7 @@ pub(super) fn secure_tunnel_service_running() -> bool {
     let Ok(before) = inspect() else {
         return false;
     };
-    fs::metadata(format!("/proc/{}", before.pid))
-        .is_ok_and(|meta| meta.is_dir() && meta.uid() == owner)
-        && inspect().is_ok_and(|after| before == after)
+    proc_owner(before.pid) == Some(owner) && inspect().is_ok_and(|after| before == after)
 }
 
 /// Call only after the local terminal owner confirms this specific action.
@@ -340,21 +492,31 @@ impl Drop for ChildGuard {
 }
 
 fn systemctl(runtime: &Path, args: &[&str], deadline: Instant) -> io::Result<String> {
+    systemctl_call(Some(runtime), args, deadline)
+}
+
+fn systemctl_call(runtime: Option<&Path>, args: &[&str], deadline: Instant) -> io::Result<String> {
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let mut guard = ChildGuard(Some(
-        Command::new(SYSTEMCTL)
-            .args(COMMON)
-            .args(args)
-            .env_clear()
-            .env("XDG_RUNTIME_DIR", runtime)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?,
-    ));
+    let mut command = Command::new(SYSTEMCTL);
+    command
+        .arg(if runtime.is_some() {
+            "--user"
+        } else {
+            "--system"
+        })
+        .args(COMMON)
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    if let Some(runtime) = runtime {
+        command.env("XDG_RUNTIME_DIR", runtime);
+    }
+    let mut guard = ChildGuard(Some(command.spawn()?));
     let child = guard.0.as_mut().expect("newly spawned child");
     let mut stdout = child
         .stdout
@@ -463,6 +625,50 @@ mod tests {
         ] {
             assert!(parse_receipt_for(&invalid, SECURE_TUNNEL_UNIT).is_err());
         }
+    }
+
+    #[test]
+    fn isolated_secure_tunnel_accepts_socket_idle_and_owner_worker_only() {
+        let supervisor = format!(
+            "{}User=yesko-tunnel\n",
+            show_output(101, OLD).replace(UNIT, SECURE_TUNNEL_UNIT)
+        );
+        let socket = format!(
+            "Id={SECURE_SOCKET_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=listening\nInvocationID={NEW}\n"
+        );
+        let idle = format!(
+            "Id={SECURE_WORKER_UNIT}\nLoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nUser=1000\n"
+        );
+        let active = format!(
+            "{}User=1000\n",
+            show_output(102, NEW).replace(UNIT, SECURE_WORKER_UNIT)
+        );
+        let capture = |worker: &str| format!("{supervisor}\n{socket}\n{worker}");
+        assert_eq!(
+            parse_isolated_secure_receipt(&capture(&idle), 1000)
+                .unwrap()
+                .worker,
+            None
+        );
+        assert_eq!(
+            parse_isolated_secure_receipt(&capture(&active), 1000)
+                .unwrap()
+                .worker,
+            Some(receipt(102, NEW))
+        );
+        let system = capture(&active);
+        for invalid in [
+            system.replace("User=yesko-tunnel", "User=1000"),
+            system.replace("User=1000", "User=1001"),
+            system.replace("SubState=listening", "SubState=dead"),
+            system.replace(SECURE_SOCKET_UNIT, "unrelated.socket"),
+            system.replace(SECURE_WORKER_UNIT, SECURE_TUNNEL_UNIT),
+            system.replace("MainPID=102", "MainPID=0"),
+            system.clone() + "\nId=other.service\n",
+        ] {
+            assert!(parse_isolated_secure_receipt(&invalid, 1000).is_none());
+        }
+        assert!(parse_isolated_secure_receipt(&system, 0).is_none());
     }
 
     #[derive(Default)]

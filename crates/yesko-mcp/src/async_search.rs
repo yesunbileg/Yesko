@@ -6,6 +6,7 @@ use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use yesko_contract::mcp::{text_result, validate_tool};
 use yesko_exec::search::{SearchError, SearchRequest, SearchStore};
@@ -17,10 +18,14 @@ pub(crate) const TOOLS: [(&str, &str, &str); 4] = [
     ("search_stop", "Stop background search", "Cancel the named background search; earlier search results are preserved."),
 ];
 
+pub(crate) const CONFINED_SEARCH_DESCRIPTION: &str =
+    "Launch a bounded private search of authorized files. Include globs support *, ** and ?. Use search_results for pages.";
+
 pub(crate) struct AsyncSearch {
     pub(crate) root: PathBuf,
     pub(crate) state: PathBuf,
     pub(crate) worker: PathBuf,
+    pub(crate) fixed_directories: Option<Arc<Vec<PathBuf>>>,
 }
 
 impl AsyncSearch {
@@ -101,12 +106,19 @@ impl AsyncSearch {
             .create(parent)?;
         let store = SearchStore::new(
             &self.root,
-            vec![self.root.clone()],
+            self.fixed_directories
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| vec![self.root.clone()]),
             &self.state,
             self.worker.clone(),
             Path::new("/usr/bin/rg").into(),
         )?;
-        Ok(store.with_policy_file(yesko_exec::workspace_policy::configured_path()))
+        if self.fixed_directories.is_some() {
+            store.with_confined_workspace()
+        } else {
+            Ok(store.with_policy_file(yesko_exec::workspace_policy::configured_path()))
+        }
     }
 }
 

@@ -160,6 +160,16 @@ impl SessionBinding {
         )
     }
 
+    pub(crate) fn isolated_web_socket(root: &Path, tools: &[&str]) -> Result<Self, &'static str> {
+        Self::launcher(
+            root,
+            tools,
+            None,
+            "trusted-isolated-secure-tunnel-supervisor",
+            "yesko.web.secure-tunnel.socket",
+        )
+    }
+
     fn launcher(
         root: &Path,
         tools: &[&str],

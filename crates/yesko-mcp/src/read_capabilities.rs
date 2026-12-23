@@ -64,62 +64,9 @@ pub(crate) fn capability(name: &str) -> Option<Capability> {
 }
 
 pub(crate) fn is_secret_path(path: &Path) -> bool {
-    // Sensitive names are denied in workspace tools, including listings.
-    if yesko_exec::workspace_policy::is_private_web_state(path) {
-        return true;
-    }
-    let mut previous = String::new();
-    let mut previous2 = String::new();
-    for component in path.components() {
-        let Some(name) = component.as_os_str().to_str() else {
-            return true;
-        };
-        let name = name.to_ascii_lowercase();
-        let denied = matches!(
-            name.as_str(),
-            ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | ".kube"
-                | ".docker"
-                | ".git"
-                | ".password-store"
-                | ".netrc"
-                | ".pgpass"
-                | ".npmrc"
-                | ".pypirc"
-                | ".env"
-                | ".envrc"
-                | "auth.json"
-                | "oauth-state.json"
-                | "token.txt"
-                | "id_rsa"
-                | "id_ecdsa"
-                | "id_ed25519"
-                | ".bash_history"
-                | ".zsh_history"
-                | ".python_history"
-        ) || name.starts_with(".env.")
-            || (name.starts_with("id_") && !name.ends_with(".pub"))
-            || name.ends_with("_history")
-            || name.ends_with(".pem")
-            || name.ends_with(".key")
-            || name.ends_with(".p12")
-            || name.ends_with(".pfx")
-            || name.ends_with(".kdbx")
-            || name.contains("secret")
-            || name.contains("credentials")
-            || (previous == ".config" && name == "gh")
-            || (previous2 == ".local" && previous == "share" && name == "keyrings");
-        if denied {
-            return true;
-        }
-        previous2 = std::mem::replace(&mut previous, name);
-    }
-    false
+    yesko_exec::search::is_sensitive_workspace_path(path)
 }
 
-/// Resolve an existing read target; never apply the missing-target write policy.
 pub(crate) fn resolve_read_target(
     root: &Path,
     raw: &str,
@@ -560,6 +507,7 @@ pub(crate) fn register_shared<P, G>(
     search_state: PathBuf,
     search_worker: PathBuf,
     legacy: bool,
+    fixed_directories: Option<Arc<Vec<PathBuf>>>,
     gate: G,
 ) -> Result<(), &'static str>
 where
@@ -935,18 +883,32 @@ where
         })?;
     }
 
+    let confined_search = fixed_directories.is_some();
     let search = Arc::new(AsyncSearch {
         root: root.as_ref().clone(),
         state: search_state,
         worker: search_worker,
+        fixed_directories,
     });
     for (name, _, _) in async_search::TOOLS {
         let search = Arc::clone(&search);
         let gate = Arc::clone(&gate);
-        register_validated(reg, name, legacy, move |args, ctx| {
+        let handle = move |args: Value, ctx: &CallContext| {
             let _permit = gate()?;
             search.call(name, &args, ctx)
-        })?;
+        };
+        if confined_search && name == "search_start" {
+            let mut descriptor = descriptor_for(name, legacy);
+            descriptor["description"] = json!(async_search::CONFINED_SEARCH_DESCRIPTION);
+            let schema = descriptor["inputSchema"].clone();
+            reg.register(Tool::new(
+                descriptor,
+                move |args| validate_server_tool(name, args, legacy, &schema),
+                handle,
+            )?)?;
+        } else {
+            register_validated(reg, name, legacy, handle)?;
+        }
     }
 
     Ok(())
@@ -1052,6 +1014,7 @@ mod paging_r3_tests {
             dir.path().join("unused-state"),
             PathBuf::new(),
             true,
+            None,
             || Ok(()),
         )
         .unwrap();
