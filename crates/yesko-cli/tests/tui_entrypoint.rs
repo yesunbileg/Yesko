@@ -337,8 +337,13 @@ fn mcp_runtime_is_still_raw_stdio_with_the_same_local_inventory() {
     assert_eq!(
         names,
         [
+            "app_launch",
+            "app_list",
             "capture_screenshot",
             "desktop_snapshot",
+            "desktop_ui",
+            "desktop_ui_action",
+            "desktop_wait",
             "desktop_zoom",
             "window_action",
         ]

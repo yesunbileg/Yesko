@@ -64,7 +64,10 @@ def main():
         rows = {row["id"]: row for row in map(json.loads, reply.splitlines())}
         assert rows[1]["result"]["serverInfo"]["name"] == "Yesko"
         names = [tool["name"] for tool in rows[2]["result"]["tools"]]
-        assert sorted(names) == ["capture_screenshot", "desktop_snapshot", "desktop_zoom", "window_action"], names
+        assert sorted(names) == [
+            "app_launch", "app_list", "capture_screenshot", "desktop_snapshot",
+            "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
+        ], names
         rejected = rows[3]["result"]
         assert rejected["isError"] and rejected["content"][0]["text"] == "Invalid tool arguments."
         print("CODEX_YESKO_LOCAL_CATALOG_PASS")

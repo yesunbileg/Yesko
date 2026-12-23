@@ -1,5 +1,7 @@
-use super::observe::{with_bus, ForegroundWindow, StructureNode};
-use super::{Error, Object, Transport, Value, ACCESSIBLE, ROOT};
+use super::observe::{
+    activate_with_bus, inspect_with_bus, with_bus, ForegroundWindow, StructureNode,
+};
+use super::{Error, Object, Transport, Value, ACCESSIBLE, ACTION, ROOT};
 use std::collections::HashMap;
 
 const BROKER: &str = "org.freedesktop.DBus";
@@ -31,6 +33,8 @@ struct Row {
 struct FakeBus {
     rows: HashMap<Object, Row>,
     calls: Vec<(Object, String)>,
+    action_reply: Option<Result<Value, Error>>,
+    button_high_state: u32,
 }
 
 fn node(path: &str) -> Object {
@@ -75,6 +79,18 @@ impl Transport for &mut FakeBus {
             });
         }
         let row = self.rows.get(obj).expect("unscoped AT-SPI query");
+        if obj.path == BUTTON {
+            if let (PROPERTIES, "Get", "ss", [Value::String(interface), Value::String(field)]) =
+                (iface, method, signature, args)
+            {
+                if interface == ACTION && field == "NActions" {
+                    return Ok(Value::I32(1));
+                }
+            }
+            if (iface, method, signature, args) == (ACTION, "DoAction", "i", &[Value::I32(0)][..]) {
+                return self.action_reply.take().expect("unexpected UI action");
+            }
+        }
         Ok(match (iface, method, signature, args) {
             (PROPERTIES, "Get", "ss", [Value::String(interface), Value::String(field)])
                 if interface == ACCESSIBLE =>
@@ -96,7 +112,12 @@ impl Transport for &mut FakeBus {
             }
             (ACCESSIBLE, "GetRole", "", []) => Value::U32(row.role),
             (ACCESSIBLE, "GetState", "", []) => {
-                Value::Array(vec![Value::U32(row.states), Value::U32(0)])
+                let high = if obj.path == BUTTON {
+                    self.button_high_state
+                } else {
+                    0
+                };
+                Value::Array(vec![Value::U32(row.states), Value::U32(high)])
             }
             _ => panic!("forbidden AT-SPI operation"),
         })
@@ -173,6 +194,160 @@ fn foreground() -> ForegroundWindow {
         session: "owner-desktop".into(),
         window: "window-generation-1".into(),
     }
+}
+
+fn action_fixture() -> FakeBus {
+    let mut bus = fixture();
+    bus.rows.get_mut(&node(WINDOW)).unwrap().children = vec![node(BUTTON)];
+    bus.rows.get_mut(&node(BUTTON)).unwrap().states |= 1 << 8;
+    bus
+}
+
+#[test]
+fn owner_ui_action_is_one_shot_and_only_exact_verified_button() {
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    assert_eq!(snapshot.nodes().len(), 2);
+    assert!(snapshot.nodes()[1].actionable);
+    assert!(!snapshot.nodes()[0].actionable);
+    assert!(!snapshot.truncated());
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+    bus.action_reply = Some(Ok(Value::Bool(true)));
+    assert!(activate_with_bus(1000, snapshot, 1, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap());
+    assert_eq!(
+        bus.calls
+            .iter()
+            .filter(|(obj, method)| obj.path == BUTTON && method == "DoAction")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn owner_ui_action_rejects_redacted_subtrees_and_changed_identity() {
+    let mut bus = fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    assert!(snapshot.nodes().iter().all(|node| !node.actionable));
+    assert!(activate_with_bus(1000, snapshot, 3, |_| Ok(foreground()), |_| Ok(&mut bus)).is_err());
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    assert!(activate_with_bus(
+        1000,
+        snapshot,
+        1,
+        |_| {
+            let mut current = foreground();
+            current.process_birth += 1;
+            Ok(current)
+        },
+        |_| Ok(&mut bus)
+    )
+    .is_err());
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+}
+
+#[test]
+fn owner_ui_action_rejects_changed_role_focus_and_cross_app_tree() {
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    bus.rows.get_mut(&node(BUTTON)).unwrap().role = 40;
+    assert!(activate_with_bus(1000, snapshot, 1, |_| Ok(foreground()), |_| Ok(&mut bus)).is_err());
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    let mut checks = 0;
+    assert!(activate_with_bus(
+        1000,
+        snapshot,
+        1,
+        |_| {
+            checks += 1;
+            let mut current = foreground();
+            if checks >= 3 {
+                current.window = "other-window".into();
+            }
+            Ok(current)
+        },
+        |_| Ok(&mut bus)
+    )
+    .is_err());
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    bus.rows
+        .get_mut(&node(WINDOW))
+        .unwrap()
+        .children
+        .push(Object::new(OTHER, FOREIGN_CHILD));
+    assert!(activate_with_bus(1000, snapshot, 1, |_| Ok(foreground()), |_| Ok(&mut bus)).is_err());
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+    assert!(!bus.calls.iter().any(|(obj, _)| obj.service == OTHER));
+}
+
+#[test]
+fn owner_ui_action_never_retries_uncertain_transport_or_unavailable_foreground() {
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    bus.action_reply = Some(Err(Error::Transport("synthetic timeout".into())));
+    assert_eq!(
+        activate_with_bus(1000, snapshot, 1, |_| Ok(foreground()), |_| Ok(&mut bus)),
+        Err(Error::Transport(
+            "UI action outcome unknown; do not retry".into()
+        ))
+    );
+    assert_eq!(
+        bus.calls
+            .iter()
+            .filter(|(_, method)| method == "DoAction")
+            .count(),
+        1
+    );
+
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    assert!(activate_with_bus(
+        1000,
+        snapshot,
+        1,
+        |_| Err(Error::Policy("synthetic cancellation")),
+        |_| -> Result<&mut FakeBus, Error> {
+            panic!("must not connect when foreground authorization is absent")
+        },
+    )
+    .is_err());
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+}
+
+#[test]
+fn owner_ui_bounded_structure_never_offers_actions_for_partial_trees() {
+    let mut bus = action_fixture();
+    let window = bus.rows.get_mut(&node(WINDOW)).unwrap();
+    window.count_override = Some(17);
+    window.children.resize(16, node(BUTTON));
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    assert!(snapshot.truncated());
+    assert!(snapshot.nodes().iter().all(|node| !node.actionable));
+    assert!(!bus.calls.iter().any(|(_, call)| call == "DoAction"));
+}
+
+#[test]
+fn owner_ui_read_only_high_word_is_never_actionable() {
+    let mut bus = action_fixture();
+    bus.button_high_state = 1 << (43 - 32);
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    assert!(!snapshot.nodes()[1].actionable);
+    assert!(activate_with_bus(1000, snapshot, 1, |_| Ok(foreground()), |_| Ok(&mut bus)).is_err());
+    assert!(!bus.calls.iter().any(|(_, method)| method == "DoAction"));
+
+    let mut bus = action_fixture();
+    let snapshot = inspect_with_bus(1000, |_| Ok(foreground()), |_| Ok(&mut bus)).unwrap();
+    bus.button_high_state = 1 << (43 - 32);
+    assert!(activate_with_bus(1000, snapshot, 1, |_| Ok(foreground()), |_| Ok(&mut bus)).is_err());
+    assert!(!bus.calls.iter().any(|(_, method)| method == "DoAction"));
 }
 
 #[test]

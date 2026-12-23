@@ -217,7 +217,7 @@ fn build_web_registry_for(
     let isolated_owner_root = confined_search && root == Path::new("/");
     let mut reg =
         Registry::with_shared_gate(cfg.shared_gate.clone()).with_activity(cfg.activity.clone());
-    desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
+    desktop_tools::register_local(&mut reg, cfg.image_worker.clone())?;
     if private.is_none() || confined_search {
         command_tools::register(&mut reg, &root, &cfg, isolated_owner_root)?;
     }
@@ -557,8 +557,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(contract(&full), contract(&public));
-        assert_eq!(full.descriptors().len(), 24);
-        assert!(build_isolated_web_registry(cfg.clone(), &["desktop_snapshot"]).is_err());
+        assert_eq!(full.descriptors().len(), 31);
+        assert_eq!(
+            build_isolated_web_registry(cfg.clone(), &["desktop_snapshot"])
+                .unwrap()
+                .descriptors()
+                .len(),
+            1
+        );
         assert!(build_isolated_web_registry(cfg, &["list_files", "list_files"]).is_err());
         let request = [
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -588,7 +594,7 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
         let reply = |id| frames.iter().find(|row| row["id"] == id).unwrap();
-        assert_eq!(reply(2)["result"]["tools"].as_array().unwrap().len(), 24);
+        assert_eq!(reply(2)["result"]["tools"].as_array().unwrap().len(), 31);
         assert!(reply(3).to_string().contains("proof.txt"));
         assert!(
             reply(4).to_string().contains("isolated proof"),
@@ -626,7 +632,13 @@ mod tests {
             .into_iter()
             .find(|tool| tool["name"] == "capture_screenshot")
             .unwrap();
-        assert_eq!(listing["result"]["tools"][0], web_screenshot);
+        let local_screenshot = listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "capture_screenshot")
+            .unwrap();
+        assert_eq!(local_screenshot, &web_screenshot);
         for removed in ["machine_status", "codex_usage", "chatgpt_agent"] {
             assert!(
                 !names.contains(&removed),

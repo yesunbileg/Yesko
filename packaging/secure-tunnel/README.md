@@ -12,7 +12,7 @@ The three entry points remain independent:
 
 | Client | Entry point | Security boundary |
 | --- | --- | --- |
-| Codex, OpenCode, Claude Code (local) | `Yesko mcp` | Local stdio or verified owner socket, four Local tools |
+| Codex, OpenCode, Claude Code (local) | `Yesko mcp` | Local stdio or verified owner socket, nine Local tools |
 | ChatGPT (private workspace) | Secure Tunnel → `Yesko web secure-stdio` | Scoped OpenAI tunnel plus a dedicated config, narrow workspace and explicit tool allowlist |
 | Claude and other OAuth clients (remote) | Tailscale HTTPS → existing Yesko Web HTTP | Unchanged OAuth/PKCE, bearer scope, owner approval and pairing |
 
@@ -113,13 +113,13 @@ performed by the profile generator or the TUI.
 
 ## Full Web parity is a separate deployment
 
-The canary is not a 24-tool deployment. This stdio build can expose up to
+The canary is not the expanded full deployment. This stdio build can expose up to
 13 explicitly selected tools: 10 typed file tools, `search_text`, and
 two desktop tools. Seven command/process tools and four asynchronous
 search tools are deliberately not admitted. More tools cannot be enabled
 by adding them to the canary config.
 
-For the separately provisioned Linux deployment supporting up to 24 tools,
+For the separately provisioned Linux deployment supporting up to 31 explicitly selected tools,
 see [Full Web tools over a private Secure MCP Tunnel](full-access.md). It
 uses a dedicated non-login tunnel UID and a provisioned Unix socket
 directory for a socket owned by the desktop UID and supervisor group.

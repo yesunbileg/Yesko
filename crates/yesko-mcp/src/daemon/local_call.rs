@@ -260,8 +260,8 @@ mod readiness_tests {
                 (
                     "tools/list",
                     Some(json!({"tools":[
-                        {"name":"capture_screenshot"},{"name":"desktop_snapshot"},
-                        {"name":"desktop_zoom"},{"name":"window_action"}
+                        {"name":"app_launch"},{"name":"app_list"},{"name":"capture_screenshot"},{"name":"desktop_snapshot"},
+                        {"name":"desktop_ui"},{"name":"desktop_ui_action"},{"name":"desktop_wait"},{"name":"desktop_zoom"},{"name":"window_action"}
                     ]})),
                 ),
                 ("ping", Some(json!({}))),

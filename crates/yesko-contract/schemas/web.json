@@ -684,5 +684,179 @@
       "openWorldHint": true,
       "destructiveHint": true
     }
+  },
+  "app_list": {
+    "name": "app_list",
+    "description": "List installed launchable desktop application IDs and names, not running windows or executable arguments.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  "app_launch": {
+    "name": "app_launch",
+    "description": "Launch one installed application ID returned by app_list. Reports launcher acceptance, not a verified window or focus; use desktop_snapshot to find a launched window.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.desktop$",
+          "maxLength": 240
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  "desktop_snapshot": {
+    "name": "desktop_snapshot",
+    "description": "List active Hyprland windows, workspaces and outputs. Window references can be used with window_action.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  "window_action": {
+    "name": "window_action",
+    "description": "Focus, close, move or toggle floating on a window from desktop_snapshot.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "string",
+          "pattern": "^w[0-9a-f]{16}-[0-9]{1,20}$",
+          "maxLength": 38
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "focus",
+            "close",
+            "move",
+            "toggle_floating"
+          ]
+        },
+        "workspace": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Required for move."
+        }
+      },
+      "required": [
+        "window",
+        "action"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  "desktop_wait": {
+    "name": "desktop_wait",
+    "description": "Wait for a previously observed exact window to become active or be observed closed. Never focuses or closes it.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "string",
+          "pattern": "^w[0-9a-f]{16}-[0-9]{1,20}$",
+          "maxLength": 38
+        },
+        "condition": {
+          "type": "string",
+          "enum": [
+            "active",
+            "closed"
+          ]
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000,
+          "default": 2000
+        }
+      },
+      "required": [
+        "window",
+        "condition"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  "desktop_ui": {
+    "name": "desktop_ui",
+    "description": "Inspect bounded AT-SPI structure of the exact already focused, unlocked window. No password, editable text, value, or other app data. Actionable node tokens are snapshot-local.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "string",
+          "pattern": "^w[0-9a-f]{16}-[0-9]{1,20}$",
+          "maxLength": 38
+        }
+      },
+      "required": [
+        "window"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  "desktop_ui_action": {
+    "name": "desktop_ui_action",
+    "description": "Activate one supported control from the current desktop_ui snapshot for the same exact focused window. Never types or sends global input. No automatic replay.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "string",
+          "pattern": "^w[0-9a-f]{16}-[0-9]{1,20}$",
+          "maxLength": 38
+        },
+        "node": {
+          "type": "string",
+          "pattern": "^u[0-9a-f]{32}-[0-9]{1,3}$",
+          "maxLength": 37
+        }
+      },
+      "required": [
+        "window",
+        "node"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
   }
 }

@@ -150,10 +150,18 @@ fn dashboard_activity(snapshot: &Value) -> Cow<'_, Value> {
     let counts = TOOL_COUNTS
         .iter()
         .map(|(tool, _)| {
-            let private = web_tool_ids()
-                .contains(tool)
-                .then(|| count(secure, tool))
-                .flatten();
+            // desktop_snapshot is newly optional on Web. A legacy secure
+            // worker receipt does not establish that it is selected; only
+            // accept a reported count. The original Web rows retain their
+            // existing absent=zero behavior.
+            let private = if *tool == "desktop_snapshot" {
+                secure["toolCalls"].get(tool).and_then(Value::as_u64)
+            } else {
+                web_tool_ids()
+                    .contains(tool)
+                    .then(|| count(secure, tool))
+                    .flatten()
+            };
             let calls = observed_sum(count(snapshot, tool), private);
             ((*tool).into(), Value::from(calls))
         })
@@ -418,6 +426,12 @@ fn tool_label(name: &str) -> &str {
         "write_file" => "Write file",
         "delete_file" => "Delete file",
         "run_command" => "Terminal command",
+        "app_launch" => "Launch app",
+        "app_list" => "List apps",
+        "desktop_wait" => "Wait for window",
+        "desktop_ui" => "Inspect UI",
+        "desktop_ui_action" => "Activate control",
+        "window_action" => "Window action",
         _ => name,
     }
 }
@@ -930,7 +944,10 @@ fn developer_tool_inventory() -> Vec<String> {
             1
         } else if name.starts_with("search_") || name == "list_searches" {
             2
-        } else if name.starts_with("desktop_") || name == "capture_screenshot" {
+        } else if name.starts_with("desktop_")
+            || name.starts_with("app_")
+            || matches!(name, "capture_screenshot" | "window_action")
+        {
             3
         } else {
             0
@@ -1189,7 +1206,10 @@ fn selected_approval(snapshot: &Value, width: usize) -> Option<Lines> {
     let workspace = safe_approval_value(request, "workspace")?;
     let capabilities = usize::try_from(request["capabilityCount"].as_u64()?).ok()?;
     let confirmed_names = request["capabilities"].as_array()?;
-    if capabilities == 0 || capabilities > 24 || confirmed_names.len() != capabilities {
+    if capabilities == 0
+        || capabilities > web_tool_ids().len()
+        || confirmed_names.len() != capabilities
+    {
         return None;
     }
     let names: Vec<_> = confirmed_names

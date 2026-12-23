@@ -317,7 +317,7 @@ mod tests {
         client.write_all(&frame(&child)).unwrap();
         let selected = accept(&mut reader, &mut writer, cfg).unwrap().unwrap();
         let registry = crate::server::build_local_registry(selected).unwrap();
-        assert_eq!(registry.descriptors().len(), 4);
+        assert_eq!(registry.descriptors().len(), 9);
 
         let moved = dir.path().join("moved");
         fs::rename(&original, &moved).unwrap();

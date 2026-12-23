@@ -479,8 +479,13 @@ fn local_stdio_still_has_exactly_four_desktop_tools() {
     assert_eq!(
         tools.keys().map(String::as_str).collect::<BTreeSet<_>>(),
         BTreeSet::from([
+            "app_launch",
+            "app_list",
             "capture_screenshot",
             "desktop_snapshot",
+            "desktop_ui",
+            "desktop_ui_action",
+            "desktop_wait",
             "desktop_zoom",
             "window_action"
         ])

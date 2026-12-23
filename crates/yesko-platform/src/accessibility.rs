@@ -1,5 +1,8 @@
 mod observe;
-pub use observe::{observe_owner_window, ForegroundWindow, StructureNode, StructureSnapshot};
+pub use observe::{
+    activate_owner_ui_node, discover_owner_ui_socket, inspect_owner_ui, observe_owner_window,
+    ForegroundWindow, StructureNode, StructureSnapshot, UiNode, UiSnapshot,
+};
 
 use std::collections::HashSet;
 pub const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";

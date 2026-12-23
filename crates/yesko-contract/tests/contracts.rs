@@ -1,5 +1,5 @@
 use serde_json::json;
-use yesko_contract::{mcp, omni, wire, Registry};
+use yesko_contract::{Registry, mcp, omni, wire};
 
 #[test]
 fn omni_defaults_and_required_fields() {
@@ -50,9 +50,11 @@ fn registry_readonly_order_and_pagination() {
             .code,
         "permission_required"
     );
-    assert!(registry
-        .validate("demo.read", &json!({"unknown":1}), true)
-        .is_err());
+    assert!(
+        registry
+            .validate("demo.read", &json!({"unknown":1}), true)
+            .is_err()
+    );
 }
 
 #[test]
@@ -108,6 +110,33 @@ fn every_web_tool_validates_arguments() {
     let process = "yesko-p-0123456789abcdef";
     let search = "yesko-s-0123456789abcdef";
     let cases = [
+        ("app_list", json!({}), json!({"path":"/"})),
+        (
+            "app_launch",
+            json!({"id":"foo.desktop"}),
+            json!({"id":"../bad.desktop"}),
+        ),
+        ("desktop_snapshot", json!({}), json!({"window":"any"})),
+        (
+            "window_action",
+            json!({"window":"w0123456789abcdef-1","action":"focus"}),
+            json!({"window":"w0123456789abcdef-1","action":"raw"}),
+        ),
+        (
+            "desktop_wait",
+            json!({"window":"w0123456789abcdef-1","condition":"active","timeout_ms":100}),
+            json!({"window":"w0123456789abcdef-1","condition":"anything"}),
+        ),
+        (
+            "desktop_ui",
+            json!({"window":"w0123456789abcdef-1"}),
+            json!({"window":"0x12345"}),
+        ),
+        (
+            "desktop_ui_action",
+            json!({"window":"w0123456789abcdef-1","node":"u0123456789abcdef0123456789abcdef-0"}),
+            json!({"window":"w0123456789abcdef-1","node":"org.freedesktop.DBus"}),
+        ),
         (
             "capture_screenshot",
             json!({"target":{"kind":"output","name":"DP-1"}}),
@@ -315,9 +344,10 @@ fn removed_or_local_only_tools_have_no_web_contract() {
         "remote_security_status",
         "remote_tool_history",
         "workspace",
-        "desktop_snapshot",
-        "window_action",
         "memory_ask",
+        "desktop_pointer",
+        "desktop_keyboard",
+        "desktop_drag",
     ] {
         assert_eq!(
             mcp::validate_tool(name, &json!({})).unwrap_err().code,

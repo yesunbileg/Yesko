@@ -11,7 +11,11 @@ SPEC = importlib.util.spec_from_file_location("yesko_bench", SCRIPT)
 bench = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bench)
 
-CURRENT = ("capture_screenshot", "desktop_snapshot", "desktop_zoom", "window_action")
+CURRENT = (
+    "app_launch", "app_list", "capture_screenshot", "desktop_snapshot",
+    "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
+)
+PRE_DESKTOP_CONTROLS = ("capture_screenshot", "desktop_snapshot", "desktop_zoom", "window_action")
 PRE_ZOOM = ("capture_screenshot", "desktop_snapshot", "window_action")
 SHA_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
@@ -27,18 +31,19 @@ def client_with_catalog(names):
 
 
 class BenchmarkReceipt(unittest.TestCase):
-    def test_current_profile_requires_all_four_and_no_extras_or_duplicates(self):
-        for catalog in [PRE_ZOOM, CURRENT + ("run_command",),
+    def test_current_profile_requires_all_nine_and_no_extras_or_duplicates(self):
+        for catalog in [PRE_ZOOM, PRE_DESKTOP_CONTROLS, CURRENT + ("run_command",),
                         CURRENT + ("desktop_snapshot",)]:
             with self.subTest(catalog=catalog):
                 with self.assertRaisesRegex(RuntimeError, "profile"):
                     client_with_catalog(catalog).setup()
         self.assertEqual(client_with_catalog(CURRENT[::-1]).setup(), list(CURRENT))
 
-    def test_only_a_different_build_can_use_a_known_three_tool_baseline(self):
+    def test_only_a_different_build_can_use_a_known_historical_baseline(self):
         self.assertTrue(hasattr(bench, "PRE_ZOOM_PROFILE"),
                         "historical pre-zoom baseline must be explicitly recognized")
-        profiles = (bench.LOCAL_PROFILE, bench.PRE_ZOOM_PROFILE)
+        profiles = (bench.LOCAL_PROFILE, bench.PRE_DESKTOP_CONTROLS_PROFILE, bench.PRE_ZOOM_PROFILE)
+        self.assertEqual(client_with_catalog(PRE_DESKTOP_CONTROLS).setup(profiles), list(PRE_DESKTOP_CONTROLS))
         self.assertEqual(client_with_catalog(PRE_ZOOM).setup(profiles), list(PRE_ZOOM))
         with self.assertRaisesRegex(RuntimeError, "profile"):
             client_with_catalog(PRE_ZOOM + ("run_command",)).setup(profiles)

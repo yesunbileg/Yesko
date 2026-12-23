@@ -5,11 +5,11 @@ use crate::{
     modern_mcp,
     session_core::SessionBinding,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, mpsc};
 use std::time::Duration;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -75,6 +75,7 @@ impl ToolFailure {
 pub struct CallContext {
     cancelled: Arc<AtomicBool>,
     shutdown: Option<Arc<AtomicBool>>,
+    remote_identity: Option<yesko_auth::session::SessionIdentity>,
 }
 impl CallContext {
     pub fn is_cancelled(&self) -> bool {
@@ -83,6 +84,9 @@ impl CallContext {
                 .shutdown
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+    pub(crate) fn remote_identity(&self) -> Option<&yesko_auth::session::SessionIdentity> {
+        self.remote_identity.as_ref()
     }
     pub(crate) fn cancel_flag(&self) -> &AtomicBool {
         &self.cancelled
@@ -199,11 +203,21 @@ impl Registry {
             .collect()
     }
     /// Trusted ingress only; remote must separately authorize its own grant.
+    #[cfg(test)]
     pub(crate) fn invoke_tool(
         &self,
         name: &str,
         args: Value,
         cancelled: Arc<AtomicBool>,
+    ) -> Result<Value, ToolFailure> {
+        self.invoke_tool_for_identity(name, args, cancelled, None)
+    }
+    pub(crate) fn invoke_tool_for_identity(
+        &self,
+        name: &str,
+        args: Value,
+        cancelled: Arc<AtomicBool>,
+        remote_identity: Option<yesko_auth::session::SessionIdentity>,
     ) -> Result<Value, ToolFailure> {
         // Web performs a fresh grant check before invocation. Never wait
         // behind another effect after that check; let the client see Busy.
@@ -213,6 +227,7 @@ impl Registry {
             &CallContext {
                 cancelled,
                 shutdown: None,
+                remote_identity,
             },
             false,
         )
@@ -653,6 +668,7 @@ fn dispatch<W: Write>(
                 context: CallContext {
                     cancelled: flag,
                     shutdown: shutdown.cloned(),
+                    remote_identity: None,
                 },
             };
             if tx.try_send(work).is_err() {
@@ -780,15 +796,21 @@ mod session_core_tests {
             .collect();
         assert_eq!(names, ["read_file", "search_stop"]);
         let flag = || Arc::new(AtomicBool::new(false));
-        assert!(registry
-            .invoke_tool("list_files", json!({}), flag())
-            .is_err());
-        assert!(registry
-            .invoke_tool("read_file", json!({"unexpected":1}), flag())
-            .is_err());
-        assert!(registry
-            .invoke_tool("read_file", json!({}), Arc::new(AtomicBool::new(true)))
-            .is_err());
+        assert!(
+            registry
+                .invoke_tool("list_files", json!({}), flag())
+                .is_err()
+        );
+        assert!(
+            registry
+                .invoke_tool("read_file", json!({"unexpected":1}), flag())
+                .is_err()
+        );
+        assert!(
+            registry
+                .invoke_tool("read_file", json!({}), Arc::new(AtomicBool::new(true)))
+                .is_err()
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         let expected = registry
             .invoke_tool("read_file", json!({}), flag())
@@ -962,6 +984,7 @@ mod daemon_gate_tests {
         let ctx = CallContext {
             cancelled: Arc::clone(&cancel),
             shutdown: None,
+            remote_identity: None,
         };
 
         let read_a = local.acquire(true, &ctx, false).unwrap().unwrap();

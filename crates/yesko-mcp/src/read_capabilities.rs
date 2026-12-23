@@ -16,10 +16,16 @@ use crate::{
 };
 
 /// Workspace and desktop capabilities available to authenticated Web clients.
-pub(crate) const WEB_TOOL_IDS: [&str; 24] = [
+pub(crate) const WEB_TOOL_IDS: [&str; 31] = [
+    "app_launch",
+    "app_list",
     "capture_screenshot",
     "create_directory",
     "delete_file",
+    "desktop_snapshot",
+    "desktop_ui",
+    "desktop_ui_action",
+    "desktop_wait",
     "desktop_zoom",
     "edit_block",
     "get_file_info",
@@ -40,12 +46,11 @@ pub(crate) const WEB_TOOL_IDS: [&str; 24] = [
     "search_stop",
     "search_text",
     "view_image",
+    "window_action",
     "write_file",
 ];
 pub(crate) fn capability(name: &str) -> Option<Capability> {
     let effect = match name {
-        "desktop_snapshot" => Effect::Read,
-        "window_action" => Effect::Destructive,
         #[cfg(feature = "native-clipboard")]
         crate::desktop_clipboard::ID => Effect::Destructive,
         _ if WEB_TOOL_IDS.contains(&name) => {

@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 pub mod accessibility;
+pub mod app_control;
 pub mod background;
 #[cfg(feature = "native-clipboard")]
 pub mod clipboard;

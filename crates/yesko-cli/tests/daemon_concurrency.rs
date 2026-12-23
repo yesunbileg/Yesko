@@ -241,8 +241,13 @@ fn three_live_shims_keep_negotiation_and_ids_isolated() {
     let replies: Vec<_> = shims.iter().map(|shim| shim.recv(2)).collect();
     let reference = tool_names(&replies[0]);
     for local in [
+        "app_launch",
+        "app_list",
         "capture_screenshot",
         "desktop_snapshot",
+        "desktop_ui",
+        "desktop_ui_action",
+        "desktop_wait",
         "desktop_zoom",
         "window_action",
     ] {
@@ -541,8 +546,13 @@ fn assert_cohosted_profiles(filesystem_root: bool) {
     assert_eq!(
         local_tools,
         BTreeSet::from([
+            "app_launch",
+            "app_list",
             "capture_screenshot",
             "desktop_snapshot",
+            "desktop_ui",
+            "desktop_ui_action",
+            "desktop_wait",
             "desktop_zoom",
             "window_action",
         ])
@@ -749,8 +759,13 @@ mod per_client_roots {
 
     fn expected_profile() -> BTreeSet<&'static str> {
         BTreeSet::from([
+            "app_launch",
+            "app_list",
             "capture_screenshot",
             "desktop_snapshot",
+            "desktop_ui",
+            "desktop_ui_action",
+            "desktop_wait",
             "desktop_zoom",
             "window_action",
         ])

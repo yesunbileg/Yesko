@@ -7,8 +7,8 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -209,6 +209,11 @@ impl SessionGrant {
             expires_at,
             revoked: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Opaque comparison-only identity from the trusted grant; carries no raw bearer.
+    pub fn identity(&self) -> &SessionIdentity {
+        &self.identity
     }
 
     pub fn revoke(&self) {

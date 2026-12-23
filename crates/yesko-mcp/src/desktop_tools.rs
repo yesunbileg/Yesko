@@ -5,10 +5,16 @@ use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use yesko_contract::mcp::{text_result, tools, validate_tool};
 use yesko_platform::{
-    hyprland::{logical_rect, process_birth, CommandRunner, Hyprland, WindowAction, WindowRefs},
+    accessibility::{self, UiSnapshot},
+    app_control,
+    hyprland::{
+        logical_rect, process_birth, CommandRunner, Hyprland, WaitOutcome, WindowAction,
+        WindowCondition, WindowRefs,
+    },
     image_preview::{Decoder, ImageContent, ImageError},
     screenshot::{
         linux::Grim, visible_zoom_region, Error as CaptureError, Rect, ScreenshotCapture,
@@ -16,9 +22,14 @@ use yesko_platform::{
     },
 };
 
-pub(crate) const LOCAL_TOOL_IDS: [&str; 4] = [
+pub(crate) const LOCAL_TOOL_IDS: [&str; 9] = [
+    "app_launch",
+    "app_list",
     "capture_screenshot",
     "desktop_snapshot",
+    "desktop_ui",
+    "desktop_ui_action",
+    "desktop_wait",
     "desktop_zoom",
     "window_action",
 ];
@@ -177,10 +188,8 @@ pub(crate) fn register_screenshot(
             if ctx.is_cancelled() {
                 return Err(capture_error(CaptureError::Cancelled));
             }
-            let runner = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-                .ok()
-                .and_then(|session| CommandRunner::new(&session).ok())
-                .ok_or_else(|| capture_error(CaptureError::NoDisplay))?;
+            let (runner, _) =
+                selected_session().map_err(|_| capture_error(CaptureError::NoDisplay))?;
             let mut hyprland = Hyprland::new(runner);
             let (monitors, locked) = hyprland
                 .zoom_layout()
@@ -260,72 +269,356 @@ fn window_action(args: &Value) -> Result<(String, WindowAction), ToolFailure> {
     Ok((parsed.window, action))
 }
 
+struct UiReceipt {
+    window: String,
+    prefix: String,
+    snapshot: UiSnapshot,
+}
+struct DesktopContext {
+    native: Hyprland<CommandRunner>,
+    refs: WindowRefs,
+    ui: Option<UiReceipt>,
+    owner: Option<yesko_auth::session::SessionIdentity>,
+}
+type Desktop = Arc<Mutex<Option<DesktopContext>>>;
+
+fn selected_session() -> Result<(CommandRunner, String), ToolFailure> {
+    match std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        Ok(signature) => CommandRunner::new(&signature)
+            .map(|runner| (runner, signature))
+            .map_err(|_| ToolFailure::External("Hyprland session unavailable.")),
+        Err(std::env::VarError::NotPresent) => CommandRunner::for_owner_session()
+            .map_err(|_| ToolFailure::External("No unambiguous owner Hyprland session.")),
+        _ => Err(ToolFailure::External("Hyprland session unavailable.")),
+    }
+}
+
+fn context<'a>(
+    slot: &'a mut Option<DesktopContext>,
+    owner: Option<&yesko_auth::session::SessionIdentity>,
+) -> Result<&'a mut DesktopContext, ToolFailure> {
+    if slot.as_ref().is_none_or(|d| d.owner.as_ref() != owner) {
+        // Never preserve a previous authenticated client's references on owner switch.
+        *slot = None;
+        let (runner, signature) = selected_session()?;
+        let refs = WindowRefs::new(&signature).map_err(|_| ToolFailure::Backend)?;
+        *slot = Some(DesktopContext {
+            native: Hyprland::new(runner),
+            refs,
+            ui: None,
+            owner: owner.cloned(),
+        });
+    }
+    slot.as_mut().ok_or(ToolFailure::Backend)
+}
+fn existing_context<'a>(
+    slot: &'a mut Option<DesktopContext>,
+    owner: Option<&yesko_auth::session::SessionIdentity>,
+) -> Result<&'a mut DesktopContext, ToolFailure> {
+    slot.as_mut()
+        .filter(|d| d.owner.as_ref() == owner)
+        .ok_or(ToolFailure::External(
+            "Call desktop_snapshot to get a window reference.",
+        ))
+}
+
+fn desktop_error(error: yesko_platform::hyprland::Error) -> ToolFailure {
+    use yesko_platform::hyprland::Error::*;
+    match error {
+        StaleReference => ToolFailure::External("Window changed. Call desktop_snapshot again."),
+        Locked => ToolFailure::External("Desktop locked or obscured."),
+        Cancelled => ToolFailure::External("Desktop observation cancelled."),
+        _ => ToolFailure::External("Hyprland target unavailable or unverified."),
+    }
+}
+fn validated(name: &str, args: &Value) -> Result<Value, ToolFailure> {
+    validate_tool(name, args).map_err(|_| ToolFailure::InvalidArguments)
+}
+fn validate(name: &str, args: &Value) -> Result<(), ToolFailure> {
+    validated(name, args).map(|_| ())
+}
+fn owner_runtime() -> PathBuf {
+    // AT-SPI transport verifies the canonical owner-only runtime directory.
+    PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }))
+}
+
 pub(crate) fn register_local(
     reg: &mut Registry,
     worker: Option<PathBuf>,
 ) -> Result<(), &'static str> {
     register_screenshot(reg, worker)?;
-    // One reference table for each stdio session; initialize only when a
-    // desktop operation is called so MCP discovery also works headless.
-    let desktop = Arc::new(Mutex::new(None::<(Hyprland<CommandRunner>, WindowRefs)>));
+    // One bounded reference table and one-use receipt per trusted registry.
+    // Shared Web cohost uses the existing owner-authenticated registry; the
+    // independent Secure Tunnel, Local sessions and OAuth grant filters stay intact.
+    let desktop: Desktop = Arc::new(Mutex::new(None));
     let observe = Arc::clone(&desktop);
     reg.register(Tool::new(
-        json!({"name":"desktop_snapshot","description":"List active Hyprland windows, workspaces and outputs. Window references can be used with window_action.",
-               "annotations":{"readOnlyHint":true,"openWorldHint":false},
-               "inputSchema":{"type":"object","additionalProperties":false}}),
-        |args| if args.as_object().is_some_and(|obj| obj.is_empty()) {
-            Ok(())
-        } else {
-            Err(ToolFailure::InvalidArguments)
-        },
+        tools()["desktop_snapshot"].clone(),
+        |args| validate("desktop_snapshot", args),
         move |_, ctx| {
-            let mut desktop = observe.lock().map_err(|_| ToolFailure::Backend)?;
+            let mut slot = observe
+                .try_lock()
+                .map_err(|_| ToolFailure::External("Desktop observation busy."))?;
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
-            let (hyprland, refs) = match desktop.as_mut() {
-                Some(desktop) => desktop,
-                None => {
-                    let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-                        .map_err(|_| ToolFailure::External("Hyprland session unavailable."))?;
-                    let runner = CommandRunner::new(&signature).map_err(|_| ToolFailure::Backend)?;
-                    let refs = WindowRefs::new(&signature).map_err(|_| ToolFailure::Backend)?;
-                    desktop.insert((Hyprland::new(runner), refs))
+            let desktop = context(&mut slot, ctx.remote_identity())?;
+            desktop.ui = None;
+            let snapshot = desktop.native.snapshot(&mut desktop.refs, process_birth);
+            match snapshot {
+                Ok(v) => Ok(text_result(&v.to_string())),
+                Err(_) => {
+                    *slot = None;
+                    Err(ToolFailure::External("Hyprland snapshot unavailable."))
                 }
-            };
-            let snapshot = hyprland.snapshot(refs, process_birth)
-                .map_err(|_| ToolFailure::External("Hyprland snapshot unavailable."))?;
-            Ok(text_result(&snapshot.to_string()))
+            }
+        },
+    )?)?;
+    let window_desktop = Arc::clone(&desktop);
+    reg.register(Tool::new(
+        tools()["window_action"].clone(),
+        |args| {
+            validate("window_action", args)?;
+            window_action(args).map(|_| ())
+        },
+        move |args, ctx| {
+            let (window, action) = window_action(&args)?;
+            let mut slot = window_desktop
+                .try_lock()
+                .map_err(|_| ToolFailure::External("Desktop observation busy."))?;
+            let desktop = existing_context(&mut slot, ctx.remote_identity())?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let (_, locked) = desktop.native.zoom_layout().map_err(desktop_error)?;
+            if locked {
+                return Err(ToolFailure::External("Desktop locked."));
+            }
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            desktop.ui = None;
+            let result = desktop
+                .native
+                .act_checked(&desktop.refs, &window, action, process_birth, || {
+                    ctx.is_cancelled()
+                })
+                .map_err(desktop_error)?;
+            Ok(text_result(
+                &result.desktop_response(action, &window).to_string(),
+            ))
         },
     )?)?;
     reg.register(Tool::new(
-        json!({"name":"window_action","description":"Focus, close, move or toggle floating on a window from desktop_snapshot.",
-               "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false},
-               "inputSchema":{"type":"object","additionalProperties":false,"required":["window","action"],
-                   "properties":{"window":{"type":"string","minLength":1,"maxLength":64},
-                   "action":{"type":"string","enum":["focus","close","move","toggle_floating"]},
-                   "workspace":{"type":"integer","minimum":1,"description":"Required for move."}}}}),
-        |args| window_action(args).map(|_| ()),
-        move |args, ctx| {
-            let (window, action) = window_action(&args)?;
-            let mut desktop = desktop.lock().map_err(|_| ToolFailure::Backend)?;
-            let (hyprland, refs) = desktop.as_mut()
-                .ok_or(ToolFailure::External("Call desktop_snapshot to get a window reference."))?;
+        tools()["app_list"].clone(),
+        |args| validate("app_list", args),
+        move |_, ctx| {
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
-            let result = hyprland.act(refs, &window, action, false, process_birth)
-                .map_err(|error| match error {
-                    yesko_platform::hyprland::Error::StaleReference =>
-                        ToolFailure::External("Window changed. Call desktop_snapshot again."),
-                    _ => ToolFailure::External("Hyprland action failed. Check desktop_snapshot."),
-                })?;
-            Ok(text_result(&result.desktop_response(action, &window).to_string()))
+            let apps = app_control::list_apps()
+                .map_err(|_| ToolFailure::External("Installed application catalog unavailable."))?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            Ok(text_result(&json!({"apps":apps}).to_string()))
+        },
+    )?)?;
+    let launcher_desktop = Arc::clone(&desktop);
+    reg.register(Tool::new(
+        tools()["app_launch"].clone(),
+        |args| validate("app_launch", args),
+        move |args, ctx| {
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let id = args["id"].as_str().ok_or(ToolFailure::InvalidArguments)?;
+            let mut slot = launcher_desktop
+                .try_lock()
+                .map_err(|_| ToolFailure::External("Desktop observation busy."))?;
+            let desktop = context(&mut slot, ctx.remote_identity())?;
+            let (_, locked) = desktop.native.zoom_layout().map_err(desktop_error)?;
+            if locked {
+                return Err(ToolFailure::External("Desktop locked."));
+            }
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            desktop.ui = None;
+            // The owner explicitly selected an installed desktop ID; launch is
+            // not a background-focus guarantee or a workspace file operation.
+            let result = app_control::launch_app_checked(id, ctx.cancel_flag(), || {
+                desktop
+                    .native
+                    .check_effect_surface(Instant::now() + Duration::from_secs(1))
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "desktop locked or obscured",
+                        )
+                    })
+            })
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => ToolFailure::NotFound,
+                std::io::ErrorKind::InvalidInput => ToolFailure::InvalidArguments,
+                _ => ToolFailure::External(
+                    "Application launch refused or outcome uncertain. Inspect before retrying.",
+                ),
+            })?;
+            Ok(text_result(&json!(result).to_string()))
+        },
+    )?)?;
+    let wait_desktop = Arc::clone(&desktop);
+    reg.register(Tool::new(
+        tools()["desktop_wait"].clone(),|args|validate("desktop_wait",args),move|args,ctx|{
+            let args=validated("desktop_wait",&args)?;
+            let window=args["window"].as_str().ok_or(ToolFailure::InvalidArguments)?;
+            let condition=match args["condition"].as_str(){
+                Some("active")=>WindowCondition::Active,
+                Some("closed")=>WindowCondition::Closed,
+                _=>return Err(ToolFailure::InvalidArguments),
+            };
+            let timeout=Duration::from_millis(args["timeout_ms"].as_u64().ok_or(ToolFailure::InvalidArguments)?);
+            let mut slot=wait_desktop.try_lock().map_err(|_|ToolFailure::External("Desktop observation busy."))?;
+            let desktop=existing_context(&mut slot,ctx.remote_identity())?;
+            desktop.ui=None;
+            let matched=desktop.native.wait_for_window(&desktop.refs,window,condition,timeout,||ctx.is_cancelled(),process_birth)
+                .map_err(desktop_error)?==WaitOutcome::Matched;
+            Ok(text_result(&json!({"window":window,"condition":args["condition"],"matched":matched,"status":if matched{"matched"}else{"timed_out"}}).to_string()))
+        }
+    )?)?;
+    let ui_desktop = Arc::clone(&desktop);
+    reg.register(Tool::new(
+        tools()["desktop_ui"].clone(),|args|validate("desktop_ui",args),move|args,ctx|{
+            let window=args["window"].as_str().ok_or(ToolFailure::InvalidArguments)?;
+            let mut slot=ui_desktop.try_lock().map_err(|_|ToolFailure::External("Desktop observation busy."))?;
+            let desktop=existing_context(&mut slot,ctx.remote_identity())?;
+            desktop.ui=None;
+            let runtime=owner_runtime();
+            let socket=accessibility::discover_owner_ui_socket(&runtime)
+                .map_err(|_|ToolFailure::External("Owner accessibility bus unavailable."))?;
+            let snapshot=accessibility::inspect_owner_ui(&runtime,&socket,|deadline:Instant|{
+                if ctx.is_cancelled(){return Err(accessibility::Error::Policy("cancelled"));}
+                desktop.native.foreground_window(&desktop.refs,window,deadline,process_birth)
+                    .map_err(|_|accessibility::Error::Policy("unverified foreground"))
+            }).map_err(|_|ToolFailure::External("Target accessibility structure unavailable or unverified."))?;
+            if ctx.is_cancelled(){return Err(ToolFailure::Backend);}
+            let mut random=[0u8;16];
+            getrandom::getrandom(&mut random).map_err(|_|ToolFailure::Backend)?;
+            let prefix=format!("u{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>());
+            let mut nodes=Vec::new();
+            for(index,node)in snapshot.nodes().iter().enumerate(){
+                let mut value=json!(node);
+                if node.actionable {value["node"]=json!(format!("{prefix}-{index}"));}
+                nodes.push(value);
+            }
+            let result=json!({"window":window,"nodes":nodes,"truncated":snapshot.truncated(),"labelsAvailable":false});
+            if snapshot.nodes().iter().any(|node|node.actionable){
+                desktop.ui=Some(UiReceipt{window:window.to_owned(),prefix,snapshot});
+            }
+            Ok(text_result(&result.to_string()))
+        }
+    )?)?;
+    reg.register(Tool::new(
+        tools()["desktop_ui_action"].clone(),
+        |args| validate("desktop_ui_action", args),
+        move |args, ctx| {
+            let window = args["window"]
+                .as_str()
+                .ok_or(ToolFailure::InvalidArguments)?;
+            let node = args["node"].as_str().ok_or(ToolFailure::InvalidArguments)?;
+            let (prefix, index) = node.rsplit_once('-').ok_or(ToolFailure::InvalidArguments)?;
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| ToolFailure::InvalidArguments)?;
+            let mut slot = desktop
+                .try_lock()
+                .map_err(|_| ToolFailure::External("Desktop observation busy."))?;
+            let desktop = existing_context(&mut slot, ctx.remote_identity())?;
+            let receipt = desktop
+                .ui
+                .as_ref()
+                .filter(|receipt| {
+                    receipt.window == window
+                        && receipt.prefix == prefix
+                        && receipt
+                            .snapshot
+                            .nodes()
+                            .get(index)
+                            .is_some_and(|node| node.actionable)
+                })
+                .ok_or(ToolFailure::External(
+                    "UI snapshot expired or invalid. Call desktop_ui again.",
+                ))?;
+            let _ = receipt;
+            // Consume before dispatch, including cancellation or failed verification.
+            let receipt = desktop.ui.take().ok_or(ToolFailure::Backend)?;
+            if ctx.is_cancelled() {
+                return Err(ToolFailure::Backend);
+            }
+            let runtime = owner_runtime();
+            let socket = accessibility::discover_owner_ui_socket(&runtime)
+                .map_err(|_| ToolFailure::External("Owner accessibility bus unavailable."))?;
+            let accepted = accessibility::activate_owner_ui_node(
+                &runtime,
+                &socket,
+                receipt.snapshot,
+                index,
+                |deadline: Instant| {
+                    if ctx.is_cancelled() {
+                        return Err(accessibility::Error::Policy("cancelled"));
+                    }
+                    desktop
+                        .native
+                        .foreground_window(&desktop.refs, window, deadline, process_birth)
+                        .map_err(|_| accessibility::Error::Policy("unverified foreground"))
+                },
+            )
+            .map_err(|_| {
+                ToolFailure::External(
+                    "UI action refused or delivery uncertain; inspect before retrying.",
+                )
+            })?;
+            if !accepted {
+                return Err(ToolFailure::External("Application refused UI action."));
+            }
+            Ok(text_result(
+                &json!({"window":window,"accepted":true,"postconditionVerified":false}).to_string(),
+            ))
         },
     )?)?;
     Ok(())
 }
-
+#[cfg(test)]
+mod desktop_scope_tests {
+    use super::*;
+    use yesko_auth::session::{Principal, SessionIdentity};
+    #[test]
+    fn cached_reference_context_is_not_shared_across_authenticated_sessions() {
+        let identity = |token: &str, sid: &str| {
+            SessionIdentity::new(
+                Principal::verified_remote("example", "https://fixture.invalid/mcp", token)
+                    .unwrap(),
+                sid,
+            )
+            .unwrap()
+        };
+        let first = identity("synthetic-token-a", "session-a");
+        let token_changed = identity("synthetic-token-b", "session-a");
+        let sid_changed = identity("synthetic-token-a", "session-b");
+        let mut slot = Some(DesktopContext {
+            native: Hyprland::new(CommandRunner::new("synthetic-session").unwrap()),
+            refs: WindowRefs::new("synthetic-session").unwrap(),
+            ui: None,
+            owner: Some(first.clone()),
+        });
+        assert!(existing_context(&mut slot, Some(&first)).is_ok());
+        assert!(existing_context(&mut slot, Some(&token_changed)).is_err());
+        assert!(existing_context(&mut slot, Some(&sid_changed)).is_err());
+        assert!(existing_context(&mut slot, None).is_err());
+        assert!(existing_context(&mut slot, Some(&first)).is_ok());
+    }
+}
 // Test the crop and the selected output without inspecting a live desktop.
 #[cfg(test)]
 mod zoom_tests {

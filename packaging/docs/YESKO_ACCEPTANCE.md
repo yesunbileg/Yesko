@@ -26,12 +26,13 @@ dependency. OmniMCP is a contract reference, not a second service.
 
 ## Connections and tools
 
-- Local stdio must advertise exactly `capture_screenshot`,
-  `desktop_snapshot`, `desktop_zoom`, and `window_action`. Confirm exact
-  owner-socket identity independently of standalone plugin registration.
-- Web's compiled catalog contains 24 tools: 10 file, 7 process, 5 search,
-  and 2 desktop. The running registry must expose only the authorized
-  subset. Check exact source paths, bounded byte/line reads, continuation
+- Local stdio must advertise exactly nine desktop/app tools:
+  `capture_screenshot`, `desktop_snapshot`, `desktop_zoom`, `window_action`,
+  `app_list`, `app_launch`, `desktop_wait`, `desktop_ui`, `desktop_ui_action`.
+  Confirm exact owner-socket identity independently of standalone registration.
+- Web's compiled catalog contains 31 tools: 10 file, 7 process, 5 search,
+  and 9 desktop/app. Legacy 24-name selections must remain unchanged.
+  The running registry must expose only the explicitly authorized subset. Check exact source paths, bounded byte/line reads, continuation
   cursors, job results, and explicit errors. Missing programs must not
   produce a successful-looking empty job. Never widen a file root or scope
   to get a test to pass.

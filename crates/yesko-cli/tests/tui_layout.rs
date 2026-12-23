@@ -71,7 +71,7 @@ fn roomy_overlays_keep_the_donor_rules_and_insets_without_losing_controls() {
     let cases = [
         (&[' '][..], "MODULES", "1 Remote Desktop"),
         (&[' ', '1'][..], "REMOTE DESKTOP", "Press C for native Web"),
-        (&['d'][..], "DEVELOPER TOOLS", "Web MCP tool catalog (24)"),
+        (&['d'][..], "DEVELOPER TOOLS", "Web MCP tool catalog (31)"),
         (&['?'][..], "KEYBOARD HELP", "Yesko tui"),
     ];
     for (keys, heading, content) in cases {
@@ -766,6 +766,21 @@ fn dashboard_combines_observed_activity_without_mixing_connection_state() {
         }),
         "{wide}"
     );
+    // The newly opt-in Web snapshot capability can show a real secure count.
+    // Absence must remain unknown for the older 24-name profile.
+    let mut expanded_receipt = secure_only.clone();
+    expanded_receipt["secureActivity"]["toolCalls"]["desktop_snapshot"] = json!(2);
+    let wide = render(&State::default(), &expanded_receipt, 132, 30)
+        .rows
+        .join("\n");
+    assert!(
+        wide.lines().any(|line| {
+            line.split('│').nth(1).is_some_and(|panel| {
+                panel.split_whitespace().collect::<Vec<_>>() == ["SNAPSHOT", "2"]
+            })
+        }),
+        "{wide}"
+    );
     // Older verified receipts have counts but no recent rows.
     secure_only["secureActivity"]["events"] = serde_json::Value::Null;
     let dashboard = render(&State::default(), &secure_only, 80, 24)
@@ -783,11 +798,11 @@ fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access(
     let mut state = State::default();
     state.key('d');
     let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
-    let local = screen.find("Local MCP tools (4)").expect(&screen);
+    let local = screen.find("Local MCP tools (9)").expect(&screen);
     let secure = screen
-        .find("Secure Tunnel tool catalog (max 24)")
+        .find("Secure Tunnel tool catalog (max 31)")
         .expect(&screen);
-    let web = screen.find("Web MCP tool catalog (24)").expect(&screen);
+    let web = screen.find("Web MCP tool catalog (31)").expect(&screen);
     assert!(local < secure && secure < web, "{screen}");
     assert!(screen[local..secure].contains("window_action"), "{screen}");
     assert!(!screen[local..secure].contains("run_command"), "{screen}");
@@ -797,7 +812,7 @@ fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access(
     );
     assert!(!screen[secure..web].contains("run_command"), "{screen}");
     assert!(screen[web..].contains("run_command"), "{screen}");
-    assert!(!screen[web..].contains("window_action"), "{screen}");
+    assert!(screen[web..].contains("window_action"), "{screen}");
     assert!(screen[web..].contains("OAuth grant"), "{screen}");
 }
 

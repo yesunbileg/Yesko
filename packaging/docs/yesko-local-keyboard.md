@@ -1,7 +1,6 @@
 # Local keyboard navigation: policy slice, native transport held
 
-Yesko does **not** expose a keyboard tool or change the four-tool Local
-catalog. The new Rust policy is compiled only into a synthetic compositor
+Yesko does **not** expose a raw keyboard tool; this keyboard policy itself does not add an MCP method. The new Rust policy is compiled only into a synthetic compositor
 test. It never opens a display, reads keys or clipboard contents, types
 text, changes window focus, or starts a helper. It accepts one explicit
 navigation tap, not a chord, command, string, repeat, or release-all action.

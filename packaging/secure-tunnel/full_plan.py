@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shlex
 import stat
 import sys
@@ -24,6 +25,21 @@ KEY_SOURCE = CONFIG + "/runtime-api-key"
 HEALTH_DIR = "yesko-secure-supervisor"
 FD_NAME = "yesko-secure-mcp"
 PRIVATE_WEB_STATE = ".yesko-web-private"
+# Existing grants remain explicit; the expanded catalog adds only named tools.
+LEGACY_WEB_TOOL_IDS = frozenset((
+    "capture_screenshot", "create_directory", "delete_file", "desktop_zoom",
+    "edit_block", "get_file_info", "list_files", "list_searches",
+    "move_file", "process_input", "process_output", "process_sessions",
+    "process_start", "process_stop", "read_file", "read_multiple_files",
+    "run_command", "run_long_command", "search_results", "search_start",
+    "search_stop", "search_text", "view_image", "write_file",
+))
+DESKTOP_WEB_ADDITIONS = frozenset((
+    "app_list", "app_launch", "desktop_snapshot", "window_action",
+    "desktop_wait", "desktop_ui", "desktop_ui_action",
+))
+FULL_WEB_TOOL_IDS = LEGACY_WEB_TOOL_IDS | DESKTOP_WEB_ADDITIONS
+
 MAX_PROFILE_BYTES = 64 * 1024
 MAX_POLICY_BYTES = 256 * 1024
 
@@ -97,11 +113,10 @@ def validate_documents(worker, policy, desktop_home):
     elif root.is_relative_to(state) or state.is_relative_to(root):
         raise ValueError("workspace and state must be separate")
     caps = worker["capabilities"]
-    if (not isinstance(caps, list) or not 1 <= len(caps) <= 24
-            or any(not isinstance(item, str) or not item.isascii() or not item.isidentifier()
-                   for item in caps)
+    if (not isinstance(caps, list) or not 1 <= len(caps) <= len(FULL_WEB_TOOL_IDS)
+            or any(not isinstance(item, str) or item not in FULL_WEB_TOOL_IDS for item in caps)
             or len(caps) != len(set(caps))):
-        raise ValueError("expected 1–24 unique capability names")
+        raise ValueError("expected unique supported, explicitly selected Web capability names")
     if not isinstance(policy, dict) or set(policy) != {"allowedDirectories", "blockedCommands"}:
         raise ValueError("expected exactly allowedDirectories and blockedCommands in the policy")
     dirs = policy["allowedDirectories"]
@@ -163,6 +178,12 @@ def render(tunnel_id, desktop_uid, desktop_gid, supervisor_uid, supervisor_gid,
     desktop_env = ["PATH=/usr/bin:/bin", f"HOME={home}"]
     if desktop is not None:
         desktop_env.extend(desktop_args(desktop))
+        current = desktop.get("XDG_CURRENT_DESKTOP", "")
+        if current:
+            if (not isinstance(current, str) or len(current) > 128
+                    or re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*", current) is None):
+                raise ValueError("invalid desktop identity")
+            desktop_env.append(f"XDG_CURRENT_DESKTOP={current}")
     # env(1) execs in place, preserving LISTEN_PID and the inherited FD. These
     # three names alone are expanded by systemd, not a shell.
     fd_env = ' "LISTEN_PID=${LISTEN_PID}" "LISTEN_FDS=${LISTEN_FDS}" "LISTEN_FDNAMES=${LISTEN_FDNAMES}"'

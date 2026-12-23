@@ -2,7 +2,7 @@
 //! Callers supply observed responses; this crate never invokes a provider.
 
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use yesko_contract::mcp::tools;
 
 const COMPACT: &[&str] = &[
@@ -78,6 +78,15 @@ pub fn verify_compact_inventory(result: &Value) -> Check {
 
 /// Check a `tools/list` result from a Web session granted the complete catalog.
 pub fn verify_web_inventory(result: &Value) -> Check {
+    let expected = tools().as_object().expect("embedded Web catalog");
+    let names = expected.keys().map(String::as_str).collect::<Vec<_>>();
+    verify_web_selection(result, &names)
+}
+
+/// Verify the *explicit* owner-approved Web selection, not a guessed profile
+/// or a permissive subset. Existing 24-name grants and expanded 31-name grants
+/// use the same catalog and must match the supplied selection exactly.
+pub fn verify_web_selection(result: &Value, approved: &[&str]) -> Check {
     let rows = inventory(result)?;
     if rows.keys().any(|name| {
         name.starts_with("memory_")
@@ -88,7 +97,13 @@ pub fn verify_web_inventory(result: &Value) -> Check {
         return Err(VerifyError::ForbiddenName);
     }
     let expected = tools().as_object().expect("embedded Web catalog");
-    if rows.len() != expected.len() || !rows.keys().all(|name| expected.contains_key(*name)) {
+    let selection = approved.iter().copied().collect::<BTreeSet<_>>();
+    if selection.is_empty()
+        || selection.len() != approved.len()
+        || !selection.iter().all(|name| expected.contains_key(*name))
+        || rows.len() != selection.len()
+        || !rows.keys().all(|name| selection.contains(name))
+    {
         return Err(VerifyError::InventoryMismatch);
     }
     for (name, row) in rows {

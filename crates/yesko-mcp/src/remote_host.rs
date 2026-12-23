@@ -3,7 +3,7 @@
 //! real OAuth verification, clocks and transport cancellation. No listener.
 use super::*;
 use crate::modern_mcp::{self, Request as ModernRequest};
-use crate::server::{web_capability, ServerConfig};
+use crate::server::{ServerConfig, web_capability};
 use std::sync::{Arc, Mutex};
 
 const MAX_REQUEST_IDS: usize = 4096;
@@ -276,6 +276,7 @@ impl RemoteHost {
 struct SharedBackend {
     scope: Scope,
     registry: Arc<crate::dispatch::Registry>,
+    identity: Option<yesko_auth::session::SessionIdentity>,
 }
 impl SharedBackend {
     fn new(scope: Scope, config: ServerConfig) -> Result<Self, &'static str> {
@@ -287,7 +288,11 @@ impl SharedBackend {
             return Err("remote workspace must be a canonical existing directory");
         }
         let registry = Arc::new(crate::server::build_web_registry(config)?);
-        Ok(Self { scope, registry })
+        Ok(Self {
+            scope,
+            registry,
+            identity: None,
+        })
     }
     fn descriptors(&self) -> Result<Vec<(Value, Capability)>, &'static str> {
         self.registry
@@ -332,9 +337,12 @@ impl ToolBackend for SharedBackend {
                     cancel.store(true, Ordering::Release);
                 }
             });
-            let result =
-                self.registry
-                    .invoke_tool(name, action.args().clone(), Arc::clone(cancelled));
+            let result = self.registry.invoke_tool_for_identity(
+                name,
+                action.args().clone(),
+                Arc::clone(cancelled),
+                self.identity.clone(),
+            );
             drop(done);
             result
         });
@@ -377,14 +385,24 @@ impl SharedRemoteHost {
         grant: SessionGrant,
         registry: Arc<crate::dispatch::Registry>,
     ) -> Result<Self, &'static str> {
-        Self::from_backend(policy, session_id, grant, SharedBackend { scope, registry })
+        Self::from_backend(
+            policy,
+            session_id,
+            grant,
+            SharedBackend {
+                scope,
+                registry,
+                identity: None,
+            },
+        )
     }
     fn from_backend(
         policy: HttpPolicy,
         session_id: &str,
         grant: SessionGrant,
-        backend: SharedBackend,
+        mut backend: SharedBackend,
     ) -> Result<Self, &'static str> {
+        backend.identity = Some(grant.identity().clone());
         let host = RemoteHost::new(
             policy,
             session_id,

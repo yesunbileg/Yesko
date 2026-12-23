@@ -140,6 +140,37 @@ class FullSecurePlanTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.make(**overrides)
 
+    def test_explicit_desktop_catalog_preserves_legacy_and_rejects_unknown(self):
+        legacy = sorted(plan.LEGACY_WEB_TOOL_IDS)
+        added = sorted(plan.DESKTOP_WEB_ADDITIONS)
+        self.assertEqual((len(legacy), len(added)), (24, 7))
+        schema = json.loads((ROOT.parents[1] / "crates/yesko-contract/schemas/web.json").read_text())
+        self.assertEqual(set(schema), plan.FULL_WEB_TOOL_IDS)
+        baseline = self.make(worker=PROFILE | {"capabilities": legacy})
+        selected = self.make(worker=PROFILE | {"capabilities": legacy+added})
+        self.assertEqual(json.loads(baseline["profile.json"])["capabilities"], legacy)
+        self.assertEqual(json.loads(selected["profile.json"])["capabilities"], legacy+added)
+        for name in baseline:
+            if name != "profile.json":
+                self.assertEqual(baseline[name], selected[name])
+        for bad in (["app_launch", "app_launch"], ["desktop_keyboard"], ["unknown_tool"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.make(worker=PROFILE | {"capabilities": bad})
+
+    def test_desktop_identity_is_optional_and_bounded(self):
+        desktop = {"XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}",
+                   "WAYLAND_DISPLAY": "wayland-1", "XDG_CURRENT_DESKTOP": "Hyprland:wlroots",
+                   "XDG_DATA_HOME": "/custom/private-data",
+                   "DBUS_SESSION_BUS_ADDRESS": "private-bus-not-copied"}
+        unit = self.make(desktop=desktop)["yesko-secure-worker.service"]
+        self.assertIn('"XDG_CURRENT_DESKTOP=Hyprland:wlroots"', unit)
+        self.assertNotIn("XDG_CURRENT_DESKTOP=", self.make()["yesko-secure-worker.service"])
+        self.assertNotIn("private-data", unit)
+        self.assertNotIn("private-bus-not-copied", unit)
+        for invalid in ("Hyprland\n[Service]", "Hyprland:", "a"*129):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.make(desktop=desktop | {"XDG_CURRENT_DESKTOP": invalid})
+
     def test_stage_refuses_existing_destination_and_keeps_files_private(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp).resolve() / "staged"

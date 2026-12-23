@@ -1,6 +1,9 @@
 //! Direct Hyprland socket1 client. Only typed window actions and the small
 //! set of desktop inventory requests used by this adapter can reach the socket.
-use super::{Error, Provider, Runner, WindowAction, SNAPSHOT_BATCH, ZOOM_LAYOUT_BATCH};
+use super::{
+    EFFECT_GUARD_BATCH, Error, FOREGROUND_BATCH, Provider, Runner, SNAPSHOT_BATCH, WindowAction,
+    ZOOM_LAYOUT_BATCH,
+};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -49,8 +52,42 @@ impl CommandRunner {
         })
     }
 
+    /// Explicit configured session or exactly one verified owner IPC endpoint.
+    pub fn for_owner_session() -> Result<(Self, String), Error> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", uid())));
+        if !runtime.is_absolute() || runtime.components().any(|c| c == Component::ParentDir) {
+            return Err(Error::Invalid("runtime directory"));
+        }
+        verify_private_runtime_dir(&runtime)?;
+        let signature = match std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => unique_instance(&runtime)?,
+            Err(std::env::VarError::NotUnicode(_)) => return Err(Error::Invalid("session")),
+        };
+        if signature.len() > 128 {
+            return Err(Error::Invalid("session"));
+        }
+        let runner = Self::new(&signature)?;
+        if runner.runtime_dir != runtime {
+            return Err(Error::Invalid("runtime directory"));
+        }
+        let raw = runner.request_until("j/version", Instant::now() + Duration::from_secs(1))?;
+        let v: serde_json::Value = serde_json::from_str(&raw).map_err(|_| Error::Json)?;
+        if !v["commit"].as_str().is_some_and(|s| {
+            (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(Error::Unsupported);
+        }
+        Ok((runner, signature))
+    }
     fn request(&self, request: &str) -> Result<String, Error> {
-        let deadline = Instant::now() + IPC_TIMEOUT;
+        self.request_until(request, Instant::now() + IPC_TIMEOUT)
+    }
+    fn request_until(&self, request: &str, deadline: Instant) -> Result<String, Error> {
+        let deadline = deadline.min(Instant::now() + IPC_TIMEOUT);
+        remaining(deadline)?;
         let runtime = &self.runtime_dir;
         let hypr = runtime.join("hypr");
         let instance = hypr.join(&self.session);
@@ -100,6 +137,14 @@ impl Runner for CommandRunner {
         }
     }
 
+    fn run_until(&mut self, argv: &[String], deadline: Instant) -> Result<String, Error> {
+        if let [flag, batch] = argv {
+            if flag == "--batch" && (batch == FOREGROUND_BATCH || batch == EFFECT_GUARD_BATCH) {
+                return self.request_until(&format!("[[BATCH]]{batch}"), deadline);
+            }
+        }
+        Err(Error::Unsupported)
+    }
     fn dispatch_window(
         &mut self,
         action: WindowAction,
@@ -113,6 +158,47 @@ impl Runner for CommandRunner {
     }
 }
 
+fn unique_instance(runtime: &Path) -> Result<String, Error> {
+    let owner = uid();
+    let hypr = runtime.join("hypr");
+    verify_directory(&hypr, owner, 0o022)?;
+    let mut selected = None;
+    for (index, entry) in fs::read_dir(&hypr).map_err(ipc_error)?.enumerate() {
+        if index >= 64 {
+            return Err(Error::Unsupported);
+        }
+        let entry = entry.map_err(ipc_error)?;
+        let file_type = entry.file_type().map_err(ipc_error)?;
+        if file_type.is_symlink() {
+            return Err(Error::Unsupported);
+        }
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::Invalid("session"))?;
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(Error::Invalid("session"));
+        }
+        verify_directory(&entry.path(), owner, 0o022)?;
+        match fs::symlink_metadata(entry.path().join(".socket.sock")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(m) if m.file_type().is_socket() && m.uid() == owner => {}
+            _ => return Err(Error::Ipc),
+        }
+        if selected.replace(name).is_some() {
+            return Err(Error::Unsupported);
+        }
+    }
+    selected.ok_or(Error::Unsupported)
+}
 fn uid() -> libc::uid_t {
     // SAFETY: geteuid has no memory arguments.
     unsafe { libc::geteuid() }
@@ -255,6 +341,18 @@ fn read_reply(stream: &mut UnixStream, deadline: Instant, limit: usize) -> Resul
 mod tests {
     use super::*;
 
+    #[test]
+    fn uniquely_owned_instance_or_refuse_multiple() {
+        let runtime = tempfile::tempdir().unwrap();
+        let hypr = runtime.path().join("hypr");
+        fs::create_dir_all(hypr.join("first")).unwrap();
+        fs::create_dir_all(hypr.join("stale")).unwrap();
+        assert!(unique_instance(runtime.path()).is_err());
+        let _one = std::os::unix::net::UnixListener::bind(hypr.join("first/.socket.sock")).unwrap();
+        assert_eq!(unique_instance(runtime.path()).unwrap(), "first");
+        let _two = std::os::unix::net::UnixListener::bind(hypr.join("stale/.socket.sock")).unwrap();
+        assert!(unique_instance(runtime.path()).is_err());
+    }
     #[test]
     fn socket_reply_fails_closed_when_over_budget() {
         let (mut client, mut peer) = UnixStream::pair().unwrap();

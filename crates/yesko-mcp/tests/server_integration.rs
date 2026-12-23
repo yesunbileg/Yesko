@@ -72,9 +72,15 @@ fn discovery_advertises_the_complete_web_contract() {
     assert_eq!(
         names,
         [
+            "app_launch",
+            "app_list",
             "capture_screenshot",
             "create_directory",
             "delete_file",
+            "desktop_snapshot",
+            "desktop_ui",
+            "desktop_ui_action",
+            "desktop_wait",
             "desktop_zoom",
             "edit_block",
             "get_file_info",
@@ -95,6 +101,7 @@ fn discovery_advertises_the_complete_web_contract() {
             "search_stop",
             "search_text",
             "view_image",
+            "window_action",
             "write_file",
         ]
     );

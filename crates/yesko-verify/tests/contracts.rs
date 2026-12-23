@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use yesko_contract::mcp;
 use yesko_verify::{
     verify_compact_inventory, verify_exact_golden, verify_mcp_error, verify_status,
-    verify_web_inventory, VerifyError,
+    verify_web_inventory, verify_web_selection, VerifyError,
 };
 
 fn fixture(text: &str) -> Value {
@@ -103,6 +103,64 @@ fn web_inventory_requires_exact_names_and_annotations() {
             Err(VerifyError::InventoryMismatch)
         );
     }
+}
+
+#[test]
+fn legacy_and_opt_in_web_grants_require_exact_explicit_selection() {
+    let spec = fixture(include_str!("fixtures/web-inventory-contract.json"));
+    let names = |key: &str| -> Vec<&str> {
+        spec[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect()
+    };
+    let legacy = names("legacy_tools");
+    let expanded = names("tools");
+    assert_eq!((legacy.len(), expanded.len()), (24, 31));
+    let listing = |names: &[&str]| json!({"tools": names.iter().map(|name|mcp::tools()[*name].clone()).collect::<Vec<_>>()});
+    let old = listing(&legacy);
+    let full = listing(&expanded);
+    assert_eq!(
+        verify_web_inventory(&old),
+        Err(VerifyError::InventoryMismatch)
+    );
+    assert_eq!(verify_web_inventory(&full), Ok(()));
+    assert_eq!(verify_web_selection(&old, &legacy), Ok(()));
+    assert_eq!(verify_web_selection(&full, &expanded), Ok(()));
+    assert_eq!(
+        verify_web_selection(&full, &legacy),
+        Err(VerifyError::InventoryMismatch)
+    );
+    assert_eq!(
+        verify_web_selection(&old, &expanded),
+        Err(VerifyError::InventoryMismatch)
+    );
+    let chosen = &["list_files", "desktop_ui"];
+    assert_eq!(verify_web_selection(&listing(chosen), chosen), Ok(()));
+    assert_eq!(
+        verify_web_selection(&listing(chosen), &["list_files", "list_files"]),
+        Err(VerifyError::InventoryMismatch)
+    );
+    assert_eq!(
+        verify_web_selection(&listing(chosen), &["list_files", "unknown_tool"]),
+        Err(VerifyError::InventoryMismatch)
+    );
+    assert_eq!(
+        verify_web_selection(&json!({"tools":[]}), &[]),
+        Err(VerifyError::InventoryMismatch)
+    );
+    let mut altered = old.clone();
+    altered["tools"][0]["annotations"]["readOnlyHint"] = json!(false);
+    assert_eq!(
+        verify_web_selection(&altered, &legacy),
+        Err(VerifyError::AnnotationMismatch)
+    );
+    assert_eq!(
+        verify_web_selection(&json!({"tools":[{"name":"agent_start"}]}), &["agent_start"]),
+        Err(VerifyError::ForbiddenName)
+    );
 }
 
 #[test]

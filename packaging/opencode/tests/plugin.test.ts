@@ -56,7 +56,8 @@ describe("Yesko OpenCode native plugin", () => {
       expect(plugin.client.isLoaded()).toBe(true);
       expect(plugin.skippedDuplicateRegistration).toBe(false);
       expect(Object.keys(plugin.tools).sort()).toEqual([
-        "yesko_capture_screenshot", "yesko_desktop_snapshot", "yesko_desktop_zoom", "yesko_window_action",
+        "yesko_app_launch", "yesko_app_list", "yesko_capture_screenshot", "yesko_desktop_snapshot",
+        "yesko_desktop_ui", "yesko_desktop_ui_action", "yesko_desktop_wait", "yesko_desktop_zoom", "yesko_window_action",
       ]);
       const invalidCapture = await plugin.client.callTool("capture_screenshot", {
         target: { kind: "region", x: 0, y: 0, width: 0, height: 1 },

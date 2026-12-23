@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 
+from full_plan import LEGACY_WEB_TOOL_IDS, FULL_WEB_TOOL_IDS
 from full_preflight import (SOCKET, exact_socket, owner_cgroup, read_owner_manager_inheritable,
                             read_transport, validate_proc_identity)
 
@@ -29,14 +30,6 @@ MARKER = "yesko-native-canary.txt"
 MARKER_TEXT = "yesko-full-native-fixture-v1"
 COMMAND_TEXT = "yesko-native-printf-ok"
 PROTOCOL = "2025-06-18"
-IDS = {
-    "capture_screenshot", "create_directory", "delete_file", "desktop_zoom",
-    "edit_block", "get_file_info", "list_files", "list_searches", "move_file",
-    "process_input", "process_output", "process_sessions", "process_start",
-    "process_stop", "read_file", "read_multiple_files", "run_command",
-    "run_long_command", "search_results", "search_start", "search_stop",
-    "search_text", "view_image", "write_file",
-}
 
 
 class CheckError(ValueError):
@@ -145,11 +138,12 @@ def check_allowed(args):
     binary = check_binary(args.yesko)
     with through_shim(binary) as call:
         tools = call(rpc(2, "tools/list", {})).get("result", {}).get("tools", [])
+        expected = FULL_WEB_TOOL_IDS if args.expanded_desktop_catalog else LEGACY_WEB_TOOL_IDS
         require(
-            len(tools) == 24
-            and {item.get("name") for item in tools} == IDS
+            len(tools) == len(expected)
+            and {item.get("name") for item in tools} == expected
             and all(item.get("inputSchema", {}).get("type") == "object" for item in tools),
-            "full explicitly configured 24-tool fixture inventory did not match",
+            "full explicitly configured fixture inventory did not match",
         )
         listed = payload(call(tools_call(3, "list_files", {"path": "."}))).get("entries", [])
         require(
@@ -163,7 +157,7 @@ def check_allowed(args):
         )
         if args.program_tools:
             check_programs(call, args)
-    print("PASS: configured supervisor, 24 schemas, isolated marker list/read")
+    print(f"PASS: configured supervisor, {len(expected)} schemas, isolated marker list/read")
     if args.program_tools:
         print("PASS: fixed workspace printf and OS denial of supervisor-only placeholder")
         print("PASS: ordinary owner command identity, owner-manager cgroup, bounded timeout and explicit job stop")
@@ -295,6 +289,8 @@ def main():
     parser.add_argument("--supervisor-gid", type=int, required=True)
     parser.add_argument("--yesko", help="exact root-owned packaged binary for the allow probe")
     parser.add_argument("--program-tools", action="store_true")
+    parser.add_argument("--expanded-desktop-catalog", action="store_true",
+                        help="expect the explicitly configured 31-name disposable fixture")
     parser.add_argument("--desktop-uid", type=int, help="expected non-root owner fixture UID")
     parser.add_argument("--desktop-gid", type=int, help="expected non-root owner fixture GID")
     parser.add_argument("--synthetic-boundary", help="empty 0600 synthetic placeholder, never a key")
@@ -318,7 +314,7 @@ def main():
         )
         require(
             args.role == "allow" and bool(args.yesko)
-            or args.role != "allow" and not args.yesko and not args.program_tools,
+            or args.role != "allow" and not args.yesko and not args.program_tools and not args.expanded_desktop_catalog,
             "the allow probe needs the packaged binary; the deny probe takes no program",
         )
         require(

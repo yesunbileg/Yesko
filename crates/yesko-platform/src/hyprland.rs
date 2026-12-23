@@ -1,10 +1,12 @@
 //! Hyprland window IPC. Callers must enforce desktop-seat authorization,
 //! selected-session lifecycle and session-lock policy before acting.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fmt, fs,
     io::Read,
+    os::unix::fs::MetadataExt,
+    time::{Duration, Instant},
 };
 
 mod socket;
@@ -14,6 +16,8 @@ pub(crate) use socket::{connect_same_user, verify_private_runtime_dir};
 const SNAPSHOT_BATCH: &str =
     "j/monitors ; j/workspaces ; j/clients ; j/activewindow ; j/cursorpos ; j/layers";
 const ZOOM_LAYOUT_BATCH: &str = "j/monitors ; j/locked";
+const EFFECT_GUARD_BATCH: &str = "j/locked ; j/layers ; j/locked";
+const FOREGROUND_BATCH: &str = "j/locked ; ja/clients ; j/activewindow ; j/layers ; j/locked";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -24,6 +28,8 @@ pub enum Error {
     Unsupported,
     StaleReference,
     DryRun,
+    Locked,
+    Cancelled,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -108,8 +114,13 @@ impl WindowAction {
                 let expression = match self {
                     Self::Focus => format!("hl.dsp.focus({{ window = {target} }})"),
                     Self::Close => format!("hl.dsp.window.close({{ window = {target} }})"),
-                    Self::MoveSilent(id) => format!("hl.dsp.window.move({{ workspace = {}, window = {target}, follow = false }})", lua_string(&id.to_string())?),
-                    Self::ToggleFloating => format!("hl.dsp.window.float({{ action = \"toggle\", window = {target} }})"),
+                    Self::MoveSilent(id) => format!(
+                        "hl.dsp.window.move({{ workspace = {}, window = {target}, follow = false }})",
+                        lua_string(&id.to_string())?
+                    ),
+                    Self::ToggleFloating => {
+                        format!("hl.dsp.window.float({{ action = \"toggle\", window = {target} }})")
+                    }
                 };
                 vec!["dispatch".into(), expression]
             }
@@ -365,11 +376,47 @@ pub fn process_birth(pid: u64) -> Option<u64> {
         .parse()
         .ok()
 }
+// Process metadata comes from the local kernel, never caller arguments.
+fn owner_birth(pid: u64, birth: &impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    if pid <= 1 || pid > u64::from(u32::MAX) {
+        return None;
+    }
+    let owner = unsafe { libc::geteuid() };
+    let base = format!("/proc/{pid}");
+    let metadata = fs::symlink_metadata(&base).ok()?;
+    if !metadata.is_dir() || metadata.uid() != owner {
+        return None;
+    }
+    let start = process_birth(pid).filter(|ticks| *ticks != 0)?;
+    let status = fs::read_to_string(format!("{base}/status")).ok()?;
+    let ids: Vec<u32> = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if ids.as_slice() != [owner; 4]
+        || birth(pid) != Some(start)
+        || process_birth(pid) != Some(start)
+    {
+        return None;
+    }
+    Some(start)
+}
+fn deadline_check(deadline: Instant) -> Result<(), Error> {
+    if Instant::now() >= deadline {
+        Err(Error::Timeout)
+    } else {
+        Ok(())
+    }
+}
 #[derive(Clone)]
 pub struct WindowRefs {
     session: String,
     prefix: String,
     entries: HashMap<String, Identity>,
+    guarded_birth: HashMap<String, u64>,
     next: u64,
 }
 impl WindowRefs {
@@ -387,6 +434,7 @@ impl WindowRefs {
             session: session.to_owned(),
             prefix,
             entries: HashMap::new(),
+            guarded_birth: HashMap::new(),
             next: 1,
         })
     }
@@ -404,6 +452,16 @@ impl WindowRefs {
         }
         let key = format!("{}{}", self.prefix, self.next);
         self.next = self.next.checked_add(1).ok_or(Error::Unsupported)?;
+        if id.stable.as_str().is_some_and(|v| {
+            !v.is_empty()
+                && v.len() <= 16
+                && v.bytes().all(|b| b.is_ascii_hexdigit())
+                && v.bytes().any(|b| b != b'0')
+        }) {
+            if let Some(born) = id.pid.and_then(|pid| owner_birth(pid, &birth)) {
+                self.guarded_birth.insert(key.clone(), born);
+            }
+        }
         self.entries.insert(key.clone(), id);
         Ok(key)
     }
@@ -446,6 +504,7 @@ impl WindowRefs {
             );
         }
         staged.entries.retain(|key, _| live.contains(key));
+        staged.guarded_birth.retain(|key, _| live.contains(key));
         let mut state = snapshot.clone();
         let windows = state["windows"].as_array_mut().ok_or(Error::Json)?;
         for w in windows.iter_mut() {
@@ -483,6 +542,13 @@ fn validate_clients(clients: &[Value]) -> Result<(), Error> {
 
 pub trait Runner {
     fn run(&mut self, argv: &[String]) -> Result<String, Error>;
+    /// Real compositor transports must enforce the supplied deadline.
+    fn run_until(&mut self, argv: &[String], deadline: Instant) -> Result<String, Error> {
+        deadline_check(deadline)?;
+        let value = self.run(argv)?;
+        deadline_check(deadline)?;
+        Ok(value)
+    }
     fn session(&self) -> Option<&str> {
         None
     }
@@ -522,6 +588,57 @@ impl Outcome {
         result
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCondition {
+    Active,
+    Closed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Matched,
+    TimedOut,
+}
+
+// Conservative overlay mask check; no pointer routing or occlusion guarantee.
+fn rectangle(origin: &Value, size: &Value) -> Result<[i64; 4], Error> {
+    let [x, y] = array(origin)? else {
+        return Err(Error::Json);
+    };
+    let [w, h] = array(size)? else {
+        return Err(Error::Json);
+    };
+    let (x, y, w, h) = (integer(x)?, integer(y)?, integer(w)?, integer(h)?);
+    if w <= 0 || h <= 0 {
+        return Err(Error::Json);
+    }
+    Ok([
+        x,
+        y,
+        x.checked_add(w).ok_or(Error::Json)?,
+        y.checked_add(h).ok_or(Error::Json)?,
+    ])
+}
+fn layer_permits(target: &Value, surfaces: &[Value]) -> Result<bool, Error> {
+    let [x1, y1, x2, y2] = rectangle(&target["at"], &target["size"])?;
+    for surface in surfaces {
+        if matches!(
+            surface["kind"].as_str(),
+            Some("auth" | "lock" | "lock-preview" | "launcher" | "osk")
+        ) {
+            return Ok(false);
+        }
+        if matches!(surface["level"].as_str(), Some("top" | "overlay")) {
+            let [x, y, w, h] = array(&surface["geometry"])? else {
+                return Err(Error::Json);
+            };
+            let [l, t, r, b] = rectangle(&json!([x, y]), &json!([w, h]))?;
+            if x1 < r && l < x2 && y1 < b && t < y2 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
 pub struct Hyprland<R> {
     runner: R,
 }
@@ -553,6 +670,24 @@ impl<R: Runner> Hyprland<R> {
         let locked = lock["locked"].as_bool().ok_or(Error::Json)?;
         Ok((monitors, locked))
     }
+    pub fn check_effect_surface(&mut self, deadline: Instant) -> Result<(), Error> {
+        let raw = self
+            .runner
+            .run_until(&["--batch".into(), EFFECT_GUARD_BATCH.into()], deadline)?;
+        let v = decode_batch(&raw, 3)?;
+        if v[0]["locked"].as_bool().ok_or(Error::Json)?
+            || v[2]["locked"].as_bool().ok_or(Error::Json)?
+            || parse_layers(&v[1])?.iter().any(|s| {
+                matches!(
+                    s["kind"].as_str(),
+                    Some("auth" | "lock" | "lock-preview" | "launcher" | "osk")
+                )
+            })
+        {
+            return Err(Error::Locked);
+        }
+        deadline_check(deadline)
+    }
     fn check_session(&self, refs: &WindowRefs) -> Result<(), Error> {
         if self.runner.session() != Some(refs.session.as_str()) {
             return Err(Error::StaleReference);
@@ -571,6 +706,160 @@ impl<R: Runner> Hyprland<R> {
         refs.shorten_snapshot(&mut snap, array(&v[2])?, birth)?;
         Ok(snap)
     }
+    /// A bounded read against the exact previously issued owner target.
+    /// None means its saved address is absent, not a different window closed.
+    fn guard_observation(
+        &mut self,
+        refs: &WindowRefs,
+        reference: &str,
+        deadline: Instant,
+        birth: &impl Fn(u64) -> Option<u64>,
+    ) -> Result<Option<(u32, u64, bool)>, Error> {
+        self.check_session(refs)?;
+        deadline_check(deadline)?;
+        let saved = refs.entries.get(reference).ok_or(Error::StaleReference)?;
+        let born = *refs
+            .guarded_birth
+            .get(reference)
+            .ok_or(Error::Unsupported)?;
+        let pid = saved.pid.ok_or(Error::StaleReference)?;
+        let raw = self.runner.run_until(
+            &["--batch".to_owned(), FOREGROUND_BATCH.to_owned()],
+            deadline,
+        )?;
+        let v = decode_batch(&raw, 5)?;
+        if v[0]["locked"].as_bool().ok_or(Error::Json)?
+            || v[4]["locked"].as_bool().ok_or(Error::Json)?
+        {
+            return Err(Error::Locked);
+        }
+        let clients = array(&v[1])?;
+        validate_clients(clients)?;
+        let active = v[2].as_object().ok_or(Error::Json)?;
+        if !active.is_empty() && !v[2]["address"].as_str().is_some_and(valid_address) {
+            return Err(Error::Json);
+        }
+        let layers = parse_layers(&v[3])?;
+        if layers.iter().any(|s| {
+            matches!(
+                s["kind"].as_str(),
+                Some("auth" | "lock" | "lock-preview" | "launcher" | "osk")
+            )
+        }) {
+            return Err(Error::Locked);
+        }
+        let target = clients
+            .iter()
+            .find(|c| c["address"].as_str() == Some(saved.address.as_str()));
+        if clients
+            .iter()
+            .filter(|c| c["stableId"] == saved.stable)
+            .count()
+            != usize::from(target.is_some())
+        {
+            return Err(Error::StaleReference);
+        }
+        let Some(target) = target else {
+            if v[2]["address"].as_str() == Some(saved.address.as_str()) {
+                return Err(Error::Json);
+            }
+            deadline_check(deadline)?;
+            return Ok(None);
+        };
+        if Identity::from_client(target, birth)? != *saved || owner_birth(pid, birth) != Some(born)
+        {
+            return Err(Error::StaleReference);
+        }
+        let is_active = v[2]["address"].as_str() == Some(saved.address.as_str());
+        let ready = if is_active {
+            if Identity::from_client(&v[2], birth)? != *saved {
+                return Err(Error::StaleReference);
+            }
+            target["mapped"].as_bool() == Some(true)
+                && target["hidden"].as_bool() == Some(false)
+                && target["visible"].as_bool() == Some(true)
+                && target["acceptsInput"].as_bool() == Some(true)
+                && v[2]["mapped"].as_bool() == Some(true)
+                && v[2]["hidden"].as_bool() == Some(false)
+                && v[2]["visible"].as_bool() == Some(true)
+                && v[2]["acceptsInput"].as_bool() == Some(true)
+                && layer_permits(target, &layers)?
+        } else {
+            false
+        };
+        deadline_check(deadline)?;
+        Ok(Some((
+            u32::try_from(pid).map_err(|_| Error::StaleReference)?,
+            born,
+            ready,
+        )))
+    }
+    /// Observe only an explicit already-active target; never focus or inject.
+    pub fn foreground_window(
+        &mut self,
+        refs: &WindowRefs,
+        reference: &str,
+        deadline: Instant,
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<crate::accessibility::ForegroundWindow, Error> {
+        let Some((pid, process_birth, true)) =
+            self.guard_observation(refs, reference, deadline, &birth)?
+        else {
+            return Err(Error::StaleReference);
+        };
+        Ok(crate::accessibility::ForegroundWindow {
+            owner_uid: unsafe { libc::geteuid() },
+            pid,
+            process_birth,
+            session: refs.session.clone(),
+            window: reference.to_owned(),
+        })
+    }
+    pub fn wait_for_window(
+        &mut self,
+        refs: &WindowRefs,
+        reference: &str,
+        condition: WindowCondition,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<WaitOutcome, Error> {
+        if timeout.is_zero() || timeout > Duration::from_secs(5) {
+            return Err(Error::Invalid("wait timeout"));
+        }
+        self.check_session(refs)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let before = Instant::now();
+            if before >= deadline {
+                return Ok(WaitOutcome::TimedOut);
+            }
+            let observed = self.guard_observation(
+                refs,
+                reference,
+                deadline.min(before + Duration::from_millis(500)),
+                &birth,
+            )?;
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match (condition, observed) {
+                (WindowCondition::Closed, None) | (WindowCondition::Active, Some((_, _, true))) => {
+                    return Ok(WaitOutcome::Matched);
+                }
+                (WindowCondition::Active, None) => return Err(Error::StaleReference),
+                _ => {}
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(WaitOutcome::TimedOut);
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
     /// No automatic replay of a failed or timed-out mutation. Verification
     /// is a readback observation, not an atomic transaction.
     pub fn act(
@@ -581,6 +870,32 @@ impl<R: Runner> Hyprland<R> {
         dry_run: bool,
         birth: impl Fn(u64) -> Option<u64>,
     ) -> Result<Outcome, Error> {
+        self.act_inner(refs, reference, action, dry_run, birth, None)
+    }
+    /// The MCP effect path rechecks saved owner target, lock/overlay and
+    /// cancellation before dispatch. Compositor IPC is not atomic.
+    pub fn act_checked(
+        &mut self,
+        refs: &WindowRefs,
+        reference: &str,
+        action: WindowAction,
+        birth: impl Fn(u64) -> Option<u64>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Outcome, Error> {
+        self.act_inner(refs, reference, action, false, birth, Some(&cancelled))
+    }
+    fn act_inner(
+        &mut self,
+        refs: &WindowRefs,
+        reference: &str,
+        action: WindowAction,
+        dry_run: bool,
+        birth: impl Fn(u64) -> Option<u64>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Outcome, Error> {
+        if cancelled.is_some_and(|c| c()) {
+            return Err(Error::Cancelled);
+        }
         if dry_run {
             return Err(Error::DryRun);
         }
@@ -600,6 +915,25 @@ impl<R: Runner> Hyprland<R> {
         } else {
             None
         };
+        if let Some(cancelled) = cancelled {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if self
+                .guard_observation(
+                    refs,
+                    reference,
+                    Instant::now() + Duration::from_secs(1),
+                    &birth,
+                )?
+                .is_none()
+            {
+                return Err(Error::StaleReference);
+            }
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+        }
         let reply = self.runner.dispatch_window(action, provider, &address)?;
         if reply.trim() != "ok" {
             return Err(Error::Ipc);
