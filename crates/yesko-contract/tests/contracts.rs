@@ -1,5 +1,5 @@
 use serde_json::json;
-use yesko_contract::{Registry, mcp, omni, wire};
+use yesko_contract::{mcp, omni, wire, Registry};
 
 #[test]
 fn omni_defaults_and_required_fields() {
@@ -50,11 +50,9 @@ fn registry_readonly_order_and_pagination() {
             .code,
         "permission_required"
     );
-    assert!(
-        registry
-            .validate("demo.read", &json!({"unknown":1}), true)
-            .is_err()
-    );
+    assert!(registry
+        .validate("demo.read", &json!({"unknown":1}), true)
+        .is_err());
 }
 
 #[test]
@@ -136,6 +134,21 @@ fn every_web_tool_validates_arguments() {
             "desktop_ui_action",
             json!({"window":"w0123456789abcdef-1","node":"u0123456789abcdef0123456789abcdef-0"}),
             json!({"window":"w0123456789abcdef-1","node":"org.freedesktop.DBus"}),
+        ),
+        (
+            "desktop_click",
+            json!({"window":"w0123456789abcdef-1","x":-700,"y":20}),
+            json!({"window":"w0123456789abcdef-1","x":0,"y":0,"button":"forward"}),
+        ),
+        (
+            "desktop_drag",
+            json!({"window":"w0123456789abcdef-1","from":{"x":-700,"y":20},"to":{"x":-650,"y":100},"button":"middle"}),
+            json!({"window":"w0123456789abcdef-1","from":{"x":0,"y":0},"to":{"x":0}}),
+        ),
+        (
+            "desktop_keyboard",
+            json!({"window":"w0123456789abcdef-1","action":{"kind":"text","text":"Сайн уу ☀"}}),
+            json!({"window":"w0123456789abcdef-1","action":{"kind":"key","combo":"Ctrl++c"}}),
         ),
         (
             "capture_screenshot",
@@ -251,6 +264,71 @@ fn every_web_tool_validates_arguments() {
 }
 
 #[test]
+fn desktop_pointer_coordinates_are_exact_bounded_integers() {
+    let window = "w0123456789abcdef-1";
+    let click = json!({"window":window,"x":-32768.0,"y":32768});
+    let click = mcp::validate_tool("desktop_click", &click).unwrap();
+    assert_eq!(click["button"], "left");
+    assert_eq!(click["x"].as_i64(), Some(-32768));
+    let drag = json!({"window":window,"from":{"x":-700.0,"y":20.0},"to":{"x":-650,"y":100.0}});
+    let drag = mcp::validate_tool("desktop_drag", &drag).unwrap();
+    assert_eq!(drag["button"], "left");
+    assert_eq!(drag["from"]["x"].as_i64(), Some(-700));
+    assert_eq!(drag["to"]["y"].as_i64(), Some(100));
+    for args in [
+        json!({"x":0,"y":0}),
+        json!({"window":"0x12345","x":0,"y":0}),
+        json!({"window":window,"x":32769,"y":0}),
+        json!({"window":window,"x":0,"y":-32769}),
+        json!({"window":window,"x":0.5,"y":0}),
+        json!({"window":window,"x":0,"y":0,"target":"cursor"}),
+    ] {
+        assert!(
+            mcp::validate_tool("desktop_click", &args).is_err(),
+            "{args}"
+        );
+    }
+    for args in [
+        json!({"window":window,"from":{"x":0,"y":0},"to":{"x":0,"y":0,"z":0}}),
+        json!({"window":window,"from":[0,0],"to":{"x":0,"y":0}}),
+        json!({"window":window,"from":{"x":0,"y":0},"to":{"x":0,"y":0.9}}),
+    ] {
+        assert!(mcp::validate_tool("desktop_drag", &args).is_err(), "{args}");
+    }
+}
+
+#[test]
+fn desktop_keyboard_selects_one_bounded_action() {
+    let window = "w0123456789abcdef-1";
+    let validate = |action| {
+        mcp::validate_tool(
+            "desktop_keyboard",
+            &json!({"window":window,"action":action}),
+        )
+    };
+    for action in [
+        json!({"kind":"text","text":"🙂".repeat(256)}),
+        json!({"kind":"key","combo":"Ctrl+Shift+Page_Up"}),
+    ] {
+        assert!(validate(action.clone()).is_ok(), "{action}");
+    }
+    for action in [
+        json!({"kind":"text","text":""}),
+        json!({"kind":"text","text":"🙂".repeat(257)}),
+        json!({"kind":"text","text":"first\nsecond"}),
+        json!({"kind":"text","text":"null\u{0000}byte"}),
+        json!({"kind":"text","text":"control\u{0085}character"}),
+        json!({"kind":"text","text":"a","combo":"Ctrl+c"}),
+        json!({"kind":"key","combo":"Ctrl+c\n"}),
+        json!({"kind":"key","combo":"Ctrl+A+B+C+D+E"}),
+        json!({"kind":"key","combo":"x".repeat(65)}),
+        json!({"kind":"other","text":"a"}),
+    ] {
+        assert!(validate(action.clone()).is_err(), "{action}");
+    }
+}
+
+#[test]
 fn screenshot_variants_and_revision_cursor_are_strict() {
     let region = json!({"target":{"kind":"region","x":-40,"y":0,"width":80,"height":60}});
     assert_eq!(
@@ -346,8 +424,6 @@ fn removed_or_local_only_tools_have_no_web_contract() {
         "workspace",
         "memory_ask",
         "desktop_pointer",
-        "desktop_keyboard",
-        "desktop_drag",
     ] {
         assert_eq!(
             mcp::validate_tool(name, &json!({})).unwrap_err().code,

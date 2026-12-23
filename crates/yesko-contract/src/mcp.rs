@@ -53,6 +53,14 @@ fn validate_web_tool_schema(
         return normalize(schema, arguments, SchemaMode::Web);
     }
     let mut validated = normalize(schema, arguments, mode)?;
+    match name {
+        "desktop_click" => canonicalize_desktop_point(&mut validated)?,
+        "desktop_drag" => {
+            canonicalize_desktop_point(&mut validated["from"])?;
+            canonicalize_desktop_point(&mut validated["to"])?;
+        }
+        _ => {}
+    }
     if revision_page {
         // A revision continuation carries its own position.
         validated
@@ -61,6 +69,19 @@ fn validate_web_tool_schema(
             .remove("offset");
     }
     Ok(validated)
+}
+
+fn canonicalize_desktop_point(value: &mut Value) -> Result<(), Fault> {
+    // Web schema accepts integral JSON numbers such as 1.0. Convert them
+    // to signed integer JSON so Rust consumers can deserialize them directly.
+    for key in ["x", "y"] {
+        let coordinate = value[key]
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && (-32768.0..=32768.0).contains(n))
+            .ok_or_else(invalid)?;
+        value[key] = json!(coordinate as i32);
+    }
+    Ok(())
 }
 
 /// Validate a trusted MCP schema with Web's JavaScript-compatible string and number rules.

@@ -557,7 +557,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(contract(&full), contract(&public));
-        assert_eq!(full.descriptors().len(), 31);
+        assert_eq!(full.descriptors().len(), 34);
         assert_eq!(
             build_isolated_web_registry(cfg.clone(), &["desktop_snapshot"])
                 .unwrap()
@@ -594,7 +594,7 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
         let reply = |id| frames.iter().find(|row| row["id"] == id).unwrap();
-        assert_eq!(reply(2)["result"]["tools"].as_array().unwrap().len(), 31);
+        assert_eq!(reply(2)["result"]["tools"].as_array().unwrap().len(), 34);
         assert!(reply(3).to_string().contains("proof.txt"));
         assert!(
             reply(4).to_string().contains("isolated proof"),

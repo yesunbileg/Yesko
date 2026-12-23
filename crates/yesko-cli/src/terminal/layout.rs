@@ -428,6 +428,9 @@ fn tool_label(name: &str) -> &str {
         "run_command" => "Terminal command",
         "app_launch" => "Launch app",
         "app_list" => "List apps",
+        "desktop_click" => "Mouse click",
+        "desktop_drag" => "Mouse drag",
+        "desktop_keyboard" => "Keyboard input",
         "desktop_wait" => "Wait for window",
         "desktop_ui" => "Inspect UI",
         "desktop_ui_action" => "Activate control",
@@ -1905,6 +1908,13 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
 mod donor_render_fixture {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desktop_input_labels_describe_effectful_actions() {
+        assert_eq!(tool_label("desktop_click"), "Mouse click");
+        assert_eq!(tool_label("desktop_drag"), "Mouse drag");
+        assert_eq!(tool_label("desktop_keyboard"), "Keyboard input");
+    }
 
     #[test]
     fn donor_reference_colors_are_independent_segments_and_geometry_is_exact() {

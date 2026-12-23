@@ -1,8 +1,8 @@
 //! Direct Hyprland socket1 client. Only typed window actions and the small
 //! set of desktop inventory requests used by this adapter can reach the socket.
 use super::{
-    EFFECT_GUARD_BATCH, Error, FOREGROUND_BATCH, Provider, Runner, SNAPSHOT_BATCH, WindowAction,
-    ZOOM_LAYOUT_BATCH,
+    Error, Provider, Runner, WindowAction, EFFECT_GUARD_BATCH, FOREGROUND_BATCH, INPUT_BATCH,
+    SNAPSHOT_BATCH, ZOOM_LAYOUT_BATCH,
 };
 use std::{
     fs,
@@ -82,6 +82,43 @@ impl CommandRunner {
         }
         Ok((runner, signature))
     }
+    pub(super) fn wayland_endpoint(
+        &self,
+        deadline: Instant,
+    ) -> Result<(PathBuf, String, u32), Error> {
+        let runtime = &self.runtime_dir;
+        verify_private_runtime_dir(runtime)?;
+        let display = std::env::var("WAYLAND_DISPLAY").map_err(|_| Error::Unsupported)?;
+        if !display.starts_with("wayland-")
+            || display.len() > 32
+            || !display
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::Invalid("Wayland display"));
+        }
+        let hypr = runtime.join("hypr");
+        let instance = hypr.join(&self.session);
+        verify_directory(&hypr, uid(), 0o022)?;
+        verify_directory(&instance, uid(), 0o022)?;
+        let mut ipc = connect_same_user(&instance.join(".socket.sock"), deadline)?;
+        let pid = peer_pid(&ipc)?;
+        ipc.set_write_timeout(Some(remaining(deadline)?))
+            .map_err(ipc_error)?;
+        ipc.write_all(b"j/version").map_err(ipc_error)?;
+        let version = read_reply(&mut ipc, deadline, 64 * 1024)?;
+        if !serde_json::from_str::<serde_json::Value>(&version).map_err(|_| Error::Json)?["commit"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(Error::Unsupported);
+        }
+        let wl = connect_same_user(&runtime.join(&display), deadline)?;
+        if peer_pid(&wl)? != pid {
+            return Err(Error::StaleReference);
+        }
+        Ok((runtime.clone(), display, pid))
+    }
     fn request(&self, request: &str) -> Result<String, Error> {
         self.request_until(request, Instant::now() + IPC_TIMEOUT)
     }
@@ -139,7 +176,11 @@ impl Runner for CommandRunner {
 
     fn run_until(&mut self, argv: &[String], deadline: Instant) -> Result<String, Error> {
         if let [flag, batch] = argv {
-            if flag == "--batch" && (batch == FOREGROUND_BATCH || batch == EFFECT_GUARD_BATCH) {
+            if flag == "--batch"
+                && (batch == FOREGROUND_BATCH
+                    || batch == EFFECT_GUARD_BATCH
+                    || batch == INPUT_BATCH)
+            {
                 return self.request_until(&format!("[[BATCH]]{batch}"), deadline);
             }
         }
@@ -290,6 +331,12 @@ fn connect(path: &Path, deadline: Instant) -> Result<UnixStream, Error> {
 }
 
 fn verify_peer(stream: &UnixStream, owner: libc::uid_t) -> Result<(), Error> {
+    peer_credentials(stream, owner).map(|_| ())
+}
+fn peer_pid(stream: &UnixStream) -> Result<u32, Error> {
+    u32::try_from(peer_credentials(stream, uid())?.pid).map_err(|_| Error::Ipc)
+}
+fn peer_credentials(stream: &UnixStream, owner: libc::uid_t) -> Result<libc::ucred, Error> {
     let mut credentials = libc::ucred {
         pid: 0,
         uid: 0,
@@ -308,10 +355,10 @@ fn verify_peer(stream: &UnixStream, owner: libc::uid_t) -> Result<(), Error> {
             &mut length,
         )
     };
-    if result != 0 || length != expected || credentials.uid != owner {
+    if result != 0 || length != expected || credentials.uid != owner || credentials.pid <= 0 {
         return Err(Error::Ipc);
     }
-    Ok(())
+    Ok(credentials)
 }
 
 fn read_reply(stream: &mut UnixStream, deadline: Instant, limit: usize) -> Result<String, Error> {
@@ -340,6 +387,28 @@ fn read_reply(stream: &mut UnixStream, deadline: Instant, limit: usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_client_requests_are_refused_by_native_socket_allowlist() {
+        let mut runner = CommandRunner {
+            session: "not-a-real-desktop".into(),
+            runtime_dir: PathBuf::from("/nonexistent-yesko-fixture-runtime"),
+        };
+        let unsafe_batch = ["j/locked ; ja/clients ; j/activewindow ; j/layers ; j/locked"];
+        for batch in unsafe_batch {
+            assert_eq!(
+                runner.run_until(
+                    &["--batch".into(), batch.into()],
+                    Instant::now() + Duration::from_millis(100)
+                ),
+                Err(Error::Unsupported)
+            );
+        }
+        assert_eq!(
+            runner.run(&["-j".into(), "a/clients".into()]),
+            Err(Error::Unsupported)
+        );
+    }
 
     #[test]
     fn uniquely_owned_instance_or_refuse_multiple() {

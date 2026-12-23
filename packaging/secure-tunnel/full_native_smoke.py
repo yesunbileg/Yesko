@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 
-from full_plan import LEGACY_WEB_TOOL_IDS, FULL_WEB_TOOL_IDS
+from full_plan import LEGACY_WEB_TOOL_IDS, EXPANDED_DESKTOP_WEB_TOOL_IDS, FULL_WEB_TOOL_IDS
 from full_preflight import (SOCKET, exact_socket, owner_cgroup, read_owner_manager_inheritable,
                             read_transport, validate_proc_identity)
 
@@ -138,7 +138,11 @@ def check_allowed(args):
     binary = check_binary(args.yesko)
     with through_shim(binary) as call:
         tools = call(rpc(2, "tools/list", {})).get("result", {}).get("tools", [])
-        expected = FULL_WEB_TOOL_IDS if args.expanded_desktop_catalog else LEGACY_WEB_TOOL_IDS
+        expected = {
+            "legacy": LEGACY_WEB_TOOL_IDS,
+            "desktop": EXPANDED_DESKTOP_WEB_TOOL_IDS,
+            "desktop-input": FULL_WEB_TOOL_IDS,
+        }[args.catalog]
         require(
             len(tools) == len(expected)
             and {item.get("name") for item in tools} == expected
@@ -289,8 +293,13 @@ def main():
     parser.add_argument("--supervisor-gid", type=int, required=True)
     parser.add_argument("--yesko", help="exact root-owned packaged binary for the allow probe")
     parser.add_argument("--program-tools", action="store_true")
-    parser.add_argument("--expanded-desktop-catalog", action="store_true",
-                        help="expect the explicitly configured 31-name disposable fixture")
+    catalogs = parser.add_mutually_exclusive_group()
+    catalogs.add_argument("--expanded-desktop-catalog", dest="catalog", action="store_const",
+                          const="desktop", default="legacy",
+                          help="expect the explicitly configured 31-name disposable fixture")
+    catalogs.add_argument("--desktop-input-catalog", dest="catalog", action="store_const",
+                          const="desktop-input",
+                          help="expect the explicitly configured 34-name disposable fixture")
     parser.add_argument("--desktop-uid", type=int, help="expected non-root owner fixture UID")
     parser.add_argument("--desktop-gid", type=int, help="expected non-root owner fixture GID")
     parser.add_argument("--synthetic-boundary", help="empty 0600 synthetic placeholder, never a key")
@@ -314,7 +323,7 @@ def main():
         )
         require(
             args.role == "allow" and bool(args.yesko)
-            or args.role != "allow" and not args.yesko and not args.program_tools and not args.expanded_desktop_catalog,
+            or args.role != "allow" and not args.yesko and not args.program_tools and args.catalog == "legacy",
             "the allow probe needs the packaged binary; the deny probe takes no program",
         )
         require(

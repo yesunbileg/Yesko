@@ -139,20 +139,34 @@ fn dry_run_never_calls_ipc_and_focus_requires_readback() {
 }
 
 #[test]
-fn close_requires_absence_and_failed_dispatch_is_not_repeated() {
+fn close_ack_does_not_prove_destruction_and_failed_dispatch_is_not_repeated() {
     let (refs, r) = fixture_ref();
     let mut h = Hyprland::new(mock(&["unknown request", CLIENT, "ok", CLIENT]));
-    assert!(
-        !h.act(&refs, &r, WindowAction::Close, false, |_| None)
-            .unwrap()
-            .verified
-    );
+    let still_mapped = h
+        .act(&refs, &r, WindowAction::Close, false, |_| None)
+        .unwrap();
+    assert!(!still_mapped.verified);
+    assert_eq!(still_mapped.status, "verification_failed");
     let mut h = Hyprland::new(mock(&["unknown request", CLIENT, "ok", "[]"]));
-    assert!(
-        h.act(&refs, &r, WindowAction::Close, false, |_| None)
-            .unwrap()
-            .verified
-    );
+    let observation = h
+        .act(&refs, &r, WindowAction::Close, false, |_| None)
+        .unwrap();
+    assert!(!observation.verified);
+    assert_eq!(observation.status, "unmapped");
+    let envelope = observation.desktop_response(WindowAction::Close, &r);
+    assert_eq!(envelope["status"], "unmapped");
+    assert_eq!(envelope["result"]["status"], "ok");
+    assert_eq!(envelope["verified"], false);
+    let calls = h.into_runner().calls;
+    assert_eq!(calls.len(), 4);
+    assert!(!calls.iter().flatten().any(|arg| arg.contains("ja/clients")));
+    let explicit_unmap = r#"[{"address":"0x1","pid":7,"stableId":1,"mapped":false}]"#;
+    let mut h = Hyprland::new(mock(&["unknown request", CLIENT, "ok", explicit_unmap]));
+    let observation = h
+        .act(&refs, &r, WindowAction::Close, false, |_| None)
+        .unwrap();
+    assert_eq!(observation.status, "unmapped");
+    assert!(!observation.verified);
     let mut h = Hyprland::new(mock(&["unknown request", CLIENT, "dispatch failed"]));
     assert!(h
         .act(&refs, &r, WindowAction::Close, false, |_| None)

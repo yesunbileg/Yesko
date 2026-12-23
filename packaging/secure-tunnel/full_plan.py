@@ -38,7 +38,10 @@ DESKTOP_WEB_ADDITIONS = frozenset((
     "app_list", "app_launch", "desktop_snapshot", "window_action",
     "desktop_wait", "desktop_ui", "desktop_ui_action",
 ))
-FULL_WEB_TOOL_IDS = LEGACY_WEB_TOOL_IDS | DESKTOP_WEB_ADDITIONS
+# These are capabilities the owner may explicitly add; never expand a stored grant.
+EXPANDED_DESKTOP_WEB_TOOL_IDS = LEGACY_WEB_TOOL_IDS | DESKTOP_WEB_ADDITIONS
+DESKTOP_INPUT_ADDITIONS = frozenset(("desktop_click", "desktop_drag", "desktop_keyboard"))
+FULL_WEB_TOOL_IDS = EXPANDED_DESKTOP_WEB_TOOL_IDS | DESKTOP_INPUT_ADDITIONS
 
 MAX_PROFILE_BYTES = 64 * 1024
 MAX_POLICY_BYTES = 256 * 1024

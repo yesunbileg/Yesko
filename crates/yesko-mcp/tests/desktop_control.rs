@@ -62,6 +62,9 @@ const NEW_WEB: &[&str] = &[
     "desktop_wait",
     "desktop_ui",
     "desktop_ui_action",
+    "desktop_click",
+    "desktop_drag",
+    "desktop_keyboard",
 ];
 const LOCAL: &[&str] = &[
     "capture_screenshot",
@@ -73,6 +76,9 @@ const LOCAL: &[&str] = &[
     "desktop_wait",
     "desktop_ui",
     "desktop_ui_action",
+    "desktop_click",
+    "desktop_drag",
+    "desktop_keyboard",
 ];
 const PRIVATE: &[&str] = &[
     "capture_screenshot",
@@ -199,7 +205,7 @@ fn desktop_catalog_preserves_existing_web_descriptors_and_private_allowlist() {
             assert_eq!(item["inputSchema"]["type"], "object");
             assert_eq!(item["inputSchema"]["additionalProperties"], false);
             assert!(web_capability(id).is_some());
-            let mutation = matches!(id, "window_action" | "app_launch" | "desktop_ui_action");
+            let mutation = matches!(id, "window_action" | "app_launch" | "desktop_ui_action" | "desktop_click" | "desktop_drag" | "desktop_keyboard");
             assert_eq!(item["annotations"]["readOnlyHint"], !mutation, "{id}");
             let props: BTreeSet<String> = item["inputSchema"]["properties"]
                 .as_object()
@@ -212,6 +218,9 @@ fn desktop_catalog_preserves_existing_web_descriptors_and_private_allowlist() {
                 "desktop_wait" => ids(&["window", "condition", "timeout_ms"]),
                 "desktop_ui" => ids(&["window"]),
                 "desktop_ui_action" => ids(&["window", "node"]),
+                "desktop_click" => ids(&["window","x","y","button"]),
+                "desktop_drag" => ids(&["window","from","to","button"]),
+                "desktop_keyboard" => ids(&["window","action"]),
                 _ => panic!("unexpected desktop tool"),
             };
             assert_eq!(props, required, "unexpected raw-input surface on {id}");
@@ -299,6 +308,9 @@ fn actual_local_mcp_headless_catalog_rejects_raw_inputs_and_unknown_refs() {
             json!({"window":STALE,"condition":"active","timeout_ms":250}),
         ),
         ("desktop_ui", json!({"window":STALE})),
+        ("desktop_click", json!({"window":STALE,"x":10,"y":10})),
+        ("desktop_drag", json!({"window":STALE,"from":{"x":10,"y":10},"to":{"x":20,"y":20}})),
+        ("desktop_keyboard", json!({"window":STALE,"action":{"kind":"text","text":"fixture"}})),
         (
             "desktop_ui_action",
             json!({"window":STALE,"node":STALE_NODE}),
@@ -725,6 +737,10 @@ fn web_representatives() -> Vec<(&'static str, Value)> {
             json!({"window":STALE,"condition":"closed","timeout_ms":250}),
         ),
         ("desktop_ui", json!({"window":STALE})),
+        ("desktop_click", json!({"window":STALE,"x":10,"y":10})),
+        ("desktop_drag", json!({"window":STALE,"from":{"x":10,"y":10},"to":{"x":20,"y":20}})),
+        ("desktop_keyboard", json!({"window":STALE,"action":{"kind":"text","text":"fixture"}})),
+
         (
             "desktop_ui_action",
             json!({"window":STALE,"node":STALE_NODE}),

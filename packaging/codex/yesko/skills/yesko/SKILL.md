@@ -16,4 +16,13 @@ description: Capture the Wayland desktop or inspect and operate Hyprland windows
 - `desktop_ui`: inspect the selected window's supported semantic structure.
 - `desktop_ui_action`: activate a supported one-shot node from that window. Refresh stale references, stop at protected authentication surfaces, do not substitute raw keyboard/pointer input.
 
+- `desktop_click`: click one logical point in an unlocked, already focused window.
+- `desktop_drag`: drag between two logical points inside that same window.
+- `desktop_keyboard`: type short text or press one supported key combination in the already focused window.
+
+Use a fresh reference from `desktop_snapshot`. No background input or automatic
+refocus. Do not type credentials or replay an uncertain result. Verify the
+app's changed state independently; compositor delivery is not atomic with the
+focus check.
+
 Use Codex's built-in file, search and terminal tools for coding tasks.

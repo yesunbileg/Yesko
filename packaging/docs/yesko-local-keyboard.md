@@ -1,11 +1,13 @@
-# Local keyboard navigation: policy slice, native transport held
+# Local keyboard navigation: isolated one-tap policy slice
 
-Yesko does **not** expose a raw keyboard tool; this keyboard policy itself does not add an MCP method. The new Rust policy is compiled only into a synthetic compositor
+This exact-target policy slice does not add an MCP method and is separate
+from the [guarded foreground keyboard tool](yesko-desktop-controls.md#foreground-input).
+This Rust policy is compiled only into a synthetic compositor
 test. It never opens a display, reads keys or clipboard contents, types
 text, changes window focus, or starts a helper. It accepts one explicit
 navigation tap, not a chord, command, string, repeat, or release-all action.
 
-## Why live dispatch stays off
+## Why an atomic exact-target claim stays out of scope
 
 - [Hyprland v0.57.2's virtual keyboard protocol](https://github.com/hyprwm/Hyprland/blob/v0.57.2/protocols/virtual-keyboard-unstable-v1.xml#L24-L98)
   defines a seat argument and requires a keymap before key events. However,
@@ -23,7 +25,7 @@ navigation tap, not a chord, command, string, repeat, or release-all action.
   provides a visible owner approval and optional EIS connection where supported.
   The [upstream Hyprland portal's declared interfaces](https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/master/hyprland.portal)
   do not include RemoteDesktop; [the proposed backend is an open PR](https://github.com/hyprwm/xdg-desktop-portal-hyprland/pull/402).
-  InputCapture is not a substitute. No unrestricted input or subprocess fallback.
+  InputCapture is not a substitute. This isolated policy has no fallback.
 
 ## Gate to integrate a native adapter
 

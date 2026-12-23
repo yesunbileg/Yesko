@@ -71,7 +71,7 @@ fn roomy_overlays_keep_the_donor_rules_and_insets_without_losing_controls() {
     let cases = [
         (&[' '][..], "MODULES", "1 Remote Desktop"),
         (&[' ', '1'][..], "REMOTE DESKTOP", "Press C for native Web"),
-        (&['d'][..], "DEVELOPER TOOLS", "Web MCP tool catalog (31)"),
+        (&['d'][..], "DEVELOPER TOOLS", "Web MCP tool catalog (34)"),
         (&['?'][..], "KEYBOARD HELP", "Yesko tui"),
     ];
     for (keys, heading, content) in cases {
@@ -798,13 +798,20 @@ fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access(
     let mut state = State::default();
     state.key('d');
     let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
-    let local = screen.find("Local MCP tools (9)").expect(&screen);
+    let local = screen.find("Local MCP tools (12)").expect(&screen);
     let secure = screen
-        .find("Secure Tunnel tool catalog (max 31)")
+        .find("Secure Tunnel tool catalog (max 34)")
         .expect(&screen);
-    let web = screen.find("Web MCP tool catalog (31)").expect(&screen);
+    let web = screen.find("Web MCP tool catalog (34)").expect(&screen);
     assert!(local < secure && secure < web, "{screen}");
-    assert!(screen[local..secure].contains("window_action"), "{screen}");
+    for id in [
+        "window_action",
+        "desktop_click",
+        "desktop_drag",
+        "desktop_keyboard",
+    ] {
+        assert!(screen[local..secure].contains(id), "{screen}");
+    }
     assert!(!screen[local..secure].contains("run_command"), "{screen}");
     assert!(
         screen[secure..web].contains("owner-configured subset"),

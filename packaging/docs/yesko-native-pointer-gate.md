@@ -3,8 +3,10 @@
 **No go for exact-seat, exact-output move/click on Hyprland 0.57.0 or 0.57.2.**
 Its advertised Wayland protocol can create a virtual pointer but cannot prove
 the requested transaction is still aimed at the intended visible target.
-Do not register this in Local or Web. No fallback to input commands, focus
-workarounds, or compositor dispatch strings.
+This audit concerns **atomic exact-target** capability claims, not the
+guarded foreground input described in [desktop scope](yesko-desktop-controls.md#foreground-input).
+Do not promote that guarded route to an atomic guarantee. No fallback to
+input commands, focus workarounds, or compositor dispatch strings.
 
 ## Verified upstream behavior
 
@@ -31,5 +33,5 @@ workarounds, or compositor dispatch strings.
 4. Synthetic validation cannot establish behavior on an installed compositor.
    Require a separately authorized disposable-window smoke before live activation.
 
-This is a source audit, not a working pointer transport. No live desktop or
-socket was opened, no Rust build was run, and no capability was added.
+This source audit did not itself open a live desktop or socket, run a Rust
+build, or add a capability.

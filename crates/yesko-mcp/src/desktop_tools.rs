@@ -22,10 +22,13 @@ use yesko_platform::{
     },
 };
 
-pub(crate) const LOCAL_TOOL_IDS: [&str; 9] = [
+pub(crate) const LOCAL_TOOL_IDS: [&str; 12] = [
     "app_launch",
     "app_list",
     "capture_screenshot",
+    "desktop_click",
+    "desktop_drag",
+    "desktop_keyboard",
     "desktop_snapshot",
     "desktop_ui",
     "desktop_ui_action",
@@ -328,6 +331,10 @@ fn desktop_error(error: yesko_platform::hyprland::Error) -> ToolFailure {
         StaleReference => ToolFailure::External("Window changed. Call desktop_snapshot again."),
         Locked => ToolFailure::External("Desktop locked or obscured."),
         Cancelled => ToolFailure::External("Desktop observation cancelled."),
+        Unsupported => ToolFailure::External("Hyprland target geometry, identity, or output is unsupported."),
+        Ipc => ToolFailure::External("Hyprland compositor IPC unavailable."),
+        Json => ToolFailure::External("Hyprland returned invalid or incomplete state."),
+        Timeout => ToolFailure::External("Hyprland verification timed out."),
         _ => ToolFailure::External("Hyprland target unavailable or unverified."),
     }
 }
@@ -482,9 +489,10 @@ pub(crate) fn register_local(
             let mut slot=wait_desktop.try_lock().map_err(|_|ToolFailure::External("Desktop observation busy."))?;
             let desktop=existing_context(&mut slot,ctx.remote_identity())?;
             desktop.ui=None;
-            let matched=desktop.native.wait_for_window(&desktop.refs,window,condition,timeout,||ctx.is_cancelled(),process_birth)
-                .map_err(desktop_error)?==WaitOutcome::Matched;
-            Ok(text_result(&json!({"window":window,"condition":args["condition"],"matched":matched,"status":if matched{"matched"}else{"timed_out"}}).to_string()))
+            let outcome=desktop.native.wait_for_window(&desktop.refs,window,condition,timeout,||ctx.is_cancelled(),process_birth)
+                .map_err(desktop_error)?;
+            let status=match outcome { WaitOutcome::Matched=>"matched", WaitOutcome::TimedOut=>"timed_out", WaitOutcome::Unmapped=>"unmapped" };
+            Ok(text_result(&json!({"window":window,"condition":args["condition"],"matched":outcome==WaitOutcome::Matched,"status":status}).to_string()))
         }
     )?)?;
     let ui_desktop = Arc::clone(&desktop);
@@ -519,6 +527,7 @@ pub(crate) fn register_local(
             Ok(text_result(&result.to_string()))
         }
     )?)?;
+    register_input_tools(reg, Arc::clone(&desktop))?;
     reg.register(Tool::new(
         tools()["desktop_ui_action"].clone(),
         |args| validate("desktop_ui_action", args),
@@ -589,6 +598,80 @@ pub(crate) fn register_local(
     )?)?;
     Ok(())
 }
+fn register_input_tools(reg: &mut Registry, desktop: Desktop) -> Result<(), &'static str> {
+    use yesko_platform::desktop_input::{
+        pointer_wayland::{Pointer, Point, Button, PointerError, GuardPhase},
+        keyboard_wayland::{self, KeyboardAction},
+    };
+    fn point(v: &Value) -> Result<[i64; 2], ToolFailure> {
+        Ok([v["x"].as_i64().ok_or(ToolFailure::InvalidArguments)?,
+            v["y"].as_i64().ok_or(ToolFailure::InvalidArguments)?])
+    }
+    fn relative(p: [i64; 2], rect: [i64; 4]) -> Result<Point, ToolFailure> {
+        let [x,y,w,h] = rect;
+        let dx = p[0].checked_sub(x).ok_or(ToolFailure::InvalidArguments)?;
+        let dy = p[1].checked_sub(y).ok_or(ToolFailure::InvalidArguments)?;
+        if dx<0 || dy<0 || dx>=w || dy>=h { return Err(ToolFailure::InvalidArguments); }
+        let cv = |x:i64| u32::try_from(x).map_err(|_| ToolFailure::InvalidArguments);
+        Ok(Point {x:cv(dx)?,y:cv(dy)?,width:cv(w)?,height:cv(h)?})
+    }
+    for name in ["desktop_click","desktop_drag","desktop_keyboard"] {
+        let controls=Arc::clone(&desktop);
+        reg.register(Tool::new(
+            tools()[name].clone(),
+            move |v| validate(name,v),
+            move |v,ctx| {
+                let v=validated(name,&v)?;
+                let window=v["window"].as_str().ok_or(ToolFailure::InvalidArguments)?;
+                let mut slot=controls.try_lock().map_err(|_|ToolFailure::External("Desktop input busy."))?;
+                let d=existing_context(&mut slot,ctx.remote_identity())?;
+                d.ui=None;
+                if ctx.is_cancelled(){return Err(ToolFailure::Backend);}
+                let deadline=Instant::now()+Duration::from_secs(5);
+                d.native.foreground_window(&d.refs,window,deadline,process_birth).map_err(desktop_error)?;
+                let (runtime,display,peer)=d.native.wayland_endpoint(deadline).map_err(|_| ToolFailure::External("Wayland socket could not be bound to the current Hyprland compositor."))?;
+                if name=="desktop_keyboard" {
+                    let action=match v["action"]["kind"].as_str(){
+                        Some("text")=>KeyboardAction::text(v["action"]["text"].as_str().ok_or(ToolFailure::InvalidArguments)?),
+                        Some("key")=>KeyboardAction::chord(v["action"]["combo"].as_str().ok_or(ToolFailure::InvalidArguments)?),
+                        _=>return Err(ToolFailure::InvalidArguments),
+                    }.map_err(|_|ToolFailure::InvalidArguments)?;
+                    keyboard_wayland::send(&runtime.join(&display),peer,&action,ctx.cancel_flag(),|until|{
+                        !ctx.is_cancelled() && d.native.foreground_window(&d.refs,window,until.min(deadline),process_birth).is_ok()
+                    }).map_err(|_|ToolFailure::External("Keyboard refused or delivery uncertain; inspect before retrying."))?;
+                } else {
+                    let start=if name=="desktop_click" {point(&v)?} else {point(&v["from"])?};
+                    let end=if name=="desktop_click" {start} else {point(&v["to"])?};
+                    let btn=match v["button"].as_str(){
+                        Some("left")=>Button::Left,Some("right")=>Button::Right,Some("middle")=>Button::Middle,
+                        _=>return Err(ToolFailure::InvalidArguments)
+                    };
+                    let output=d.native.foreground_pointer_output(&d.refs,window,start,false,deadline,process_birth).map_err(desktop_error)?;
+                    if d.native.foreground_pointer_output(&d.refs,window,end,false,deadline,process_birth).map_err(desktop_error)?!=output {
+                        return Err(ToolFailure::External("Pointer path must remain in one verified output."));
+                    }
+                    let a=relative(start,output.geometry)?;
+                    let b=relative(end,output.geometry)?;
+                    let mut pointer=Pointer::connect(&runtime,&display,&output.name,peer,deadline,ctx.cancel_flag())
+                        .map_err(|_|ToolFailure::External("Wayland virtual pointer unavailable or unverified."))?;
+                    let guard=|phase:GuardPhase,p:Point|{
+                        if ctx.is_cancelled(){return Err(PointerError::TargetChanged);}
+                        let at=[output.geometry[0]+i64::from(p.x),output.geometry[1]+i64::from(p.y)];
+                        let observed=d.native.foreground_pointer_output(&d.refs,window,at,!matches!(phase,GuardPhase::BeforeMove),deadline,process_birth)
+                            .map_err(|_|PointerError::TargetChanged)?;
+                        if observed!=output {return Err(PointerError::TargetChanged);}
+                        Ok(())
+                    };
+                    if name=="desktop_click" {pointer.click(a,btn,guard)} else {pointer.drag(a,b,btn,guard)}
+                        .map_err(|_|ToolFailure::External("Pointer refused or delivery uncertain; inspect before retrying."))?;
+                }
+                Ok(text_result(&json!({"window":window,"accepted":true,"postconditionVerified":false,"scope":"foreground","atomicTargetBinding":false}).to_string()))
+            },
+        )?)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod desktop_scope_tests {
     use super::*;

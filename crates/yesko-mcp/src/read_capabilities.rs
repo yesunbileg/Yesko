@@ -16,12 +16,15 @@ use crate::{
 };
 
 /// Workspace and desktop capabilities available to authenticated Web clients.
-pub(crate) const WEB_TOOL_IDS: [&str; 31] = [
+pub(crate) const WEB_TOOL_IDS: [&str; 34] = [
     "app_launch",
     "app_list",
     "capture_screenshot",
     "create_directory",
     "delete_file",
+    "desktop_click",
+    "desktop_drag",
+    "desktop_keyboard",
     "desktop_snapshot",
     "desktop_ui",
     "desktop_ui_action",

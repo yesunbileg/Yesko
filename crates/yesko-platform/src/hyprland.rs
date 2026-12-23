@@ -1,6 +1,6 @@
 //! Hyprland window IPC. Callers must enforce desktop-seat authorization,
 //! selected-session lifecycle and session-lock policy before acting.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fmt, fs,
@@ -17,7 +17,9 @@ const SNAPSHOT_BATCH: &str =
     "j/monitors ; j/workspaces ; j/clients ; j/activewindow ; j/cursorpos ; j/layers";
 const ZOOM_LAYOUT_BATCH: &str = "j/monitors ; j/locked";
 const EFFECT_GUARD_BATCH: &str = "j/locked ; j/layers ; j/locked";
-const FOREGROUND_BATCH: &str = "j/locked ; ja/clients ; j/activewindow ; j/layers ; j/locked";
+const INPUT_BATCH: &str =
+    "j/locked ; j/clients ; j/activewindow ; j/layers ; j/monitors ; j/cursorpos ; j/locked";
+const FOREGROUND_BATCH: &str = "j/locked ; j/clients ; j/activewindow ; j/layers ; j/locked";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -597,6 +599,9 @@ pub enum WindowCondition {
 pub enum WaitOutcome {
     Matched,
     TimedOut,
+    /// The saved target is no longer in the mapped window inventory.
+    /// This is not evidence that its compositor object was destroyed.
+    Unmapped,
 }
 
 // Conservative overlay mask check; no pointer routing or occlusion guarantee.
@@ -639,6 +644,61 @@ fn layer_permits(target: &Value, surfaces: &[Value]) -> Result<bool, Error> {
     }
     Ok(true)
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputOutput {
+    pub name: String,
+    pub geometry: [i64; 4],
+}
+
+fn input_geometry(
+    target: &Value,
+    clients: &Value,
+    monitors: &Value,
+    point: [i64; 2],
+) -> Result<InputOutput, Error> {
+    let [x, y] = point;
+    let [l, t, r, b] = rectangle(&target["at"], &target["size"])?;
+    if x < l || x >= r || y < t || y >= b {
+        return Err(Error::StaleReference);
+    }
+    // No stacking-order guess: any other visible client covering the point
+    // makes raw pointer delivery ambiguous, even if the target is focused.
+    for other in array(clients)? {
+        if other["address"] == target["address"]
+            || other["mapped"] == false
+            || other["hidden"] == true
+            || other["visible"] == false
+        {
+            continue;
+        }
+        let [l, t, r, b] = rectangle(&other["at"], &other["size"])?;
+        if l <= x && x < r && t <= y && y < b {
+            return Err(Error::Unsupported);
+        }
+    }
+    let mut selected = None;
+    for m in array(monitors)? {
+        if m["disabled"] == true {
+            continue;
+        }
+        let rect = logical_rect(m)?;
+        if contains(rect, x as f64, y as f64) {
+            if selected.is_some() || m["transform"].as_i64().unwrap_or(0) != 0 {
+                return Err(Error::Unsupported);
+            }
+            let name = m["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(Error::Json)?;
+            selected = Some(InputOutput {
+                name: name.to_owned(),
+                geometry: rect,
+            });
+        }
+    }
+    selected.ok_or(Error::Unsupported)
+}
+
 pub struct Hyprland<R> {
     runner: R,
 }
@@ -707,7 +767,8 @@ impl<R: Runner> Hyprland<R> {
         Ok(snap)
     }
     /// A bounded read against the exact previously issued owner target.
-    /// None means its saved address is absent, not a different window closed.
+    /// None means no mapped window matches its saved address; destruction
+    /// cannot be distinguished from an unmap by this safe inventory.
     fn guard_observation(
         &mut self,
         refs: &WindowRefs,
@@ -723,6 +784,9 @@ impl<R: Runner> Hyprland<R> {
             .get(reference)
             .ok_or(Error::Unsupported)?;
         let pid = saved.pid.ok_or(Error::StaleReference)?;
+        // Use only mapped clients, even for a requested closure wait.
+        // Hyprland 0.57.2 crashed while formatting an unmapped window in
+        // an all-client batch. Absence here never proves destruction.
         let raw = self.runner.run_until(
             &["--batch".to_owned(), FOREGROUND_BATCH.to_owned()],
             deadline,
@@ -771,6 +835,13 @@ impl<R: Runner> Hyprland<R> {
             return Err(Error::StaleReference);
         }
         let is_active = v[2]["address"].as_str() == Some(saved.address.as_str());
+        if target["mapped"] == false {
+            if is_active {
+                return Err(Error::Json);
+            }
+            deadline_check(deadline)?;
+            return Ok(None);
+        }
         let ready = if is_active {
             if Identity::from_client(&v[2], birth)? != *saved {
                 return Err(Error::StaleReference);
@@ -815,6 +886,55 @@ impl<R: Runner> Hyprland<R> {
             window: reference.to_owned(),
         })
     }
+    /// Current foreground input guard; observations are not atomic with
+    /// compositor events. Only the already-focused owner window is eligible.
+    pub fn foreground_pointer_output(
+        &mut self,
+        refs: &WindowRefs,
+        reference: &str,
+        point: [i64; 2],
+        expect_cursor: bool,
+        deadline: Instant,
+        birth: impl Fn(u64) -> Option<u64>,
+    ) -> Result<InputOutput, Error> {
+        self.foreground_window(refs, reference, deadline, &birth)?;
+        let saved = refs.entries.get(reference).ok_or(Error::StaleReference)?;
+        let raw = self
+            .runner
+            .run_until(&["--batch".to_owned(), INPUT_BATCH.to_owned()], deadline)?;
+        let v = decode_batch(&raw, 7)?;
+        if v[0]["locked"].as_bool() != Some(false) || v[6]["locked"].as_bool() != Some(false) {
+            return Err(Error::Locked);
+        }
+        let clients = array(&v[1])?;
+        validate_clients(clients)?;
+        let target = clients
+            .iter()
+            .find(|c| c["address"].as_str() == Some(saved.address.as_str()))
+            .ok_or(Error::StaleReference)?;
+        if Identity::from_client(target, &birth)? != *saved
+            || Identity::from_client(&v[2], &birth)? != *saved
+            || target["mapped"] != true
+            || target["hidden"] != false
+            || target["visible"] != true
+            || target["acceptsInput"] != true
+            || !layer_permits(target, &parse_layers(&v[3])?)?
+        {
+            return Err(Error::StaleReference);
+        }
+        let output = input_geometry(target, &v[1], &v[4], point)?;
+        if expect_cursor {
+            let actual = [integer(&v[5]["x"])?, integer(&v[5]["y"])?];
+            if actual[0].abs_diff(point[0]) > 1
+                || actual[1].abs_diff(point[1]) > 1
+                || input_geometry(target, &v[1], &v[4], actual)? != output
+            {
+                return Err(Error::StaleReference);
+            }
+        }
+        deadline_check(deadline)?;
+        Ok(output)
+    }
     pub fn wait_for_window(
         &mut self,
         refs: &WindowRefs,
@@ -847,7 +967,8 @@ impl<R: Runner> Hyprland<R> {
                 return Err(Error::Cancelled);
             }
             match (condition, observed) {
-                (WindowCondition::Closed, None) | (WindowCondition::Active, Some((_, _, true))) => {
+                (WindowCondition::Closed, None) => return Ok(WaitOutcome::Unmapped),
+                (WindowCondition::Active, Some((_, _, true))) => {
                     return Ok(WaitOutcome::Matched);
                 }
                 (WindowCondition::Active, None) => return Err(Error::StaleReference),
@@ -945,9 +1066,22 @@ impl<R: Runner> Hyprland<R> {
                 active["address"].as_str() == Some(address.as_str())
                     && refs.resolve(reference, array(&clients)?, &birth).is_ok()
             }
-            WindowAction::Close => !array(&self.clients()?)?
-                .iter()
-                .any(|c| c["address"].as_str() == Some(address.as_str())),
+            WindowAction::Close => {
+                let clients = self.clients()?;
+                let target_mapped = array(&clients)?
+                    .iter()
+                    .any(|c| c["address"].as_str() == Some(address.as_str()) && mapped(c));
+                if !target_mapped {
+                    // The dispatch was acknowledged and the target has
+                    // disappeared from the safe inventory; its destruction
+                    // was not independently observed.
+                    return Ok(Outcome {
+                        status: "unmapped",
+                        verified: false,
+                    });
+                }
+                false
+            }
             WindowAction::MoveSilent(_) | WindowAction::ToggleFloating => {
                 let clients = self.clients()?;
                 let rows = array(&clients)?;
@@ -972,5 +1106,36 @@ impl<R: Runner> Hyprland<R> {
             }
         };
         Ok(Outcome::new(verified))
+    }
+}
+
+#[cfg(test)]
+mod input_point_tests {
+    use super::*;
+    #[test]
+    fn input_points_must_be_inside_target_and_not_covered_by_another_visible_client() {
+        let target = json!({"address":"0x1","at":[100,100],"size":[300,200],"mapped":true,"hidden":false,"visible":true});
+        let mon =
+            json!([{"name":"TEST","x":0,"y":0,"width":800,"height":600,"scale":1.0,"transform":0}]);
+        let clients = json!([target.clone()]);
+        assert_eq!(
+            input_geometry(&target, &clients, &mon, [101, 101])
+                .unwrap()
+                .name,
+            "TEST"
+        );
+        assert!(input_geometry(&target, &clients, &mon, [400, 100]).is_err());
+        let clients = json!([target.clone(),{"address":"0x2","at":[120,120],"size":[50,50],"mapped":true,"hidden":false,"visible":true}]);
+        assert!(input_geometry(&target, &clients, &mon, [130, 130]).is_err());
+        assert!(input_geometry(&target, &clients, &mon, [200, 200]).is_ok());
+    }
+}
+
+impl Hyprland<CommandRunner> {
+    pub fn wayland_endpoint(
+        &self,
+        deadline: Instant,
+    ) -> Result<(std::path::PathBuf, String, u32), Error> {
+        self.runner.wayland_endpoint(deadline)
     }
 }

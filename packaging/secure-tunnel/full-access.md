@@ -1,6 +1,6 @@
 # Full Web tools over a private Secure MCP Tunnel
 
-This Linux/systemd option exposes an explicitly selected set of up to 31
+This Linux/systemd option exposes an explicitly selected set of up to 34
 Yesko Web tools to the owner's private ChatGPT workspace. It is different
 from the [restricted user-service stdio profile](README.md). It needs
 root-reviewed provisioning and a dedicated non-login OS account. Start
@@ -371,13 +371,14 @@ UD, Local or Tailscale units or keys.
 
 ## Desktop capability expansion
 
-The former 24-name profile remains a valid explicit selection. A compiled
-catalog update is not approval to add tools. Follow the [desktop scope and
-migration](../docs/yesko-desktop-controls.md) guide for intentional owner
-selection. The native smoke driver defaults to the exact legacy 24-tool
-catalog; use its fixture-only `--expanded-desktop-catalog` option only for
-a disposable profile explicitly configured with all 31 names. Catalog
-discovery is not proof of GUI actions.
+The existing 24- and 31-name profiles remain valid, unchanged explicit
+selections. A compiled catalog update is not approval to add tools. Follow
+the [desktop scope and migration](../docs/yesko-desktop-controls.md) guide
+before adding any of `desktop_click`, `desktop_drag` or `desktop_keyboard`.
+The native smoke driver defaults to the exact legacy 24-tool catalog. Its
+fixture-only `--expanded-desktop-catalog` expects 31 names as before;
+`--desktop-input-catalog` expects a disposable profile explicitly configured
+with all 34 names. Catalog discovery does not send input or prove GUI effects.
 
 ## Rollback
 

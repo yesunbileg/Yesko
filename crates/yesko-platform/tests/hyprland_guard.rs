@@ -1,24 +1,25 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     cell::Cell,
     collections::VecDeque,
     time::{Duration, Instant},
 };
 use yesko_platform::hyprland::*;
-const BATCH: &str = "j/locked ; ja/clients ; j/activewindow ; j/layers ; j/locked";
+const BATCH: &str = "j/locked ; j/clients ; j/activewindow ; j/layers ; j/locked";
 struct Fixture {
     replies: VecDeque<String>,
     calls: usize,
+    last_batch: Option<String>,
 }
 impl Runner for Fixture {
     fn session(&self) -> Option<&str> {
         Some("test")
     }
     fn run(&mut self, argv: &[String]) -> Result<String, Error> {
-        assert_eq!(
-            argv.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["--batch", BATCH]
-        );
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[0], "--batch");
+        assert_eq!(argv[1], BATCH, "never request all compositor clients");
+        self.last_batch = Some(argv[1].clone());
         self.calls += 1;
         Ok(self
             .replies
@@ -52,6 +53,7 @@ fn fixture(replies: impl IntoIterator<Item = String>) -> Hyprland<Fixture> {
     Hyprland::new(Fixture {
         replies: replies.into_iter().collect(),
         calls: 0,
+        last_batch: None,
     })
 }
 fn one(c: &Value, active: Value, locked: Value) -> Hyprland<Fixture> {
@@ -77,17 +79,18 @@ fn guard_uses_exact_reference_and_real_birth() {
     assert_eq!(p.pid, std::process::id());
     assert_eq!(p.owner_uid, unsafe { libc::geteuid() });
     assert_eq!(p.process_birth, process_birth(p.pid.into()).unwrap());
-    assert_eq!(h.into_runner().calls, 1);
+    let observed = h.into_runner();
+    assert_eq!(observed.calls, 1);
+    assert_eq!(observed.last_batch.as_deref(), Some(BATCH));
 }
 #[test]
 fn lock_hidden_invisible_no_input_and_wrong_target_are_refused() {
     let (refs, r, c) = setup();
     for lock in [json!(true), Value::Null] {
         let mut h = one(&c, c.clone(), lock);
-        assert!(
-            h.foreground_window(&refs, &r, deadline(), process_birth)
-                .is_err()
-        );
+        assert!(h
+            .foreground_window(&refs, &r, deadline(), process_birth)
+            .is_err());
     }
     for (key, value) in [
         ("hidden", json!(true)),
@@ -106,15 +109,13 @@ fn lock_hidden_invisible_no_input_and_wrong_target_are_refused() {
         );
     }
     let mut h = one(&c, json!({}), json!(false));
-    assert!(
-        h.foreground_window(&refs, &r, deadline(), process_birth)
-            .is_err()
-    );
+    assert!(h
+        .foreground_window(&refs, &r, deadline(), process_birth)
+        .is_err());
     let mut h = one(&c, c.clone(), json!(false));
-    assert!(
-        h.foreground_window(&refs, &r, deadline(), |_| Some(1))
-            .is_err()
-    );
+    assert!(h
+        .foreground_window(&refs, &r, deadline(), |_| Some(1))
+        .is_err());
 }
 #[test]
 fn missing_or_invalid_stable_identity_never_admitted() {
@@ -125,10 +126,9 @@ fn missing_or_invalid_stable_identity_never_admitted() {
         let mut refs = WindowRefs::new("test").unwrap();
         let r = refs.remember(&row, process_birth).unwrap();
         let mut h = fixture([]);
-        assert!(
-            h.foreground_window(&refs, &r, deadline(), process_birth)
-                .is_err()
-        );
+        assert!(h
+            .foreground_window(&refs, &r, deadline(), process_birth)
+            .is_err());
         assert_eq!(h.into_runner().calls, 0);
     }
 }
@@ -147,14 +147,13 @@ fn known_auth_and_overlapping_overlay_refused() {
             layers,
             json!(false),
         )]);
-        assert!(
-            h.foreground_window(&refs, &r, deadline(), process_birth)
-                .is_err()
-        );
+        assert!(h
+            .foreground_window(&refs, &r, deadline(), process_birth)
+            .is_err());
     }
 }
 #[test]
-fn wait_matches_active_and_observed_complete_inventory_absence() {
+fn wait_matches_active_but_absent_mapped_inventory_is_not_closed() {
     let (refs, r, c) = setup();
     let mut h = one(&c, c.clone(), json!(false));
     assert_eq!(
@@ -177,19 +176,20 @@ fn wait_matches_active_and_observed_complete_inventory_absence() {
         json!({}),
         json!(false),
     )]);
-    assert_eq!(
-        h.wait_for_window(
+    let observed = h
+        .wait_for_window(
             &refs,
             &r,
             WindowCondition::Closed,
             Duration::from_secs(1),
             || false,
-            process_birth
+            process_birth,
         )
-        .unwrap(),
-        WaitOutcome::Matched
-    );
-    assert_eq!(h.into_runner().calls, 1);
+        .unwrap();
+    assert_eq!(observed, WaitOutcome::Unmapped);
+    let runner = h.into_runner();
+    assert_eq!(runner.calls, 1);
+    assert_eq!(runner.last_batch.as_deref(), Some(BATCH));
 }
 #[test]
 fn wait_timeout_unmapped_not_closed_and_stale_reuse_refused() {
@@ -200,6 +200,19 @@ fn wait_timeout_unmapped_not_closed_and_stale_reuse_refused() {
             &refs,
             &r,
             WindowCondition::Active,
+            Duration::from_millis(80),
+            || false,
+            process_birth
+        )
+        .unwrap(),
+        WaitOutcome::TimedOut
+    );
+    let mut h = one(&c, json!({}), json!(false));
+    assert_eq!(
+        h.wait_for_window(
+            &refs,
+            &r,
+            WindowCondition::Closed,
             Duration::from_millis(80),
             || false,
             process_birth
@@ -220,7 +233,7 @@ fn wait_timeout_unmapped_not_closed_and_stale_reuse_refused() {
             process_birth
         )
         .unwrap(),
-        WaitOutcome::TimedOut
+        WaitOutcome::Unmapped
     );
     let mut reused = c.clone();
     reused["stableId"] = json!("8");
@@ -292,4 +305,21 @@ fn expiry_and_second_lock_are_refused() {
         h.foreground_window(&refs, &r, deadline(), process_birth),
         Err(Error::Locked)
     ));
+}
+
+#[test]
+fn native_entry_paths_do_not_contain_all_client_queries() {
+    let bad = ["ja/", "clients"].concat();
+    // Include only production source; test fixtures may deliberately send
+    // unsupported commands to prove the socket allowlist refuses them.
+    for source in [
+        include_str!("../src/hyprland.rs"),
+        include_str!("../src/hyprland/socket.rs"),
+    ] {
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !production.contains(&bad),
+            "unsafe all-client query is back"
+        );
+    }
 }

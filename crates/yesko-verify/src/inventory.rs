@@ -84,8 +84,8 @@ pub fn verify_web_inventory(result: &Value) -> Check {
 }
 
 /// Verify the *explicit* owner-approved Web selection, not a guessed profile
-/// or a permissive subset. Existing 24-name grants and expanded 31-name grants
-/// use the same catalog and must match the supplied selection exactly.
+/// or a permissive subset. Legacy 24- and 31-name grants and an opt-in
+/// 34-name catalog must match the supplied selection exactly.
 pub fn verify_web_selection(result: &Value, approved: &[&str]) -> Check {
     let rows = inventory(result)?;
     if rows.keys().any(|name| {

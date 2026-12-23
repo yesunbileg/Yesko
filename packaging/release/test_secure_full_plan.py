@@ -142,18 +142,22 @@ class FullSecurePlanTests(unittest.TestCase):
 
     def test_explicit_desktop_catalog_preserves_legacy_and_rejects_unknown(self):
         legacy = sorted(plan.LEGACY_WEB_TOOL_IDS)
-        added = sorted(plan.DESKTOP_WEB_ADDITIONS)
-        self.assertEqual((len(legacy), len(added)), (24, 7))
+        desktop = sorted(plan.DESKTOP_WEB_ADDITIONS)
+        raw_input = ["desktop_click", "desktop_drag", "desktop_keyboard"]
+        self.assertEqual((len(legacy), len(desktop)), (24, 7))
+        self.assertEqual(plan.FULL_WEB_TOOL_IDS, set(legacy + desktop + raw_input))
         schema = json.loads((ROOT.parents[1] / "crates/yesko-contract/schemas/web.json").read_text())
         self.assertEqual(set(schema), plan.FULL_WEB_TOOL_IDS)
         baseline = self.make(worker=PROFILE | {"capabilities": legacy})
-        selected = self.make(worker=PROFILE | {"capabilities": legacy+added})
-        self.assertEqual(json.loads(baseline["profile.json"])["capabilities"], legacy)
-        self.assertEqual(json.loads(selected["profile.json"])["capabilities"], legacy+added)
-        for name in baseline:
-            if name != "profile.json":
-                self.assertEqual(baseline[name], selected[name])
-        for bad in (["app_launch", "app_launch"], ["desktop_keyboard"], ["unknown_tool"]):
+        for selected in (legacy, legacy + desktop, legacy + desktop + raw_input,
+                         ["desktop_keyboard"], ["desktop_drag", "desktop_click"]):
+            with self.subTest(selected=selected):
+                files = self.make(worker=PROFILE | {"capabilities": selected})
+                self.assertEqual(json.loads(files["profile.json"])["capabilities"], selected)
+                self.assertEqual({k: v for k, v in files.items() if k != "profile.json"},
+                                 {k: v for k, v in baseline.items() if k != "profile.json"})
+        for bad in (["app_launch", "app_launch"], ["desktop_drag", "desktop_drag"],
+                    ["desktop_pointer"], ["unknown_tool"]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.make(worker=PROFILE | {"capabilities": bad})
 

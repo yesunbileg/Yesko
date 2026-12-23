@@ -26,16 +26,21 @@ dependency. OmniMCP is a contract reference, not a second service.
 
 ## Connections and tools
 
-- Local stdio must advertise exactly nine desktop/app tools:
+- Local stdio must advertise exactly twelve desktop/app tools:
   `capture_screenshot`, `desktop_snapshot`, `desktop_zoom`, `window_action`,
-  `app_list`, `app_launch`, `desktop_wait`, `desktop_ui`, `desktop_ui_action`.
+  `app_list`, `app_launch`, `desktop_wait`, `desktop_ui`, `desktop_ui_action`,
+  `desktop_click`, `desktop_drag`, `desktop_keyboard`.
   Confirm exact owner-socket identity independently of standalone registration.
-- Web's compiled catalog contains 31 tools: 10 file, 7 process, 5 search,
-  and 9 desktop/app. Legacy 24-name selections must remain unchanged.
+- Full private Secure Tunnel can select up to 34 tools: 10 file, 7 process,
+  5 search and 12 desktop/app. Existing 24- and 31-name selections must remain unchanged.
   The running registry must expose only the explicitly authorized subset. Check exact source paths, bounded byte/line reads, continuation
   cursors, job results, and explicit errors. Missing programs must not
   produce a successful-looking empty job. Never widen a file root or scope
   to get a test to pass.
+- Separately exercise click, drag, text and key in a disposable foreground
+  app with an observed state change. Confirm invalid refs and focus changes
+  are rejected, and no implicit focus or replay occurs. A list of schemas is
+  not a live input test.
 - Test anonymous GET, HEAD and POST discovery against `/mcp`, protected
   OAuth metadata, a configured client's PKCE and owner approval, and a
   harmless authorized tool call. Legacy sessions must keep the negotiated

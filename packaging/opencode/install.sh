@@ -117,7 +117,8 @@ with tempfile.TemporaryDirectory(prefix="yesko-opencode-verify-") as root:
         r2 = next((r for r in rows if r.get("id") == 2), {})
         tools = r2.get("result", {}).get("tools", [])
         mcp_connected = {t.get("name") for t in tools} == {
-            "app_launch", "app_list", "capture_screenshot", "desktop_snapshot",
+            "app_launch", "app_list", "capture_screenshot",
+            "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
             "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
         }
         r3 = next((r for r in rows if r.get("id") == 3), {})

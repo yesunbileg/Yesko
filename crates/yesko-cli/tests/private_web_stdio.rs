@@ -459,6 +459,9 @@ fn private_stdio_rejects_implicit_or_unsafe_owner_configuration() {
         ("empty", &[][..]),
         ("duplicate", &["list_files", "list_files"][..]),
         ("unknown", &["desktop_snapshot"][..]),
+        ("unisolated-click", &["desktop_click"][..]),
+        ("unisolated-drag", &["desktop_drag"][..]),
+        ("unisolated-keyboard", &["desktop_keyboard"][..]),
         ("unisolated-process", &["list_files", "run_command"][..]),
         ("isolated-search-not-supported", &["search_start"][..]),
     ] {
@@ -469,7 +472,7 @@ fn private_stdio_rejects_implicit_or_unsafe_owner_configuration() {
 }
 
 #[test]
-fn local_stdio_still_has_exactly_four_desktop_tools() {
+fn local_stdio_has_exactly_twelve_desktop_tools() {
     let fixture = Fixture::new();
     let mut command = fixture.command();
     command.args(["mcp", "--root"]).arg(&fixture.root);
@@ -482,6 +485,9 @@ fn local_stdio_still_has_exactly_four_desktop_tools() {
             "app_launch",
             "app_list",
             "capture_screenshot",
+            "desktop_click",
+            "desktop_drag",
+            "desktop_keyboard",
             "desktop_snapshot",
             "desktop_ui",
             "desktop_ui_action",

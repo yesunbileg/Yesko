@@ -117,27 +117,44 @@ fn legacy_and_opt_in_web_grants_require_exact_explicit_selection() {
             .collect()
     };
     let legacy = names("legacy_tools");
-    let expanded = names("tools");
-    assert_eq!((legacy.len(), expanded.len()), (24, 31));
+    let desktop = names("desktop_tools");
+    let full = names("tools");
+    assert_eq!((legacy.len(), desktop.len(), full.len()), (24, 31, 34));
+    let added: Vec<_> = full
+        .iter()
+        .copied()
+        .filter(|id| !desktop.contains(id))
+        .collect();
+    assert_eq!(added, ["desktop_click", "desktop_drag", "desktop_keyboard"]);
     let listing = |names: &[&str]| json!({"tools": names.iter().map(|name|mcp::tools()[*name].clone()).collect::<Vec<_>>()});
     let old = listing(&legacy);
-    let full = listing(&expanded);
-    assert_eq!(
-        verify_web_inventory(&old),
-        Err(VerifyError::InventoryMismatch)
-    );
-    assert_eq!(verify_web_inventory(&full), Ok(()));
-    assert_eq!(verify_web_selection(&old, &legacy), Ok(()));
-    assert_eq!(verify_web_selection(&full, &expanded), Ok(()));
-    assert_eq!(
-        verify_web_selection(&full, &legacy),
-        Err(VerifyError::InventoryMismatch)
-    );
-    assert_eq!(
-        verify_web_selection(&old, &expanded),
-        Err(VerifyError::InventoryMismatch)
-    );
-    let chosen = &["list_files", "desktop_ui"];
+    let expanded = listing(&desktop);
+    let latest = listing(&full);
+    for (observed, approved) in [(&old, &legacy), (&expanded, &desktop), (&latest, &full)] {
+        assert_eq!(verify_web_selection(observed, approved), Ok(()));
+        assert_eq!(
+            verify_web_inventory(observed),
+            if approved.len() == full.len() {
+                Ok(())
+            } else {
+                Err(VerifyError::InventoryMismatch)
+            }
+        );
+        for wrong in [&legacy, &desktop, &full] {
+            if wrong != approved {
+                assert_eq!(
+                    verify_web_selection(observed, wrong),
+                    Err(VerifyError::InventoryMismatch)
+                );
+            }
+        }
+    }
+    for name in added {
+        let descriptor = &mcp::tools()[name];
+        assert_eq!(descriptor["annotations"]["readOnlyHint"], false);
+        assert_eq!(descriptor["annotations"]["idempotentHint"], false);
+    }
+    let chosen = &["list_files", "desktop_drag"];
     assert_eq!(verify_web_selection(&listing(chosen), chosen), Ok(()));
     assert_eq!(
         verify_web_selection(&listing(chosen), &["list_files", "list_files"]),

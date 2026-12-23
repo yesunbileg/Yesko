@@ -65,7 +65,8 @@ def main():
         assert rows[1]["result"]["serverInfo"]["name"] == "Yesko"
         names = [tool["name"] for tool in rows[2]["result"]["tools"]]
         assert sorted(names) == [
-            "app_launch", "app_list", "capture_screenshot", "desktop_snapshot",
+            "app_launch", "app_list", "capture_screenshot",
+            "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
             "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
         ], names
         rejected = rows[3]["result"]
