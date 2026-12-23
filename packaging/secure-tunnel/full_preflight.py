@@ -5,6 +5,7 @@ import grp
 import os
 from pathlib import Path
 import pwd
+import re
 import stat
 import subprocess
 import sys
@@ -93,19 +94,51 @@ def exact_fragment(unit, properties):
         raise ValueError(f"loaded unit differs from the reviewed system unit: {unit}")
 
 
-def proc_identity(proc, expected_uid):
-    # Read only kernel-generated identity/capability fields, not argv/environ.
+IDENTITY_FIELDS = frozenset(("Uid", "Gid", "NoNewPrivs", "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"))
+# Stock OS UID/GID switching requires these bits to be available to its
+# authorized helper. This is only a necessary bound, not an effective
+# capability grant or proof of any particular Polkit authorization.
+OWNER_BOUND_REQUIRED = (1 << 6) | (1 << 7)  # CAP_SETGID | CAP_SETUID
+
+
+def validate_proc_identity(lines, expected_uid, expected_gid, *, role):
+    """Validate kernel identity fields for the two intentionally distinct roles."""
+    if (role not in ("supervisor", "owner")
+            or any(type(value) is not int or not 1 <= value < 2**32 - 1
+                   for value in (expected_uid, expected_gid))):
+        raise ValueError("expected a known unprivileged process role and identities")
+
     selected = {}
+    for line in lines:
+        key, sep, values = line.partition(":")
+        if sep and key in IDENTITY_FIELDS:
+            if key in selected:
+                raise ValueError("duplicate process identity metadata")
+            selected[key] = values.strip()
+
+    # A normal desktop process has no effective, permitted, ambient or
+    # inheritable capabilities. Its capability bounding set, unlike the
+    # dedicated supervisor's, follows the host's ordinary policy. Don't
+    # assume one kernel's numerical mask or equate the bound with a grant.
+    cap_fields = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+    matches = (
+        set(selected) == IDENTITY_FIELDS
+        and selected.get("Uid", "").split() == [str(expected_uid)] * 4
+        and selected.get("Gid", "").split() == [str(expected_gid)] * 4
+        and all(re.fullmatch(r"[0-9a-fA-F]{1,16}", selected.get(key, "")) for key in cap_fields)
+        and all(int(selected[key], 16) == 0 for key in cap_fields if key != "CapBnd")
+        and selected.get("NoNewPrivs") == ("1" if role == "supervisor" else "0")
+        and (int(selected["CapBnd"], 16) == 0 if role == "supervisor"
+             else int(selected["CapBnd"], 16) & OWNER_BOUND_REQUIRED == OWNER_BOUND_REQUIRED)
+    )
+    if not matches:
+        raise ValueError(f"{role} process identity or capability policy does not match the reviewed plan")
+
+
+def proc_identity(proc, expected_uid, expected_gid, *, role):
+    # Read only kernel-generated identity/capability fields, not argv/environ.
     with (proc / "status").open("r", encoding="ascii", errors="replace") as source:
-        for line in source:
-            key, sep, values = line.partition(":")
-            if sep and key in ("Uid", "NoNewPrivs", "CapEff", "CapBnd"):
-                selected[key] = values.strip()
-    if (selected.get("Uid", "").split() != [str(expected_uid)] * 4
-            or selected.get("NoNewPrivs") != "1"
-            or selected.get("CapEff") != "0000000000000000"
-            or selected.get("CapBnd") != "0000000000000000"):
-        raise ValueError("process UID, secbits or capability isolation does not match the plan")
+        validate_proc_identity(source, expected_uid, expected_gid, role=role)
 
 
 def main(argv=None):
@@ -116,7 +149,7 @@ def main(argv=None):
     options = parser.parse_args(argv)
     try:
         uid, gid = os.geteuid(), os.getegid()
-        if uid == 0:
+        if uid == 0 or gid == 0 or os.getuid() != uid or os.getgid() != gid:
             raise ValueError("run this access check as the unprivileged desktop owner")
         tunnel_uid, tunnel_gid = account_ids(pwd.getpwuid(uid), gid)
         check_installed(literal_path(options.plan, "--plan"), gid)
@@ -135,23 +168,25 @@ def main(argv=None):
             print("Dedicated root-owned socket active; desktop UID cannot connect directly.")
 
         if options.check_runtime:
-            fields = ("ActiveState", "SubState", "MainPID", "User", "Group", *fragment_fields)
-            for unit, user, group, worker_uid in (
-                (UNITS[1], ACCOUNT, ACCOUNT, tunnel_uid),
-                (UNITS[2], str(uid), str(gid), uid),
+            fields = ("ActiveState", "SubState", "MainPID", "User", "Group", "NoNewPrivileges", *fragment_fields)
+            for unit, user, group, worker_uid, worker_gid, role in (
+                (UNITS[1], ACCOUNT, ACCOUNT, tunnel_uid, tunnel_gid, "supervisor"),
+                (UNITS[2], str(uid), str(gid), uid, gid, "owner"),
             ):
                 props = unit_properties(unit, fields)
                 exact_fragment(unit, props)
                 if (props["ActiveState"] != "active" or props["SubState"] != "running"
                         or props["User"] != user or props["Group"] != group
+                        or props["NoNewPrivileges"] != ("yes" if role == "supervisor" else "no")
                         or not props["MainPID"].isdigit()
                         or int(props["MainPID"]) <= 1):
                     raise ValueError(f"unexpected unit identity/state: {unit}")
                 proc = Path("/proc") / props["MainPID"]
-                proc_identity(proc, worker_uid)
-                if worker_uid == tunnel_uid and os.access(proc / "environ", os.R_OK):
+                proc_identity(proc, worker_uid, worker_gid, role=role)
+                if role == "supervisor" and os.access(proc / "environ", os.R_OK):
                     raise ValueError("desktop UID unexpectedly has OS read access to supervisor environment")
-            print("Distinct live worker and supervisor UIDs verified by systemd and proc metadata.")
+            print("Distinct live worker and supervisor identities verified: ordinary non-root owner, hardened supervisor.")
+            print("No graphical authorization or elevated command was tested.")
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         if isinstance(error, ValueError):
             parser.error(str(error))

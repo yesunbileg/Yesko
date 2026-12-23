@@ -71,7 +71,16 @@ class FullSecurePlanTests(unittest.TestCase):
         self.assertNotIn("LoadCredential", worker)
         self.assertNotIn("runtime-api-key", worker)
         self.assertIn("User=1000\nGroup=1000\n", worker)
-        self.assertIn("NoNewPrivileges=yes", worker)
+        # The owner worker starts as an ordinary desktop UID. OS admin
+        # authorization (if ever requested) is not decided by this renderer.
+        self.assertIn("NoNewPrivileges=no\n", worker)
+        self.assertNotIn("CapabilityBoundingSet=", worker)
+        self.assertIn("AmbientCapabilities=\n", worker)
+        self.assertIn("ProtectSystem=full\n", worker)
+        self.assertIn("ProtectProc=invisible\n", worker)
+        self.assertIn("NoNewPrivileges=yes\n", supervisor)
+        self.assertIn("CapabilityBoundingSet=\n", supervisor)
+        self.assertIn("AmbientCapabilities=\n", supervisor)
         self.assertIn("InaccessiblePaths=-/etc/yesko-secure-tunnel ", worker)
         self.assertIn('ExecStart=/usr/bin/env -i "PATH=/usr/bin:/bin"', worker)
         self.assertIn('HOME=/home/desktop \\"%%u$$test', worker)

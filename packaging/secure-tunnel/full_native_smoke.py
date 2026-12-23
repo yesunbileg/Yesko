@@ -20,6 +20,8 @@ import subprocess
 import sys
 import time
 
+from full_preflight import validate_proc_identity
+
 
 SOCKET = Path("/run/yesko-secure-tunnel/mcp.sock")
 MARKER = "yesko-native-canary.txt"
@@ -175,8 +177,10 @@ def check_allowed(args):
     print("PASS: configured supervisor, 24 schemas, isolated marker list/read")
     if args.program_tools:
         print("PASS: fixed workspace printf and OS denial of supervisor-only placeholder")
+        print("PASS: ordinary owner command identity, bounded timeout and explicit job stop")
     else:
         print("NOT RUN: isolated program and supervisor-only placeholder boundary")
+    print("NOT RUN: graphical authorization or elevated commands")
     return 0
 
 
@@ -216,6 +220,47 @@ def check_programs(call, args):
         boundary.get("code") == 0,
         "owner worker can read the supervisor-only synthetic fixture marker",
     )
+    check_owner_commands(call, args.desktop_uid, args.desktop_gid)
+
+
+def check_owner_commands(call, desktop_uid, desktop_gid):
+    # Only the non-elevated fixture command's own identity fields are read.
+    # This does NOT test Polkit, prompt freshness or a privileged action.
+    proof = payload(call(tools_call(7, "run_command", {
+        "command": "/usr/bin/grep", "args": ["-E", "^(Uid|Gid|NoNewPrivs|CapInh|CapPrm|CapEff|CapBnd|CapAmb):", "/proc/self/status"],
+        "cwd": ".", "timeoutMs": 3000,
+    })))
+    output = proof.get("stdout")
+    require(proof.get("code") == 0 and isinstance(output, str) and len(output) <= 2048
+            and not proof.get("truncated"), "ordinary owner metadata probe failed")
+    validate_proc_identity(output.splitlines(), desktop_uid, desktop_gid, role="owner")
+
+    timer = payload(call(tools_call(8, "run_command", {
+        "command": "/usr/bin/sleep", "args": ["15"], "cwd": ".", "timeoutMs": 1000,
+    })))
+    # TimeoutPending also sets timedOut, but yields truncated output and no
+    # collected exit status. Require the actual signalled child result.
+    require(timer.get("timedOut") is True and timer.get("requestInterrupted") is not True
+            and "code" in timer and timer["code"] is None
+            and timer.get("signal") in ("SIGTERM", "SIGKILL")
+            and timer.get("mayHavePartiallyCompleted") is True
+            and timer.get("truncated") is not True and timer.get("stdout") == "",
+            "isolated foreground timeout did not yield a reaped fixture child")
+
+    # A separate short-lived inert job proves that stop is functional on
+    # ordinary user processes. Stop only the exact returned job ID, never
+    # an existing session; there is no privileged process or real data.
+    job = payload(call(tools_call(9, "run_long_command", {
+        "command": "/usr/bin/sleep", "args": ["15"], "cwd": ".",
+    })))
+    job_id = job.get("id")
+    require(isinstance(job_id, str) and job_id.startswith("yesko-p-")
+            and 8 < len(job_id) <= 128 and job.get("running") is True,
+            "fixture background sleep did not return a running job")
+    stopped = payload(call(tools_call(10, "process_stop", {"id": job_id})))
+    require(stopped.get("id") == job_id and stopped.get("stopped") is True
+            and stopped.get("running") is False and stopped.get("cleanupPending") is False,
+            "fixture background job stop was not confirmed")
 
 
 def check_denied(args):
@@ -248,6 +293,8 @@ def main():
     parser.add_argument("--supervisor-gid", type=int, required=True)
     parser.add_argument("--yesko", help="exact root-owned packaged binary for the allow probe")
     parser.add_argument("--program-tools", action="store_true")
+    parser.add_argument("--desktop-uid", type=int, help="expected non-root owner fixture UID")
+    parser.add_argument("--desktop-gid", type=int, help="expected non-root owner fixture GID")
     parser.add_argument("--synthetic-boundary", help="empty 0600 synthetic placeholder, never a key")
     args = parser.parse_args()
     try:
@@ -268,6 +315,13 @@ def main():
         require(
             args.program_tools == bool(args.synthetic_boundary),
             "explicit program check needs an empty synthetic boundary placeholder",
+        )
+        require(
+            (args.program_tools and args.desktop_uid is not None and args.desktop_gid is not None
+             and 0 < args.desktop_uid < 2**32 - 1 and 0 < args.desktop_gid < 2**32 - 1
+             and args.desktop_uid != args.supervisor_uid and args.desktop_gid != args.supervisor_gid)
+            or (not args.program_tools and args.desktop_uid is None and args.desktop_gid is None),
+            "program check needs the distinct non-root desktop fixture UID and GID",
         )
         exact_socket(args.supervisor_gid)
         return check_allowed(args) if args.role == "allow" else check_denied(args)

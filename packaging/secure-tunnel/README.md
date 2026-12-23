@@ -122,9 +122,11 @@ by adding them to the canary config.
 For the separately provisioned Linux deployment supporting up to 24 tools,
 see [Full Web tools over a private Secure MCP Tunnel](full-access.md). It
 uses a dedicated non-login tunnel UID and a root-owned, peer-checked Unix
-socket to a separate desktop-UID worker. Follow its operator review and
-validation gates. It does not change or automatically replace this typed
-canary setup.
+socket to a separate desktop-UID worker. Its opt-in command tools have
+ordinary desktop-account authority, not a filesystem sandbox; stock OS
+authorization is separate from Yesko. Review its trust model and native
+test gates before enabling those tools. It does not change or
+automatically replace this typed canary setup.
 
 [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 · [Official client configuration](https://github.com/openai/tunnel-client/blob/master/docs/configuration.md)

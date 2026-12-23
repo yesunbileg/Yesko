@@ -12,7 +12,7 @@ ChatGPT private workspace → OpenAI Secure MCP Tunnel
   → tunnel-client-runtime (yesko-tunnel UID; systemd credential)
   → keyless Yesko stdio shim (same dedicated UID, clean environment)
   → systemd-owned Unix socket (root:yesko-tunnel, 0660)
-  → Yesko Web worker (desktop UID; verifies shim UID/GID on the socket)
+  → Yesko Web worker (ordinary desktop UID; verifies shim UID/GID on the socket)
 ```
 
 The worker never accepts TCP connections or uses the runtime key. Local
@@ -25,11 +25,16 @@ sandbox.** The selected workspace and policy constrain typed tools and
 the command starting directory, not the filesystem syscalls of a program
 running as the desktop user. Commands can access other desktop-user
 files and services, even outside the workspace. Only explicitly select
-these capabilities for the trusted owner. The tunnel supervisor key is
-kept separately with the root service manager and a distinct UID, not
-passed to the desktop worker or subprocesses. Keep desktop and supervisor
-accounts out of one another's groups and never grant the tunnel account
-sudo, interactive login or other OS permissions.
+these capabilities for the trusted owner. The worker and its commands
+start under the normal non-root desktop account, with no granted
+capabilities. The distinct tunnel supervisor and shim remain hardened
+with no-new-privileges. The key is kept separately by the root service
+manager, not passed to ordinary worker processes or subprocesses. Keep
+the two accounts out of each other's groups and never grant the tunnel
+account sudo, interactive login or other OS permissions. This is
+credential separation for **unprivileged** processes, not isolation from
+OS-authorized root access. Root can access or alter host secrets,
+including the supervisor credential. Never test with a live key.
 
 ## Optional whole-filesystem scope
 
@@ -58,29 +63,42 @@ by the desktop user inside their real home under the reserved
 Still choose `allowedDirectories` and `blockedCommands` explicitly.
 For command and search starting directories, prefer specific necessary
 locations; use `["/"]` only if you intentionally want that breadth.
-Adding the path never offers more tools by itself. The allowlist, worker
-UID, and credential isolation stay the same. The dedicated worker
+Adding the path never offers more tools by itself. The allowlist, worker UID,
+and unprivileged credential separation stay the same. The dedicated worker
 accepts one supervisor peer and allows up to four in-flight requests
 within the existing tool conflict rules.
 
-## Admin approval stays on the desktop
+## OS authorization, not Yesko approval
 
-The MCP worker stays unprivileged (`NoNewPrivileges=yes`). If an exact,
-reviewed provisioning action needs admin rights, run that action yourself
-from the local desktop session, using the desktop's trusted graphical
-polkit agent. For example, the command form is
-`pkexec --disable-internal-agent /absolute/path/to/reviewed-program reviewed-arguments`.
-Use the actual verified program and arguments, not a generic shell or a
-script from an owner-writable staging directory. See the
+The explicitly provisioned full worker starts as the desktop user with
+`NoNewPrivileges=no`. That is not an elevation or an authorization
+grant. Existing workspace policy still applies before launch. If a
+permitted program requests administrative authority, the OS alone decides
+whether to deny, use an existing authorization, or show its own prompt.
+Yesko does not change OS policy, save or supply an approval, create a root
+service, or add a TUI confirmation step. Tailscale pairing and consent
+remain separate.
+
+A graphical polkit prompt depends on the caller's real session and the
+desktop's registered authentication agent, not just matching the owner's
+UID or having a Wayland display. The full worker is a system service, and
+its remaining service restrictions can affect particular programs even
+after approval. Do not assume unrestricted desktop root parity. The
 [polkit manual](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html)
-for the internal-agent flag.
+describes how `--disable-internal-agent` disables pkexec's internal
+text prompt; it does not force a graphical prompt or a fresh password
+challenge. If your workflow requires a fresh challenge, do not rely on
+the remote route unless it is verified for the exact OS action and active
+session. A UID-0 result by itself is not proof a fresh prompt appeared.
 
-Only approve the expected request in the trusted local OS dialog. If the
-graphical agent is unavailable, the prompt is unexpected, or approval
-is cancelled or denied, stop. Do not retry through another login path.
-Never enter an OS password in ChatGPT, MCP input, or Yesko. This does not
-create an approval button in the TUI: its pairing and approval controls
-remain for Tailscale OAuth, not the OS or this Secure Tunnel.
+Review the exact program and arguments separately, then approve only
+the expected trusted local OS dialog. Never enter a password in
+ChatGPT, Yesko, or any tool input. Never approve a generic root shell,
+an unreviewed script, or a program that would expose credentials to the
+remote tool result. If the dialog is missing, unexpected, denied or
+cancelled, stop. Do not retry automatically or switch to a text prompt
+or another login path. A timeout or interrupted response may leave
+partial effects; inspect the intended state before any new attempt.
 
 ## Provision the distinct identity and files
 
@@ -116,12 +134,13 @@ actions, not a script that runs system changes automatically.
    Restrict `allowedDirectories` to one or more
    existing canonical directories inside the workspace. Set an explicit
    `blockedCommands` array and preserve any applicable existing command
-   restrictions. This is not a sandbox. For example:
+   restrictions. This is not a sandbox. This read-only canary example
+   keeps direct admin launchers blocked:
 
    ```json
    {
      "allowedDirectories": ["/absolute/path/to/yesko-workspace"],
-     "blockedCommands": ["sudo", "su", "pkexec"]
+     "blockedCommands": ["sudo", "su", "pkexec", "doas"]
    }
    ```
 
@@ -139,8 +158,9 @@ actions, not a script that runs system changes automatically.
    This stages **six files** in a mode 0700 directory. It changes no
    system config and accepts no key. Optional `--desktop-session` pins
    the active Wayland and, if present, Hyprland session names in the
-   worker only. It does not copy cookies, provider keys or bus addresses.
-   Omit it for the file canary. Regenerate after session names change.
+   worker only. It does not copy cookies, provider keys or bus addresses
+   or attach the service to a polkit authentication session. Omit it for
+   the file canary. Regenerate after session names change.
 4. After review, install only the following new system files (not user
    units):
 
@@ -156,9 +176,8 @@ actions, not a script that runs system changes automatically.
    All executable/config directories and ancestors must be real
    root-owned directories with no nonroot write permission. Use a
    root-owned 0755 `/etc/yesko-secure-worker` directory; the two 0640 files
-   inside are read-only to the worker and cannot be changed by its command
-   tools. The registry
-   worker binaries must be from the same verified Yesko release, with
+   inside are read-only to the non-root worker and its ordinary commands.
+   The registry worker binaries must be from the same verified Yesko release, with
    the expected exact filenames. Verify checksums before placing them.
    Refuse conflicting files rather than overwrite another installation.
    A root operator must review a private root-owned snapshot of the units
@@ -169,10 +188,12 @@ actions, not a script that runs system changes automatically.
    root-only local input, never using a secret as command argv or shell
    history. The example units use systemd `LoadCredential` from the
    specified owner-inaccessible file, not an environment variable. Keep
-   the source out of all tool workspaces. The desktop worker service
-   cannot access the supervisor config/credential paths. A root operator
-   can adapt to encrypted systemd credentials after reviewing the unit
-   adjustments and validating equivalent access separation.
+   the source away from tool workspaces and allowlisted actions. The
+   desktop worker's ordinary identity and service masks keep the
+   supervisor config and credential paths out of reach. Do not assume
+   that this isolates them from OS-authorized root access. A root
+   operator can adapt to encrypted systemd credentials after reviewing
+   the unit adjustments and validating equivalent access separation.
 5. Run the metadata-only preflight as the desktop owner. It checks the
    installed unit files against the staged plan, verifies owned file modes
    and asserts that the desktop user cannot read the key source. It does
@@ -205,7 +226,12 @@ actions, not a script that runs system changes automatically.
    alone does not prove peer rejection, and a busy socket can also reject
    a connection. The fixture must not have a polling supervisor or
    concurrent clients. The helper expects the exact documented synthetic
-   marker and cannot provision accounts or start services.
+   marker and cannot provision accounts or start services. The optional
+   `--program-tools` allow probe also requires `--desktop-uid N`,
+   `--desktop-gid N`, and `--synthetic-boundary ABSOLUTE_PATH`. Supply
+   the distinct non-root desktop fixture IDs and only an empty synthetic
+   placeholder, never a key. This checks ordinary command and background
+   job behavior and non-root access boundaries, not a graphical prompt.
 2. For real ChatGPT validation, use a different canary tunnel ID while
    an old one is running. If you intentionally reuse the same ID after
    local verification, stop only that ID's temporary Yesko client before
@@ -234,6 +260,22 @@ actions, not a script that runs system changes automatically.
    the worker's bounded activity receipt. `Yesko tui --secure-state-dir
    ABSOLUTE_DIRECTORY` overrides discovery. Missing or invalid activity
    stays unknown. This is not a public reachability probe.
+
+5. If the owner wants native OS prompts from the full worker, qualify
+   them separately on the actual desktop before relying on them. Confirm
+   the ordinary worker stays non-root with no granted capabilities and
+   that the supervisor still has no-new-privileges. Only in an approved
+   disposable test with an active trusted graphical session, where the
+   explicit tool selection and command policy already allow it, the
+   exact read-only check is
+   `/usr/bin/pkexec --disable-internal-agent /usr/bin/id -u`.
+   Observe the OS dialog locally; dismiss one request and verify no
+   confirmed UID-0 result or automatic retry. Qualify an approved attempt
+   separately. If a fresh challenge is required on each request, verify
+   the effective OS policy and repeated behavior; do not proceed if
+   authorization was implicit, appeared cached, or was not observed.
+   Never inspect a real credential or attempt a privileged write as a
+   smoke check.
 
 ## Rollback
 

@@ -55,10 +55,10 @@ fn valid_service_id(id: u32) -> bool {
     id != 0 && id != u32::MAX
 }
 
-fn require_no_new_privileges() -> io::Result<()> {
+fn inherited_no_new_privileges() -> libc::c_int {
     // SAFETY: this prctl only queries the calling thread's inherited NNP bit.
     // Pass zero unsigned long values for all unused varargs.
-    let value = unsafe {
+    unsafe {
         libc::prctl(
             libc::PR_GET_NO_NEW_PRIVS,
             0 as libc::c_ulong,
@@ -66,14 +66,49 @@ fn require_no_new_privileges() -> io::Result<()> {
             0 as libc::c_ulong,
             0 as libc::c_ulong,
         )
-    };
+    }
+}
+
+fn require_no_new_privileges(value: libc::c_int) -> io::Result<()> {
     if value != 1 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Secure Tunnel endpoint requires NoNewPrivileges=yes",
+            "Secure Tunnel supervisor shim requires NoNewPrivileges=yes",
         ));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum EndpointIdentity {
+    OwnerWorker { supervisor_uid: u32 },
+    SupervisorShim { supervisor_gid: u32 },
+}
+
+fn admit_identity(
+    role: EndpointIdentity,
+    owner_uid: u32,
+    owner_gid: u32,
+    probe: impl FnOnce() -> libc::c_int,
+) -> io::Result<()> {
+    let valid = match role {
+        EndpointIdentity::OwnerWorker { supervisor_uid } => {
+            // The verified desktop-account worker inherits ordinary OS
+            // command authority. Never inspect, set or clear its NNP bit.
+            // Privilege transitions remain governed by the OS; this
+            // worker neither authorizes them nor guarantees a prompt.
+            valid_service_id(owner_uid)
+                && valid_service_id(supervisor_uid)
+                && owner_uid != supervisor_uid
+        }
+        EndpointIdentity::SupervisorShim { supervisor_gid } => {
+            require_no_new_privileges(probe())?;
+            valid_service_id(owner_uid)
+                && valid_service_id(supervisor_gid)
+                && owner_gid == supervisor_gid
+        }
+    };
+    valid.then_some(()).ok_or_else(denied)
 }
 
 /// Neither native endpoint needs the OpenAI control-plane credentials or
@@ -258,14 +293,14 @@ pub fn serve_owner_socket(
     dispatch: impl Fn(UnixStream) -> io::Result<()> + Send + Sync + 'static,
 ) -> io::Result<()> {
     check_scrubbed_environment()?;
-    require_no_new_privileges()?;
-    let owner = uid();
-    if !valid_service_id(owner)
-        || !valid_service_id(expected_supervisor_uid)
-        || owner == expected_supervisor_uid
-    {
-        return Err(denied());
-    }
+    admit_identity(
+        EndpointIdentity::OwnerWorker {
+            supervisor_uid: expected_supervisor_uid,
+        },
+        uid(),
+        gid(),
+        inherited_no_new_privileges,
+    )?;
     let path = Path::new(SOCKET_PATH);
     let metadata = socket_metadata(path)?;
     let listener = activation_listener(path)?;
@@ -352,13 +387,14 @@ fn relay_stdio(socket: UnixStream) -> io::Result<()> {
 /// kernel before processing stdin or writing anything to stdout.
 pub fn shim_stdio(expected_supervisor_gid: u32) -> io::Result<()> {
     check_scrubbed_environment()?;
-    require_no_new_privileges()?;
-    if !valid_service_id(uid())
-        || !valid_service_id(expected_supervisor_gid)
-        || gid() != expected_supervisor_gid
-    {
-        return Err(denied());
-    }
+    admit_identity(
+        EndpointIdentity::SupervisorShim {
+            supervisor_gid: expected_supervisor_gid,
+        },
+        uid(),
+        gid(),
+        inherited_no_new_privileges,
+    )?;
     let path = Path::new(SOCKET_PATH);
     let metadata = socket_metadata(path)?;
     if metadata.gid() != expected_supervisor_gid {
@@ -374,6 +410,56 @@ pub fn shim_stdio(expected_supervisor_gid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_supervisor_shim_depends_on_inherited_no_new_privileges() {
+        let worker = EndpointIdentity::OwnerWorker {
+            supervisor_uid: 623,
+        };
+        let shim = EndpointIdentity::SupervisorShim {
+            supervisor_gid: 623,
+        };
+        // Pure synthetic identities: no privilege bit, process, or service
+        // is changed. Normal owner execution must not depend on this bit.
+        assert!(admit_identity(worker, 1000, 1000, || 0).is_ok());
+        assert!(admit_identity(worker, 1000, 1000, || 1).is_ok());
+        assert!(admit_identity(worker, 1000, 1000, || panic!(
+            "owner admission does not inspect this bit"
+        ))
+        .is_ok());
+        assert!(admit_identity(shim, 623, 623, || 1).is_ok());
+        assert!(admit_identity(shim, 623, 623, || 0).is_err());
+        assert!(admit_identity(shim, 623, 623, || -1).is_err());
+    }
+
+    #[test]
+    fn endpoint_roles_reject_invalid_or_conflicting_os_identities() {
+        let worker = EndpointIdentity::OwnerWorker {
+            supervisor_uid: 623,
+        };
+        for (user, group) in [(0, 1000), (u32::MAX, 1000), (623, 623)] {
+            assert!(
+                admit_identity(worker, user, group, || panic!("owner must not inspect NNP"))
+                    .is_err()
+            );
+        }
+        for supervisor in [0, u32::MAX, 1000] {
+            assert!(admit_identity(
+                EndpointIdentity::OwnerWorker {
+                    supervisor_uid: supervisor
+                },
+                1000,
+                1000,
+                || panic!("owner must not inspect NNP"),
+            )
+            .is_err());
+        }
+        let shim = EndpointIdentity::SupervisorShim {
+            supervisor_gid: 623,
+        };
+        assert!(admit_identity(shim, 0, 623, || 1).is_err());
+        assert!(admit_identity(shim, 623, 1000, || 1).is_err());
+    }
 
     #[test]
     fn activation_requires_exact_process_count_and_endpoint_name() {
