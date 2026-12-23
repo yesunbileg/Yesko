@@ -21,7 +21,8 @@ import subprocess
 import sys
 import time
 
-from full_preflight import SOCKET, exact_socket, owner_cgroup, read_transport, validate_proc_identity
+from full_preflight import (SOCKET, exact_socket, owner_cgroup, read_owner_manager_inheritable,
+                            read_transport, validate_proc_identity)
 
 
 MARKER = "yesko-native-canary.txt"
@@ -212,6 +213,7 @@ def check_programs(call, args):
 
 
 def check_owner_commands(call, desktop_uid, desktop_gid):
+    expected_inheritable = read_owner_manager_inheritable(desktop_uid, desktop_gid)
     # Only the non-elevated fixture command's own identity fields are read.
     # This does NOT test Polkit, prompt freshness or a privileged action.
     proof = payload(call(tools_call(7, "run_command", {
@@ -221,7 +223,8 @@ def check_owner_commands(call, desktop_uid, desktop_gid):
     output = proof.get("stdout")
     require(proof.get("code") == 0 and isinstance(output, str) and len(output) <= 2048
             and not proof.get("truncated"), "ordinary owner metadata probe failed")
-    validate_proc_identity(output.splitlines(), desktop_uid, desktop_gid, role="owner")
+    validate_proc_identity(output.splitlines(), desktop_uid, desktop_gid, role="owner",
+                           owner_inheritable=expected_inheritable)
 
     context = payload(call(tools_call(8, "run_command", {
         "command": "/usr/bin/cat", "args": ["/proc/self/cgroup"], "cwd": ".", "timeoutMs": 3000,
@@ -230,6 +233,8 @@ def check_owner_commands(call, desktop_uid, desktop_gid):
     require(context.get("code") == 0 and isinstance(membership, str) and len(membership) <= 2048
             and not context.get("truncated"), "ordinary child cgroup probe failed")
     owner_cgroup(membership.splitlines(), desktop_uid)
+    require(read_owner_manager_inheritable(desktop_uid, desktop_gid) == expected_inheritable,
+            "desktop manager inheritable baseline changed during the fixture")
 
     timer = payload(call(tools_call(9, "run_command", {
         "command": "/usr/bin/sleep", "args": ["15"], "cwd": ".", "timeoutMs": 1000,

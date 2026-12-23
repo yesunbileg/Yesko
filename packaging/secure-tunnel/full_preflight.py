@@ -233,32 +233,84 @@ IDENTITY_FIELDS = frozenset(("Uid", "Gid", "NoNewPrivs", "CapInh", "CapPrm", "Ca
 OWNER_BOUND_REQUIRED = (1 << 6) | (1 << 7)  # CAP_SETGID | CAP_SETUID
 
 
-def validate_proc_identity(lines, expected_uid, expected_gid, *, role):
-    """Validate kernel identity fields for the two intentionally distinct roles."""
-    if (role not in ("supervisor", "owner")
-            or any(type(value) is not int or not 1 <= value < 2**32 - 1
-                   for value in (expected_uid, expected_gid))):
-        raise ValueError("expected a known unprivileged process role and identities")
-
+def identity_fields(lines, fields=IDENTITY_FIELDS):
     selected = {}
     for line in lines:
         key, sep, values = line.partition(":")
-        if sep and key in IDENTITY_FIELDS:
+        if sep and key in fields:
             if key in selected:
                 raise ValueError("duplicate process identity metadata")
             selected[key] = values.strip()
+    return selected
 
-    # A normal desktop process has no effective, permitted, ambient or
-    # inheritable capabilities. Its capability bounding set, unlike the
-    # dedicated supervisor's, follows the host's ordinary policy. Don't
-    # assume one kernel's numerical mask or equate the bound with a grant.
+
+def valid_identity(uid, gid):
+    return all(type(value) is int and 1 <= value < 2**32 - 1 for value in (uid, gid))
+
+
+def cap_mask(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{1,16}", value):
+        raise ValueError("invalid process capability metadata")
+    return int(value, 16)
+
+
+def read_owner_manager_inheritable(uid, gid):
+    """Read the stock user manager's inheritable baseline, never its environment."""
+    if not valid_identity(uid, gid):
+        raise ValueError("expected an ordinary desktop manager identity")
+    unit = f"user@{uid}.service"
+    group = f"/user.slice/user-{uid}.slice/{unit}"
+    fields = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlGroup")
+    props = unit_properties(unit, fields, manager="system")
+    if (props["LoadState"] != "loaded" or props["ActiveState"] != "active"
+            or props["SubState"] != "running" or props["ControlGroup"] != group
+            or not props["MainPID"].isdigit() or int(props["MainPID"]) <= 1):
+        raise ValueError("could not verify the expected desktop user manager")
+    proc = Path("/proc") / props["MainPID"]
+    start = process_start_time(proc)
+    def snapshot():
+        with (proc / "status").open("r", encoding="ascii", errors="replace") as source:
+            selected = identity_fields(source, {"Uid", "Gid", "CapInh"})
+        if (selected.get("Uid", "").split() != [str(uid)] * 4
+                or selected.get("Gid", "").split() != [str(gid)] * 4):
+            raise ValueError("desktop user manager has an unexpected process identity")
+        mask = cap_mask(selected.get("CapInh"))
+        groups = [line[3:] for line in (proc / "cgroup").read_text(encoding="ascii").splitlines()
+                  if line.startswith("0::")]
+        # systemd may move its own PID into the matching unit's init.scope.
+        # No other descendant (including an application unit) is equivalent.
+        if groups not in ([group], [group + "/init.scope"]):
+            raise ValueError("desktop user manager is outside its exact system cgroup")
+        return mask, groups[0]
+    before = snapshot()
+    if (snapshot() != before or process_start_time(proc) != start
+            or unit_properties(unit, fields, manager="system") != props):
+        raise ValueError("desktop user manager changed during the identity check")
+    return before[0]
+
+
+def validate_proc_identity(lines, expected_uid, expected_gid, *, role, owner_inheritable=None):
+    """Validate kernel identity fields for the two intentionally distinct roles."""
+    if (role not in ("supervisor", "owner") or not valid_identity(expected_uid, expected_gid)
+            or (role == "supervisor" and owner_inheritable is not None)
+            or (role == "owner" and (type(owner_inheritable) is not int
+                                      or not 0 <= owner_inheritable < 2**64))):
+        raise ValueError("expected a known unprivileged role and verified owner-manager capability baseline")
+    expected_inheritable = 0 if role == "supervisor" else owner_inheritable
+    selected = identity_fields(lines)
+
+    # An ordinary worker/child holds no effective, permitted or ambient
+    # capabilities. Inheritable bits must match precisely the genuine user
+    # manager baseline, not a supplied mask or a guess. Bounding sets follow
+    # host policy; a bound or inheritable bit is not an effective grant.
     cap_fields = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
     matches = (
         set(selected) == IDENTITY_FIELDS
         and selected.get("Uid", "").split() == [str(expected_uid)] * 4
         and selected.get("Gid", "").split() == [str(expected_gid)] * 4
         and all(re.fullmatch(r"[0-9a-fA-F]{1,16}", selected.get(key, "")) for key in cap_fields)
-        and all(int(selected[key], 16) == 0 for key in cap_fields if key != "CapBnd")
+        and all(int(selected[key], 16) == 0 for key in ("CapPrm", "CapEff", "CapAmb"))
+        and int(selected["CapInh"], 16) == expected_inheritable
         and selected.get("NoNewPrivs") == ("1" if role == "supervisor" else "0")
         and (int(selected["CapBnd"], 16) == 0 if role == "supervisor"
              else int(selected["CapBnd"], 16) & OWNER_BOUND_REQUIRED == OWNER_BOUND_REQUIRED)
@@ -267,10 +319,10 @@ def validate_proc_identity(lines, expected_uid, expected_gid, *, role):
         raise ValueError(f"{role} process identity or capability policy does not match the reviewed plan")
 
 
-def proc_identity(proc, expected_uid, expected_gid, *, role):
+def proc_identity(proc, expected_uid, expected_gid, *, role, owner_inheritable=None):
     # Read only kernel-generated identity/capability fields, not argv/environ.
     with (proc / "status").open("r", encoding="ascii", errors="replace") as source:
-        validate_proc_identity(source, expected_uid, expected_gid, role=role)
+        validate_proc_identity(source, expected_uid, expected_gid, role=role, owner_inheritable=owner_inheritable)
 
 
 def main(argv=None):
@@ -298,6 +350,7 @@ def main(argv=None):
             print("Exact owner-manager socket active; dedicated group and retired system route verified.")
 
         if options.check_runtime:
+            owner_inheritable = read_owner_manager_inheritable(uid, gid)
             fields = ("ActiveState", "SubState", "MainPID", "User", "Group", "NoNewPrivileges", "ControlGroup", *fragment_fields)
             for unit, user, group, worker_uid, worker_gid, role in (
                 (UNITS[1], ACCOUNT, ACCOUNT, tunnel_uid, tunnel_gid, "supervisor"),
@@ -313,7 +366,8 @@ def main(argv=None):
                     raise ValueError(f"unexpected unit identity/state: {unit}")
                 proc = Path("/proc") / props["MainPID"]
                 start = process_start_time(proc)
-                proc_identity(proc, worker_uid, worker_gid, role=role)
+                proc_identity(proc, worker_uid, worker_gid, role=role,
+                              owner_inheritable=owner_inheritable if role == "owner" else None)
                 if role == "owner":
                     verify_owner_manager(proc, uid, props["ControlGroup"])
                 elif props["ControlGroup"] != "/system.slice/" + UNITS[1]:
@@ -325,6 +379,8 @@ def main(argv=None):
                     raise ValueError("worker or supervisor changed during identity check")
             if os.access(Path("/run/credentials/yesko-secure-tunnel.service/runtime-api-key"), os.R_OK):
                 raise ValueError("desktop owner unexpectedly has access to the running supervisor credential")
+            if read_owner_manager_inheritable(uid, gid) != owner_inheritable:
+                raise ValueError("desktop user manager inheritable baseline changed during preflight")
             owner_peer_denied(uid, tunnel_gid)
             print("Owner direct connection reached the socket but received no MCP data.")
             print("Distinct live worker and supervisor identities verified: ordinary non-root owner, hardened supervisor.")

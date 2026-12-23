@@ -45,6 +45,55 @@ def status(uid, gid, nnp, bounding, **changes):
 
 
 class NativeWorkerIdentityTests(unittest.TestCase):
+    def test_owner_inheritable_matches_stock_user_manager(self):
+        fixture = status(1000, 1001, 0, 0x1ffffffffff, CapInh="0000000800000000")
+        preflight.validate_proc_identity(fixture.splitlines(), 1000, 1001, role="owner", owner_inheritable=0x800000000)
+        for baseline in (0, 1, None):
+            with self.subTest(baseline=baseline), self.assertRaises(ValueError):
+                preflight.validate_proc_identity(fixture.splitlines(), 1000, 1001, role="owner", owner_inheritable=baseline)
+        for field in ("CapPrm", "CapEff", "CapAmb"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                preflight.validate_proc_identity(status(1000, 1001, 0, 0x1ffffffffff,
+                    CapInh="0000000800000000", **{field: "0000000800000000"}).splitlines(),
+                    1000, 1001, role="owner", owner_inheritable=0x800000000)
+
+    def test_capability_baseline_comes_from_exact_live_user_manager(self):
+        group = "/user.slice/user-1000.slice/user@1000.service"
+        props = {"LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+                 "MainPID": "321", "ControlGroup": group}
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "321"
+            proc.mkdir()
+            fixture = status(1000, 1001, 0, 0x1ffffffffff, CapInh="0000000800000000",
+                             CapPrm="0000000800000000", CapEff="0000000800000000")
+            (proc / "status").write_text(fixture)
+            (proc / "stat").write_text("321 (systemd) S " + "0 " * 18 + "12345\n")
+            with patch.object(preflight, "Path", return_value=Path(tmp)), \
+                    patch.object(preflight, "unit_properties", return_value=props) as show:
+                for suffix in ("", "/init.scope"):
+                    (proc / "cgroup").write_text("0::" + group + suffix + "\n")
+                    self.assertEqual(preflight.read_owner_manager_inheritable(1000, 1001), 0x800000000)
+                self.assertEqual(show.call_args.args[0], "user@1000.service")
+                self.assertEqual(show.call_args.kwargs, {"manager": "system"})
+                for bad_group in ("/system.slice/user@1000.service", group + "/app.slice"):
+                    (proc / "cgroup").write_text("0::" + bad_group + "\n")
+                    with self.assertRaises(ValueError):
+                        preflight.read_owner_manager_inheritable(1000, 1001)
+                (proc / "cgroup").write_text("0::" + group + "/init.scope\n")
+                for malformed in (fixture.replace("Uid:\t1000", "Uid:\t0"),
+                                  fixture.replace("Gid:\t1001", "Gid:\t0"),
+                                  fixture.replace("CapInh:\t0000000800000000", "CapInh:\tbad-mask")):
+                    (proc / "status").write_text(malformed)
+                    with self.assertRaises(ValueError):
+                        preflight.read_owner_manager_inheritable(1000, 1001)
+                (proc / "status").write_text(fixture)
+                show.return_value = props | {"ActiveState": "inactive"}
+                with self.assertRaises(ValueError):
+                    preflight.read_owner_manager_inheritable(1000, 1001)
+                show.side_effect = [props, props | {"MainPID": "322"}]
+                with self.assertRaises(ValueError):
+                    preflight.read_owner_manager_inheritable(1000, 1001)
+
     def test_owner_worker_fragment_is_root_installed_user_unit(self):
         unit = "yesko-secure-worker.service"
         props = {"FragmentPath": "/etc/systemd/user/" + unit, "DropInPaths": "", "NeedDaemonReload": "no"}
@@ -176,7 +225,7 @@ class NativeWorkerIdentityTests(unittest.TestCase):
         for bound in (0xc0, 0x7ffffff, 0x1ffffffffff):
             with self.subTest(bound=bound), tempfile.TemporaryDirectory() as tmp:
                 Path(tmp, "status").write_text(status(1000, 1001, 0, bound))
-                preflight.proc_identity(Path(tmp), 1000, 1001, role="owner")
+                preflight.proc_identity(Path(tmp), 1000, 1001, role="owner", owner_inheritable=0)
 
     def test_roles_have_distinct_hardening_and_no_permanent_privileges(self):
         preflight.validate_proc_identity(status(623, 624, 1, 0).splitlines(), 623, 624, role="supervisor")
@@ -190,6 +239,7 @@ class NativeWorkerIdentityTests(unittest.TestCase):
                 with self.subTest(role=role, changes=changes), self.assertRaises(ValueError):
                     preflight.validate_proc_identity(
                         status(uid, gid, nnp, bound, **changes).splitlines(), uid, gid, role=role,
+                        owner_inheritable=0 if role == "owner" else None,
                     )
 
     def test_missing_duplicate_or_root_identity_is_not_admitted(self):
@@ -200,14 +250,14 @@ class NativeWorkerIdentityTests(unittest.TestCase):
             status(0, 1000, 0, 0xff),
         ):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                preflight.validate_proc_identity(text.splitlines(), 1000, 1000, role="owner")
+                preflight.validate_proc_identity(text.splitlines(), 1000, 1000, role="owner", owner_inheritable=0)
         with self.assertRaises(ValueError):
-            preflight.validate_proc_identity(status(0, 0, 0, 0xff).splitlines(), 0, 0, role="owner")
+            preflight.validate_proc_identity(status(0, 0, 0, 0xff).splitlines(), 0, 0, role="owner", owner_inheritable=0)
 
     def test_owner_bound_lacking_either_uid_gid_capability_fails_closed(self):
         for bound in (0, 1, 0x40, 0x80, 0x10003f):
             with self.subTest(bound=bound), self.assertRaises(ValueError):
-                preflight.validate_proc_identity(status(1000, 1001, 0, bound).splitlines(), 1000, 1001, role="owner")
+                preflight.validate_proc_identity(status(1000, 1001, 0, bound).splitlines(), 1000, 1001, role="owner", owner_inheritable=0)
 
     @staticmethod
     def fake_mcp(owner_status=None, timed_out=True, stopped=True, pending=False, manager=True):
@@ -231,7 +281,8 @@ class NativeWorkerIdentityTests(unittest.TestCase):
 
     def test_native_program_fixture_uses_only_safe_read_timeout_and_owned_stop(self):
         call, calls = self.fake_mcp()
-        smoke.check_owner_commands(call, 1000, 1001)
+        with patch.object(smoke, "read_owner_manager_inheritable", return_value=0):
+            smoke.check_owner_commands(call, 1000, 1001)
         self.assertEqual([(name, args.get("command")) for name, args in calls], [
             ("run_command", "/usr/bin/grep"), ("run_command", "/usr/bin/cat"), ("run_command", "/usr/bin/sleep"),
             ("run_long_command", "/usr/bin/sleep"), ("process_stop", None),
@@ -241,6 +292,17 @@ class NativeWorkerIdentityTests(unittest.TestCase):
         self.assertEqual(calls[2][1]["timeoutMs"], 1000)
         self.assertEqual(calls[-1][1], {"id": "yesko-p-fixture"})
 
+    def test_native_program_fixture_needs_the_same_manager_inheritable_mask(self):
+        fixture = status(1000, 1001, 0, 0x1ffffffffff, CapInh="0000000800000000")
+        call, calls = self.fake_mcp(owner_status=fixture)
+        with patch.object(smoke, "read_owner_manager_inheritable", return_value=0x800000000):
+            smoke.check_owner_commands(call, 1000, 1001)
+        self.assertEqual(len(calls), 5)
+        call, calls = self.fake_mcp(owner_status=fixture)
+        with patch.object(smoke, "read_owner_manager_inheritable", return_value=0), self.assertRaises(ValueError):
+            smoke.check_owner_commands(call, 1000, 1001)
+        self.assertEqual(len(calls), 1)
+
     def test_native_program_fixture_rejects_wrong_identity_or_unconfirmed_cancellation(self):
         for settings, expected_calls in (({"owner_status": status(0, 0, 0, 0xff)}, 1),
                                          ({"owner_status": status(1000, 1001, 1, 0xff)}, 1),
@@ -248,7 +310,7 @@ class NativeWorkerIdentityTests(unittest.TestCase):
                                          ({"timed_out": False}, 3), ({"pending": True}, 3), ({"stopped": False}, 5)):
             with self.subTest(settings=settings):
                 call, calls = self.fake_mcp(**settings)
-                with self.assertRaises(ValueError):
+                with patch.object(smoke, "read_owner_manager_inheritable", return_value=0), self.assertRaises(ValueError):
                     smoke.check_owner_commands(call, 1000, 1001)
                 self.assertEqual(len(calls), expected_calls)
 
