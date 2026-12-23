@@ -1114,6 +1114,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+ "tokio",
  "yesko-integrations",
  "yesko-mcp",
 ]

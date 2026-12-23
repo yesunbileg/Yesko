@@ -1,4 +1,5 @@
 //! Explicit local-owner lifecycle for a single installed user unit.
+//! Read-only observation also recognizes the independently managed Secure Tunnel.
 //! No generic command, unit selector, Web route, install, or fallback.
 use std::{
     collections::BTreeMap,
@@ -16,6 +17,7 @@ use std::{
 use yesko_mcp::daemon::{default_socket, probe_local};
 
 const UNIT: &str = "yesko-native.service";
+const SECURE_TUNNEL_UNIT: &str = "yesko-secure-tunnel.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const COMMON: &[&str] = &["--user", "--no-pager", "--no-ask-password"];
 const SHOW: &[&str] = &[
@@ -29,8 +31,20 @@ const SHOW: &[&str] = &[
     "--property=InvocationID",
     UNIT,
 ];
+const SHOW_SECURE_TUNNEL: &[&str] = &[
+    "show",
+    "--all",
+    "--property=Id",
+    "--property=LoadState",
+    "--property=ActiveState",
+    "--property=SubState",
+    "--property=MainPID",
+    "--property=InvocationID",
+    SECURE_TUNNEL_UNIT,
+];
 const TRY_RESTART: &[&str] = &["--job-mode=fail", "try-restart", UNIT];
 const PROBE_BUDGET: Duration = Duration::from_secs(3);
+const SECURE_TUNNEL_PROBE_BUDGET: Duration = Duration::from_millis(750);
 const RESTART_BUDGET: Duration = Duration::from_secs(20);
 const READINESS_BUDGET: Duration = Duration::from_secs(6);
 const MAX_STDOUT: usize = 8 * 1024;
@@ -70,6 +84,10 @@ impl fmt::Display for RestartError {
 impl std::error::Error for RestartError {}
 
 fn parse_receipt(text: &str) -> Result<ManagedDaemon, RestartError> {
+    parse_receipt_for(text, UNIT)
+}
+
+fn parse_receipt_for(text: &str, expected_unit: &str) -> Result<ManagedDaemon, RestartError> {
     let bad = RestartError::IdentityMismatch;
     let mut fields = BTreeMap::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
@@ -83,7 +101,7 @@ fn parse_receipt(text: &str) -> Result<ManagedDaemon, RestartError> {
         }
     }
     let field = |key| fields.get(key).copied().ok_or(bad);
-    if field("Id")? != UNIT {
+    if field("Id")? != expected_unit {
         return Err(bad);
     }
     if field("LoadState")? != "loaded"
@@ -163,9 +181,51 @@ pub(super) fn probe_managed() -> Result<ManagedDaemon, RestartError> {
     probe_with(&mut Systemd::new()?, Instant::now() + PROBE_BUDGET)
 }
 
+/// Observe only the fixed owner user service. This is evidence that systemd
+/// reports its process running, not that the stdio child, OpenAI polling, or
+/// an authorized ChatGPT tool call is ready. No logs, config, or secrets read.
+pub(super) fn secure_tunnel_service_running() -> bool {
+    // SAFETY: reading the effective uid has no memory effects.
+    let owner = unsafe { libc::geteuid() };
+    let Ok(runtime) = private_runtime(owner) else {
+        return false;
+    };
+    let deadline = Instant::now() + SECURE_TUNNEL_PROBE_BUDGET;
+    let inspect = || {
+        let output = systemctl(&runtime, SHOW_SECURE_TUNNEL, deadline)
+            .map_err(|_| RestartError::Unavailable)?;
+        parse_receipt_for(&output, SECURE_TUNNEL_UNIT)
+    };
+    let Ok(before) = inspect() else {
+        return false;
+    };
+    fs::metadata(format!("/proc/{}", before.pid))
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == owner)
+        && inspect().is_ok_and(|after| before == after)
+}
+
 /// Call only after the local terminal owner confirms this specific action.
 pub(super) fn restart_managed(selected: &ManagedDaemon) -> Result<(), RestartError> {
     restart_with(&mut Systemd::new()?, MAX_READINESS_PROBES, Some(selected))
+}
+
+fn private_runtime(owner: u32) -> Result<PathBuf, RestartError> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(RestartError::Unavailable)?;
+    let meta = fs::symlink_metadata(&runtime).map_err(|_| RestartError::Unavailable)?;
+    let canonical = runtime
+        .canonicalize()
+        .map_err(|_| RestartError::Unavailable)?;
+    if !meta.is_dir()
+        || meta.uid() != owner
+        || meta.permissions().mode() & 0o077 != 0
+        || canonical.as_os_str() != runtime.as_os_str()
+    {
+        return Err(RestartError::Unavailable);
+    }
+    Ok(runtime)
 }
 
 struct Systemd {
@@ -181,21 +241,8 @@ impl Systemd {
         // SAFETY: reading the effective uid has no memory effects.
         let owner = unsafe { libc::geteuid() };
         let socket = default_socket().map_err(|_| RestartError::Unavailable)?;
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or(RestartError::Unavailable)?;
-        let meta = fs::symlink_metadata(&runtime).map_err(|_| RestartError::Unavailable)?;
-        let canonical = runtime
-            .canonicalize()
-            .map_err(|_| RestartError::Unavailable)?;
-        if !meta.is_dir()
-            || meta.uid() != owner
-            || meta.permissions().mode() & 0o077 != 0
-            || canonical.as_os_str() != runtime.as_os_str()
-            || !socket.starts_with(&runtime)
-            || socket == runtime
-        {
+        let runtime = private_runtime(owner)?;
+        if !socket.starts_with(&runtime) || socket == runtime {
             return Err(RestartError::Unavailable);
         }
 
@@ -393,6 +440,28 @@ mod tests {
             good.clone() + "MainPID=102\n",
         ] {
             assert_eq!(parse_receipt(&invalid), Err(RestartError::IdentityMismatch));
+        }
+    }
+
+    #[test]
+    fn only_the_named_secure_tunnel_unit_counts_as_local_service_evidence() {
+        let valid = show_output(101, OLD).replace(UNIT, SECURE_TUNNEL_UNIT);
+        assert_eq!(
+            parse_receipt_for(&valid, SECURE_TUNNEL_UNIT),
+            Ok(receipt(101, OLD))
+        );
+        for invalid in [
+            valid.replace(SECURE_TUNNEL_UNIT, UNIT),
+            valid.replace(SECURE_TUNNEL_UNIT, "yesko-tunnel-test.service"),
+            valid.replace(
+                SECURE_TUNNEL_UNIT,
+                "universal-developer-personal-tunnel.service",
+            ),
+            valid.replace("SubState=running", "SubState=exited"),
+            valid.replace("LoadState=loaded", "LoadState=not-found"),
+            valid.replace("MainPID=101", "MainPID=0"),
+        ] {
+            assert!(parse_receipt_for(&invalid, SECURE_TUNNEL_UNIT).is_err());
         }
     }
 

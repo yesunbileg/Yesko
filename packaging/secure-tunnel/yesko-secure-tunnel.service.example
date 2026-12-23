@@ -1,0 +1,17 @@
+[Unit]
+Description=Yesko private ChatGPT Secure MCP Tunnel
+
+[Service]
+Type=simple
+UMask=0077
+RuntimeDirectory=yesko-secure-tunnel
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+LoadCredential=runtime-api-key:%h/.config/yesko/.yesko-web-private/secure-tunnel/runtime-api-key
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin "%h/.local/bin/tunnel-client" run --config "%h/.config/yesko/.yesko-web-private/secure-tunnel/client.yaml" "--control-plane.api-key=file:%d/runtime-api-key" "--health.url-file=%t/yesko-secure-tunnel/health-url"
+NoNewPrivileges=yes
+LimitCORE=0
+KillMode=control-group
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=5s

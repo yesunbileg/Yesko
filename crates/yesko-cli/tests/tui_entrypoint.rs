@@ -203,9 +203,11 @@ fn assert_no_pairing_controls(screen: &str) {
 fn actual_tui_handles_resize_modules_paste_copy_guard_and_clean_exit() {
     let root = tempfile::tempdir().unwrap();
     let mut tty = Tty::run(root.path(), None);
-    let wide = tty.see("REQUEST SUMMARY");
+    let wide = tty.see_frame("REQUEST SUMMARY");
     assert!(wide.contains("\x1b[?1049h"));
     assert!(!wide.contains("\x1b[38;"));
+    assert!(wide.contains("SECURE UNVERIFIED"), "{wide}");
+    assert!(wide.contains("TAILSCALE UNVERIFIED"), "{wide}");
     tty.resize(80, 24);
     tty.see("SESSION");
     tty.resize(54, 15);

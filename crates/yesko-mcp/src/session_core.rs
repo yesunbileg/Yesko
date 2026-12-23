@@ -139,23 +139,47 @@ impl SessionBinding {
         tools: &[&str],
         pinned: Option<Arc<RootIdentity>>,
     ) -> Result<Self, &'static str> {
-        let principal = Principal::local("trusted-local-stdio-launcher")
-            .map_err(|_| "invalid local principal")?;
+        Self::launcher(
+            root,
+            tools,
+            pinned,
+            "trusted-local-stdio-launcher",
+            LOCAL_RESOURCE,
+        )
+    }
+
+    /// This grant is minted from the owner-local launcher only. This is not
+    /// reachable from HTTP and confers no Local desktop-only capabilities.
+    pub(crate) fn private_web_stdio(root: &Path, tools: &[&str]) -> Result<Self, &'static str> {
+        Self::launcher(
+            root,
+            tools,
+            None,
+            "trusted-private-web-stdio-launcher",
+            "yesko.web.secure-tunnel.stdio",
+        )
+    }
+
+    fn launcher(
+        root: &Path,
+        tools: &[&str],
+        pinned: Option<Arc<RootIdentity>>,
+        subject: &str,
+        resource: &str,
+    ) -> Result<Self, &'static str> {
+        let principal = Principal::local(subject).map_err(|_| "invalid launcher principal")?;
         let sequence = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let id = format!("local-{}-{sequence}", std::process::id());
         let identity =
             SessionIdentity::new(principal, &id).map_err(|_| "invalid session identity")?;
-        let scope = Scope::new(root, LOCAL_RESOURCE).map_err(|_| "invalid session root")?;
-        // Local stdio grant is process-lifetime, revoked on registry drop.
-        let grant = SessionGrant::new(
-            identity.clone(),
-            scope.clone(),
-            tools
-                .iter()
-                .map(|id| capability(id).expect("static capability")),
-            f64::MAX,
-        )
-        .map_err(|_| "invalid local grant")?;
+        let scope = Scope::new(root, resource).map_err(|_| "invalid session root")?;
+        let capabilities = tools
+            .iter()
+            .map(|id| capability(id).ok_or("invalid launcher capability"))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The launcher grants for this session only, revoked on registry drop.
+        let grant = SessionGrant::new(identity.clone(), scope.clone(), capabilities, f64::MAX)
+            .map_err(|_| "invalid launcher grant")?;
         if let Some(pinned) = pinned {
             if !pinned.matches(root) {
                 return Err("workspace identity changed");

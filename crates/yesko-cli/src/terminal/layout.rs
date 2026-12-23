@@ -3,7 +3,7 @@
 use super::{Frame, Hit, PairingSlot, Tone, PAIRING_CODE_LEN};
 use crate::tui::{Page, State};
 use serde_json::Value;
-use yesko_mcp::server::{local_tool_ids, web_tool_ids};
+use yesko_mcp::server::{local_tool_ids, secure_web_tool_ids, web_tool_ids};
 
 type Row = (String, Tone);
 type Rows = Vec<Row>;
@@ -52,6 +52,22 @@ fn tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
         Some("unavailable") => ("TUNNEL UNAVAILABLE", Tone::Notice),
         Some("unmanaged") => ("TUNNEL NOT MANAGED", Tone::Muted),
         _ => ("TUNNEL NOT CHECKED", Tone::Muted),
+    }
+}
+
+fn secure_tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
+    if snapshot["secureTunnelServiceActive"] == true {
+        ("SECURE SVC ACTIVE", Tone::Good)
+    } else {
+        ("SECURE UNVERIFIED", Tone::Muted)
+    }
+}
+
+fn tailscale_status(snapshot: &Value) -> (&'static str, Tone) {
+    if snapshot["tunnelStatus"] == "ready" {
+        ("TAILSCALE LOCAL OK", Tone::Good)
+    } else {
+        ("TAILSCALE UNVERIFIED", Tone::Muted)
     }
 }
 
@@ -428,22 +444,37 @@ fn attention(snapshot: &Value) -> String {
         .map_or_else(|| "--".into(), |n| n.to_string())
 }
 
-fn device_body(snapshot: &Value, wide: bool) -> Lines {
-    let local = daemon_status(snapshot);
-    let tunnel = tunnel_status(snapshot);
-    let connect = if snapshot["daemonStatus"] == "connected" && snapshot["tunnelStatus"] == "ready"
-    {
-        tunnel
+fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines {
+    let (secure, secure_tone) = secure_tunnel_status(snapshot);
+    let (tailscale, tailscale_tone) = tailscale_status(snapshot);
+    let tailscale = if tailscale.len() > width {
+        "TAILSCALE UNKNOWN"
     } else {
-        local
+        tailscale
     };
+    // Keep all three indicators in the panel if there is no room for
+    // the usual branded header and spacing. The host remains in the upper bar.
+    if rows < 8 {
+        let mut compact = Vec::with_capacity(rows);
+        if rows >= 4 {
+            compact.push(single("CONNECTIONS", Tone::Gold));
+        }
+        compact.extend([
+            tag(daemon_status(snapshot)),
+            single(secure, secure_tone),
+            single(tailscale, tailscale_tone),
+        ]);
+        return compact;
+    }
     vec![
         single("YESKO", Tone::Gold),
         single(field(snapshot, "host", "Waiting for device"), Tone::Pale),
         single(platform_label(snapshot), Tone::Muted),
         Line::new(),
-        single("CONNECTION", Tone::Gold),
-        tag(connect),
+        single("CONNECTIONS", Tone::Gold),
+        tag(daemon_status(snapshot)),
+        single(secure, secure_tone),
+        single(tailscale, tailscale_tone),
         Line::new(),
         single(
             if wide {
@@ -606,6 +637,12 @@ fn narrow_dashboard(snapshot: &Value, width: usize, body: usize) -> Lines {
             Tone::Text,
         ),
     ];
+    let (secure, tone) = secure_tunnel_status(snapshot);
+    if body >= 6 {
+        lines.push(single(secure, tone));
+    } else if line_width(&lines[1]) + 3 + secure.len() <= width {
+        lines[1].extend([row(" | ", Tone::Muted), row(secure, tone)]);
+    }
     // Keep activity reachable on a small terminal, instead of letting
     // the optional tool-count list push it under the fixed footer.
     if body >= 8 {
@@ -619,7 +656,7 @@ fn narrow_dashboard(snapshot: &Value, width: usize, body: usize) -> Lines {
         ));
         lines.push(Line::new());
         lines.push(single("TOOL COUNTS", Tone::Gold));
-        for (name, label) in TOOL_COUNTS.into_iter().take(body.saturating_sub(9)) {
+        for (name, label) in TOOL_COUNTS.into_iter().take(body.saturating_sub(10)) {
             lines.push(single(
                 format!("{label} {}", tool_count(snapshot, name)),
                 Tone::Text,
@@ -679,7 +716,7 @@ fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
         device_title,
         center,
         panel_height,
-        device_body(snapshot, is_wide),
+        device_body(snapshot, is_wide, center - 2, panel_height - 2),
         "",
     );
     let right = donor_panel(
@@ -729,8 +766,13 @@ fn developer_tool_inventory() -> Vec<String> {
     let mut rows = vec![
         format!("Local MCP tools ({})", local.len()),
         local.join(" · "),
+        format!(
+            "Secure Tunnel tool catalog (max {})",
+            secure_web_tool_ids().len()
+        ),
+        "ChatGPT: owner-configured subset; no process tools or background search.".into(),
         format!("Web MCP tool catalog ({})", web.len()),
-        "Web access depends on the configured tools and OAuth grant.".into(),
+        "Claude: Tailscale, configured tools and OAuth grant.".into(),
     ];
     rows.extend(
         ["Files", "Process", "Search", "Desktop"]
@@ -757,22 +799,35 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
             ],
         ),
         Page::Remote => {
-            let mut options = vec![format!(
-                "{} | {} | Local catalog {}",
-                daemon_status(snapshot).0,
-                tunnel_status(snapshot).0,
-                registered_count(snapshot)
-            )];
+            let mut options = vec![
+                format!(
+                    "Local: stdio MCP | {} | Catalog {}",
+                    daemon_status(snapshot).0,
+                    registered_count(snapshot)
+                ),
+                "Web / ChatGPT: Secure MCP Tunnel (private stdio).".into(),
+                format!(
+                    "Up to {} supported tools; only the owner-enabled subset is exposed.",
+                    secure_web_tool_ids().len()
+                ),
+                if snapshot["secureTunnelServiceActive"] == true {
+                    "Local service running; ChatGPT access not tested.".into()
+                } else {
+                    "Local Secure Tunnel service not verified.".into()
+                },
+                "Web / Claude: Tailscale HTTPS with OAuth.".into(),
+            ];
             if snapshot["tunnelStatus"] == "ready" {
                 options.push(
                     "Funnel local route and OAuth challenge checked. Public reachability not tested."
                         .into(),
                 );
+            } else {
+                options.push("Tailscale local route not verified.".into());
             }
             options.extend([
-                "Local: open the Yesko MCP session from your AI client.".into(),
-                "Web: use the same yeskod with --web-config.".into(),
-                "Press C for native Web connection and approval information.".into(),
+                "Tailscale Web: use yeskod with --web-config.".into(),
+                "Press C for native Web Tailscale URL and OAuth pairing.".into(),
             ]);
             ("REMOTE DESKTOP", options)
         }
@@ -792,7 +847,7 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                     "External Web tunnels must be managed at their source.".into()
                 },
                 "Space opens modules; D opens Developer Tools from the dashboard.".into(),
-                "C opens Web connection information; ? or H opens this guide.".into(),
+                "C opens Web Tailscale pairing; ? or H opens this guide.".into(),
                 "C creates or renews a Claude code. V shows/hides it; Y copies it, B copies both."
                     .into(),
                 "Esc/Q returns to the control room; Tab advances a page.".into(),

@@ -30,6 +30,28 @@ pub fn web_tool_ids() -> &'static [&'static str] {
     &WEB_TOOL_IDS
 }
 
+/// Fixed typed-workspace subset for the separate private Web stdio transport.
+/// New Web tools are never enabled here automatically. Arbitrary programs
+/// would share the tunnel parent's OS account; background rg doesn't yet use
+/// the typed read/search secret policy. Neither family is exposed here.
+pub fn secure_web_tool_ids() -> &'static [&'static str] {
+    &[
+        "capture_screenshot",
+        "create_directory",
+        "delete_file",
+        "desktop_zoom",
+        "edit_block",
+        "get_file_info",
+        "list_files",
+        "move_file",
+        "read_file",
+        "read_multiple_files",
+        "search_text",
+        "view_image",
+        "write_file",
+    ]
+}
+
 pub fn web_capability(name: &str) -> Option<Capability> {
     WEB_TOOL_IDS
         .contains(&name)
@@ -114,6 +136,25 @@ pub fn admit_mcp_root(root: &Path) -> Result<PathBuf, &'static str> {
 }
 
 pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
+    build_web_registry_for(cfg, None)
+}
+
+/// Owner-local stdio: the same Web handlers, but an independent narrowed grant
+/// selected at startup. This function is never called by the HTTP gateway.
+pub(crate) fn build_private_web_registry(
+    cfg: ServerConfig,
+    allowed: &[&str],
+) -> Result<Registry, &'static str> {
+    if allowed.is_empty() || allowed.iter().any(|id| !secure_web_tool_ids().contains(id)) {
+        return Err("invalid private Web capability");
+    }
+    build_web_registry_for(cfg, Some(allowed))
+}
+
+fn build_web_registry_for(
+    cfg: ServerConfig,
+    private: Option<&[&str]>,
+) -> Result<Registry, &'static str> {
     if !cfg.root.is_absolute()
         || !cfg.root.is_dir()
         || cfg.root.canonicalize().ok().as_ref() != Some(&cfg.root)
@@ -121,11 +162,16 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
         return Err("Web root must be an existing canonical absolute directory");
     }
     let root = cfg.root.clone();
-    let session = SessionBinding::local(&root, &WEB_TOOL_IDS)?;
+    let session = match private {
+        Some(allowed) => SessionBinding::private_web_stdio(&root, allowed)?,
+        None => SessionBinding::local(&root, &WEB_TOOL_IDS)?,
+    };
     let mut reg =
         Registry::with_shared_gate(cfg.shared_gate.clone()).with_activity(cfg.activity.clone());
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
-    command_tools::register(&mut reg, &root, &cfg)?;
+    if private.is_none() {
+        command_tools::register(&mut reg, &root, &cfg)?;
+    }
     let backups = BackupStore::new(cfg.backup_dir, root.clone(), cfg.state_dir.clone());
     file_mutations::register(&mut reg, &root, backups)?;
     read_capabilities::register_shared(
@@ -137,6 +183,12 @@ pub fn build_web_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
         false,
         || Ok(()),
     )?;
+    if let Some(allowed) = private {
+        reg.retain_tools(allowed);
+        reg = reg.with_instructions(
+            "Yesko Web via private Secure Tunnel. Only the owner-enabled workspace tools are available.",
+        );
+    }
     reg.bind_session(session)?;
     Ok(reg)
 }
@@ -181,9 +233,13 @@ impl Write for SyncStdout {
 pub fn serve_stdio(cfg: ServerConfig) -> io::Result<()> {
     let reg =
         build_local_registry(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    serve_stdio_registry(&reg)
+}
+
+pub(crate) fn serve_stdio_registry(reg: &Registry) -> io::Result<()> {
     let stdin = io::stdin();
     let mut out = SyncStdout;
-    serve(stdin.lock(), &mut out, &reg)
+    serve(stdin.lock(), &mut out, reg)
 }
 
 pub fn serve_rw<R: BufRead, W: Write + Send>(

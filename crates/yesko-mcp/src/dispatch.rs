@@ -145,6 +145,7 @@ pub struct Registry {
     session: Option<SessionBinding>,
     shared_gate: Option<Arc<Gate>>,
     activity: Option<Arc<Ledger>>,
+    instructions: Option<&'static str>,
 }
 impl Registry {
     pub fn new() -> Self {
@@ -159,6 +160,14 @@ impl Registry {
     pub(crate) fn with_activity(mut self, activity: Option<Arc<Ledger>>) -> Self {
         self.activity = activity;
         self
+    }
+    pub(crate) fn with_instructions(mut self, instructions: &'static str) -> Self {
+        self.instructions = Some(instructions);
+        self
+    }
+    pub(crate) fn retain_tools(&mut self, allowed: &[&str]) {
+        self.tools
+            .retain(|name, _| allowed.contains(&name.as_str()));
     }
     pub fn register(&mut self, tool: Tool) -> Result<(), &'static str> {
         let name = tool.descriptor["name"]
@@ -560,10 +569,11 @@ fn dispatch<W: Write>(
     if params.is_some_and(|p| !p.is_object()) {
         return send(writer, &error(id, -32602, "Invalid params"));
     }
+    let instructions = registry.instructions.unwrap_or(LOCAL_INSTRUCTIONS);
     let modern_call = if modern_mcp::is_candidate(method, params) {
         match modern_mcp::parse(method, params) {
             Ok(modern_mcp::Request::Discover) => {
-                let found = modern_mcp::discover_result(LOCAL_INSTRUCTIONS);
+                let found = modern_mcp::discover_result(instructions);
                 return send(writer, &modern_mcp::reply(id, found));
             }
             Ok(modern_mcp::Request::List) => {
@@ -589,7 +599,7 @@ fn dispatch<W: Write>(
             let Some(p) = params else {
                 return send(writer, &bad_params());
             };
-            let Some(reply) = initialize_result(p, LOCAL_INSTRUCTIONS) else {
+            let Some(reply) = initialize_result(p, instructions) else {
                 return send(writer, &bad_params());
             };
             *phase = Phase::Initializing;

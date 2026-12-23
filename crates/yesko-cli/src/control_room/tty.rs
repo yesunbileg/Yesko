@@ -330,6 +330,22 @@ mod approval_input_tests {
     }
 
     #[test]
+    fn secure_tunnel_probe_does_not_depend_on_local_and_replaces_old_state() {
+        use super::RestartError;
+        let mut app = App::new(Path::new("/"), None);
+        for active in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            app.engine_job = Some(rx);
+            tx.send(EngineEvent::Probe(Err(RestartError::NotReady), active))
+                .unwrap();
+            assert!(app.poll_engine());
+            assert_eq!(app.snapshot["daemonStatus"], "unverified");
+            assert_eq!(app.snapshot["tunnelStatus"], "unmanaged");
+            assert_eq!(app.snapshot["secureTunnelServiceActive"], active);
+        }
+    }
+
+    #[test]
     fn pairing_slot_is_safe_and_matches_terminal_coordinates() {
         let mut state = State::default();
         let Effect::RefreshConnection(id) = state.key('c') else {
@@ -386,7 +402,10 @@ mod approval_input_tests {
 }
 
 enum EngineEvent {
-    Probe(Result<(ManagedDaemon, Option<Value>, bool), RestartError>),
+    Probe(
+        Result<(ManagedDaemon, Option<Value>, bool), RestartError>,
+        bool,
+    ),
     Restart(Result<(), RestartError>),
 }
 
@@ -434,6 +453,7 @@ impl<'a> App<'a> {
                 "platform": format!("{} {}", std::env::consts::OS, if std::env::consts::ARCH == "x86_64" { "x64" } else { std::env::consts::ARCH }),
                 "workspace": root.to_string_lossy(),
                 "tunnelStatus": "unmanaged",
+                "secureTunnelServiceActive": false,
                 "daemonStatus": "unmanaged",
                 "canRestartEngine": false,
                 "canStopTunnel": false,
@@ -745,6 +765,7 @@ impl<'a> App<'a> {
         let (tx, rx) = mpsc::channel();
         self.engine_job = Some(rx);
         std::thread::spawn(move || {
+            let secure_active = lifecycle::secure_tunnel_service_running();
             let probe = lifecycle::probe_managed().map(|daemon| {
                 let activity = yesko_mcp::daemon::default_socket()
                     .and_then(|socket| yesko_mcp::daemon::activity_snapshot(&socket, daemon.pid))
@@ -755,7 +776,7 @@ impl<'a> App<'a> {
                         .is_some_and(|view| tunnel::funnel_matches(view.resource(), view.listen()));
                 (daemon, activity, tunnel_ready)
             });
-            let _ = tx.send(EngineEvent::Probe(probe));
+            let _ = tx.send(EngineEvent::Probe(probe, secure_active));
         });
     }
 
@@ -805,7 +826,8 @@ impl<'a> App<'a> {
                     self.next_probe = Instant::now();
                 }
                 match event {
-                    EngineEvent::Probe(Ok((daemon, activity, tunnel_ready))) => {
+                    EngineEvent::Probe(Ok((daemon, activity, tunnel_ready)), secure_active) => {
+                        self.snapshot["secureTunnelServiceActive"] = json!(secure_active);
                         if self
                             .managed_daemon
                             .as_ref()
@@ -846,7 +868,8 @@ impl<'a> App<'a> {
                             self.begin_restart();
                         }
                     }
-                    EngineEvent::Probe(Err(_)) => {
+                    EngineEvent::Probe(Err(_), secure_active) => {
+                        self.snapshot["secureTunnelServiceActive"] = json!(secure_active);
                         self.clear_pairing_context();
                         self.managed_daemon = None;
                         self.restart_selected = None;
@@ -900,6 +923,7 @@ impl<'a> App<'a> {
                 self.snapshot["canResolveApprovals"] = json!(false);
                 self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
                 self.snapshot["daemonStatus"] = json!("unreachable");
+                self.snapshot["secureTunnelServiceActive"] = json!(false);
                 self.snapshot["canRestartEngine"] = json!(false);
                 self.clear_activity();
                 self.notice("Managed engine status unavailable.");

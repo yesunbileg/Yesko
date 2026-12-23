@@ -17,8 +17,11 @@ Usage:
   Yesko serve --root ABSOLUTE_DIRECTORY
   Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY]
   Yesko web tunnel-config --web-config ABSOLUTE_PRIVATE_JSON
+  Yesko web secure-stdio --web-config ABSOLUTE_PRIVATE_JSON
   Yesko --help | --version
 
+Web secure-stdio is a private, explicitly scoped Secure MCP Tunnel target.
+It does not open a network listener or replace the Tailscale OAuth server.
 Yesko call uses the existing Local daemon, with a read-only tool in a fresh session.
 Its default socket is $XDG_RUNTIME_DIR/.yesko-web-private/yesko.sock.
 A socket session uses the daemon root unless explicitly given a canonical descendant.
@@ -36,6 +39,7 @@ enum Action {
         root: Option<PathBuf>,
     },
     TunnelConfig(PathBuf),
+    SecureWebStdio(PathBuf),
     Call {
         tool: String,
         arguments: Value,
@@ -170,19 +174,25 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         [one] if one == "--version" => return Ok(Action::Version),
         [web, sub, help]
             if web == "web"
-                && sub == "tunnel-config"
+                && matches!(sub.as_str(), "tunnel-config" | "secure-stdio")
                 && matches!(help.as_str(), "--help" | "-h") =>
         {
             return Ok(Action::Help);
         }
         [web, sub, flag, raw]
-            if web == "web" && sub == "tunnel-config" && flag == "--web-config" =>
+            if web == "web"
+                && matches!(sub.as_str(), "tunnel-config" | "secure-stdio")
+                && flag == "--web-config" =>
         {
             let path = PathBuf::from(raw);
             if !path.is_absolute() {
                 return Err("Web config path must be absolute");
             }
-            return Ok(Action::TunnelConfig(path));
+            return Ok(if sub == "secure-stdio" {
+                Action::SecureWebStdio(path)
+            } else {
+                Action::TunnelConfig(path)
+            });
         }
         [sub, rest @ ..] if sub == "tui" => return parse_tui(rest),
         [sub, rest @ ..] if sub == "call" => return parse_call(rest),
@@ -268,6 +278,15 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Action::SecureWebStdio(path)) => {
+            match yesko_mcp::daemon::serve_private_web_stdio(&path) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Yesko Web secure-stdio: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(Action::Call {
             tool,
             arguments,
@@ -322,6 +341,27 @@ mod tests {
         assert_eq!(parse(&["--version".into()]), Ok(Action::Version));
         assert!(parse(&["mcp".into(), "--read-write".into()]).is_err());
         assert!(parse(&["act".into(), "write_file".into()]).is_err());
+    }
+    #[test]
+    fn secure_web_stdio_has_a_separate_explicit_entry_point() {
+        let args = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        let path = "/private/tunnel-web.json";
+        assert_eq!(
+            parse(&args(&["web", "secure-stdio", "--web-config", path])),
+            Ok(Action::SecureWebStdio(path.into()))
+        );
+        assert_eq!(
+            parse(&args(&["web", "tunnel-config", "--web-config", path])),
+            Ok(Action::TunnelConfig(path.into()))
+        );
+        for invalid in [
+            vec!["web", "secure-stdio"],
+            vec!["web", "secure-stdio", "--web-config", "relative.json"],
+            vec!["web", "secure-stdio", "--root", "/workspace"],
+            vec!["web", "secure-stdio", "--web-config", path, "--no-auth"],
+        ] {
+            assert!(parse(&args(&invalid)).is_err());
+        }
     }
     #[test]
     fn socket_selection_preserves_tui_and_mcp_help() {

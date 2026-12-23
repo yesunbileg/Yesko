@@ -40,6 +40,11 @@ MCP only rather than allowing it to run local CLI commands.
 
 ## Secure MCP Tunnel
 
+For a private ChatGPT plugin using **No authentication**, use the dedicated
+[Yesko Secure Tunnel stdio path](../secure-tunnel/README.md) instead.
+The HTTP adapter below preserves its existing OAuth requirement; it is not
+the stdio profile and does not remove or replace HTTP authentication.
+
 The official `tunnel-client` can forward HTTP to the already-running
 `yeskod --web-config` listener. Generate a dry-run profile from the same
 owner-private JSON file:

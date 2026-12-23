@@ -24,3 +24,4 @@ yesko-integrations.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net"] }

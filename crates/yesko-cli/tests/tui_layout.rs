@@ -594,15 +594,76 @@ fn unverified_connection_does_not_suggest_an_unavailable_url_or_approval() {
 }
 
 #[test]
+fn secure_service_and_tailscale_have_independent_local_statuses() {
+    let snapshot = json!({
+        "daemonStatus": "unverified",
+        "tunnelStatus": "unmanaged",
+        "secureTunnelServiceActive": true,
+    });
+    let dashboard = render(&State::default(), &snapshot, 80, 24).rows.join("\n");
+    assert!(dashboard.contains("LOCAL NOT VERIFIED"), "{dashboard}");
+    assert!(dashboard.contains("SECURE SVC ACTIVE"), "{dashboard}");
+    assert!(dashboard.contains("TAILSCALE UNVERIFIED"), "{dashboard}");
+    assert!(!dashboard.contains("CHATGPT CONNECTED"), "{dashboard}");
+    for (width, height, tailscale) in [
+        (72, 24, "TAILSCALE UNKNOWN"),
+        (80, 18, "TAILSCALE UNVERIFIED"),
+        (132, 18, "TAILSCALE UNVERIFIED"),
+        (54, 15, "TUNNEL NOT MANAGED"),
+    ] {
+        let compact = render(&State::default(), &snapshot, width, height)
+            .rows
+            .join("\n");
+        assert!(compact.contains("SECURE SVC ACTIVE"), "{compact}");
+        assert!(compact.contains(tailscale), "{compact}");
+    }
+
+    let mut state = State::default();
+    state.key(' ');
+    state.key('1');
+    let overlay = render(&state, &snapshot, 132, 30).rows.join("\n");
+    assert!(
+        overlay.contains("ChatGPT: Secure MCP Tunnel (private stdio)"),
+        "{overlay}"
+    );
+    assert!(
+        overlay.contains("Local service running; ChatGPT access not tested."),
+        "{overlay}"
+    );
+    assert!(
+        overlay.contains("Claude: Tailscale HTTPS with OAuth"),
+        "{overlay}"
+    );
+
+    let opposite = json!({
+        "daemonStatus": "connected",
+        "tunnelStatus": "ready",
+        "secureTunnelServiceActive": false,
+    });
+    let dashboard = render(&State::default(), &opposite, 80, 24).rows.join("\n");
+    assert!(dashboard.contains("SECURE UNVERIFIED"), "{dashboard}");
+    assert!(dashboard.contains("TAILSCALE LOCAL OK"), "{dashboard}");
+    assert!(!dashboard.contains("SECURE SVC ACTIVE"), "{dashboard}");
+}
+
+#[test]
 fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access() {
     let mut state = State::default();
     state.key('d');
     let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
     let local = screen.find("Local MCP tools (4)").expect(&screen);
+    let secure = screen
+        .find("Secure Tunnel tool catalog (max 13)")
+        .expect(&screen);
     let web = screen.find("Web MCP tool catalog (24)").expect(&screen);
-    assert!(local < web, "{screen}");
-    assert!(screen[local..web].contains("window_action"), "{screen}");
-    assert!(!screen[local..web].contains("run_command"), "{screen}");
+    assert!(local < secure && secure < web, "{screen}");
+    assert!(screen[local..secure].contains("window_action"), "{screen}");
+    assert!(!screen[local..secure].contains("run_command"), "{screen}");
+    assert!(
+        screen[secure..web].contains("owner-configured subset"),
+        "{screen}"
+    );
+    assert!(!screen[secure..web].contains("run_command"), "{screen}");
     assert!(screen[web..].contains("run_command"), "{screen}");
     assert!(!screen[web..].contains("window_action"), "{screen}");
     assert!(screen[web..].contains("OAuth grant"), "{screen}");

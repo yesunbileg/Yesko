@@ -59,10 +59,10 @@ Keep the installed `Yesko` and `yeskod` together with the worker binaries from
 the same verified release. Replacing only one launcher can leave the terminal
 unable to recognize the running engine. See [verified staging and rollback](../docs/YESKO_PILOT.md#release-and-rollback).
 
-Tailscale Funnel and OpenAI Secure MCP Tunnel are different transports.
-The dashboard checks the configured Funnel URL and loopback mapping without
-changing them. Reusing the existing UD Secure Tunnel for Yesko means pointing
-that tunnel at the Yesko MCP listener instead of UD. It does not require a
-second permanent tunnel, but does require a separate operator cutover and an
-end-to-end client check. This dashboard neither switches that service nor
-confirms the Secure Tunnel is connected to Yesko.
+Tailscale Funnel forwards to the OAuth-protected Web listener for Claude
+and other remote OAuth clients. The dashboard checks the configured Funnel
+URL and loopback mapping without changing them. Use a dedicated
+[private Secure Tunnel](../secure-tunnel/README.md) for ChatGPT; it starts
+the separate Yesko stdio entry point, not this HTTP listener. Leave the
+existing UD service and credentials untouched. A local unit being active
+does not confirm a live ChatGPT tool call.
