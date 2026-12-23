@@ -566,7 +566,9 @@ impl SearchStore {
     /// Opt in to the built-in search worker with this store's immutable scope
     /// and allowed directories. Does not use rg or read mutable policy state.
     pub fn with_confined_workspace(mut self) -> io::Result<Self> {
-        if self.state.starts_with(&self.root)
+        use crate::workspace_policy::{is_isolated_owner_private_path, state_can_be_inside_root};
+        let owner_filesystem = self.root == Path::new("/");
+        if (self.state.starts_with(&self.root) && !state_can_be_inside_root(&self.root, &self.state))
             || self.root.starts_with(&self.state)
             || self
                 .state
@@ -577,15 +579,34 @@ impl SearchStore {
                     || path.canonicalize().ok().as_deref() != Some(path)
                     || !path.is_dir()
                     || is_sensitive_workspace_path(path)
+                    || (owner_filesystem && is_isolated_owner_private_path(path))
             })
         {
             return Err(rejected(
                 "Invalid or overlapping private search workspace policy",
             ));
         }
-        confined::Scope::pin(&self.root)?.admit(&self.root)?;
+        self.confined_scope(&self.root)?.admit(&self.root)?;
         self.confined = true;
         Ok(self)
+    }
+
+    fn confined_scope(&self, directory: &Path) -> io::Result<confined::Scope> {
+        if self.root == Path::new("/") {
+            // Whole-filesystem access is explicit at the ingress. An explicit
+            // approved search directory may itself be a mount point such as
+            // /mnt/work; keep NO_XDEV for all paths below that scan anchor.
+            confined::Scope::pin_for_owner_filesystem(directory)
+        } else {
+            confined::Scope::pin(&self.root)
+        }
+    }
+
+    fn confined_path_denied(&self, p: &Path) -> bool {
+        self.confined
+            && (is_sensitive_workspace_path(p)
+                || (self.root == Path::new("/")
+                    && crate::workspace_policy::is_isolated_owner_private_path(p)))
     }
 
     fn record_kind(&self) -> &'static str {
@@ -619,7 +640,7 @@ impl SearchStore {
     fn scoped(&self, p: &Path, allowed: &[PathBuf]) -> bool {
         if !p.starts_with(&self.root)
             || crate::workspace_policy::is_private_web_state(p)
-            || (self.confined && is_sensitive_workspace_path(p))
+            || self.confined_path_denied(p)
             || !allowed.iter().any(|a| p.starts_with(a))
             || p.components().any(|c| c == std::path::Component::ParentDir)
         {
@@ -732,7 +753,7 @@ impl SearchStore {
             }
             q.directory = self.root.join(q.directory);
         }
-        let private_scope = if self.confined {
+        if self.confined {
             // Disallow lexical traversal and path aliases before canonicalizing.
             // Normalize only harmless dot components (e.g. workspace/.).
             if q.directory
@@ -742,15 +763,12 @@ impl SearchStore {
                 return Err(rejected("Parent traversal prohibited"));
             }
             q.directory = q.directory.components().collect();
-            let scope = confined::Scope::pin(&self.root)?;
-            scope.admit(&q.directory)?;
-            Some(scope)
         } else {
             q.directory = q.directory.canonicalize()?;
-            None
-        };
+        }
         if !q.directory.starts_with(&self.root)
             || crate::workspace_policy::is_private_web_state(&q.directory)
+            || self.confined_path_denied(&q.directory)
         {
             return Err(rejected("Outside desktop root"));
         }
@@ -761,6 +779,13 @@ impl SearchStore {
         {
             return Err(rejected("Path outside configured allowedDirectories"));
         }
+        let private_scope = if self.confined {
+            let scope = self.confined_scope(&q.directory)?;
+            scope.admit(&q.directory)?;
+            Some(scope)
+        } else {
+            None
+        };
         if !q.directory.is_dir() {
             return Err(rejected("Search path must be a directory"));
         }
@@ -857,7 +882,14 @@ impl SearchStore {
         let mut data = Vec::new();
         log.take(LOG_CAP as u64).read_to_end(&mut data)?;
         let (total, records) = if self.confined {
-            confined::page(m.search_type, &m.directory, &data, offset, limit)
+            confined::page(
+                m.search_type,
+                &m.directory,
+                &data,
+                offset,
+                limit,
+                self.root == Path::new("/"),
+            )
         } else {
             match_page(m.search_type, &data, offset, limit)
         };
@@ -941,7 +973,15 @@ impl SearchStore {
                     remaining -= data.len();
                     capped = size >= LOG_CAP as u64;
                     count = Some(if self.confined {
-                        confined::page(m.search_type, &m.directory, &data, 0, 0).0
+                        confined::page(
+                            m.search_type,
+                            &m.directory,
+                            &data,
+                            0,
+                            0,
+                            self.root == Path::new("/"),
+                        )
+                        .0
                     } else {
                         captured_matches(m.search_type, &data)
                     });

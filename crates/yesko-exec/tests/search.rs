@@ -579,3 +579,56 @@ fn confined_worker_lifecycle_keeps_only_scoped_typed_records() {
         "a private search store cannot return legacy ripgrep logs"
     );
 }
+
+#[test]
+fn owner_root_confined_search_pins_the_selected_ordinary_directory() {
+    use std::{
+        os::unix::fs::{symlink, DirBuilderExt},
+        path::Path,
+    };
+    let t = Temp::new();
+    let folder = t.0.join("ordinary");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("visible.txt"), "ordinary synthetic marker\n").unwrap();
+    let protected = folder.join(".yesko-web-private");
+    fs::create_dir(&protected).unwrap();
+    fs::write(protected.join("hidden.txt"), "do not return this marker\n").unwrap();
+    let alias = t.0.join("alias");
+    symlink(&folder, &alias).unwrap();
+
+    let state = t.0.join(".yesko-web-private/search");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state.parent().unwrap())
+        .unwrap();
+    let worker = PathBuf::from(env!("CARGO_BIN_EXE_yesko-search-worker"));
+    let store_for = |target: &Path| {
+        SearchStore::new(
+            Path::new("/"),
+            vec!["/".into()],
+            target,
+            worker.clone(),
+            t.0.join("not-an-rg-executable"),
+        )
+        .unwrap()
+        .with_confined_workspace()
+    };
+    assert!(store_for(&t.0.join("unreserved")).is_err());
+    let store = store_for(&state).unwrap();
+    let mut q = request(&t, "marker");
+    for denied in [Path::new("/proc"), &protected, &alias] {
+        q.directory = denied.to_owned();
+        assert!(store.search_start(q.clone()).is_err(), "{denied:?}");
+    }
+    assert!(store.list_searches(10, 0).unwrap().searches.is_empty());
+    q.directory = folder.clone();
+    let started = store.search_start(q).unwrap();
+    let result = wait(&store, &started.id);
+    assert_eq!(result.exit_code.as_deref(), Some("0"));
+    assert_eq!(result.total_so_far, 1);
+    assert_eq!(
+        result.results[0]["path"],
+        folder.join("visible.txt").to_str().unwrap()
+    );
+    assert_eq!(result.results[0]["text"], "ordinary synthetic marker");
+}

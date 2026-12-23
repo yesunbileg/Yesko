@@ -3,6 +3,7 @@
 use super::{Frame, Hit, PairingSlot, Tone, PAIRING_CODE_LEN};
 use crate::tui::{Page, State};
 use serde_json::Value;
+use std::borrow::Cow;
 use yesko_mcp::server::{local_tool_ids, secure_web_tool_ids, web_tool_ids};
 
 type Row = (String, Tone);
@@ -73,6 +74,144 @@ fn secure_worker_activity(snapshot: &Value) -> Option<&Value> {
         && snapshot["secureTunnelWorkerActive"] == true
         && snapshot["secureActivity"]["requests"].as_u64().is_some())
     .then_some(&snapshot["secureActivity"])
+}
+
+fn observed_sum(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+        (left, right) => left.or(right),
+    }
+}
+
+fn observed_average(left: &Value, right: &Value) -> Option<u64> {
+    let completed = |stats: &Value| {
+        stats["requests"]
+            .as_u64()?
+            .checked_sub(stats["active"].as_u64()?)
+    };
+    match (completed(left), completed(right)) {
+        (Some(a @ 1..), Some(b @ 1..)) => {
+            let first = left["averageDurationMs"].as_u64()?;
+            let second = right["averageDurationMs"].as_u64()?;
+            let (lower, upper, upper_weight) = if first <= second {
+                (first, second, b)
+            } else {
+                (second, first, a)
+            };
+            // Individual receipt averages are whole milliseconds already.
+            // Weight by observed completions; use the difference to avoid overflow.
+            let delta = u128::from(upper - lower) * u128::from(upper_weight)
+                / (u128::from(a) + u128::from(b));
+            Some(lower + delta as u64)
+        }
+        (Some(1..), _) => left["averageDurationMs"].as_u64(),
+        (_, Some(1..)) => right["averageDurationMs"].as_u64(),
+        _ => None,
+    }
+}
+
+fn completion_age(event: &Value) -> u64 {
+    // The ledger provides elapsed whole seconds since START. Comparing
+    // estimated completion ages does not claim exact inter-route ordering.
+    event["ageSeconds"].as_u64().map_or(u64::MAX, |age| {
+        age.saturating_mul(1000)
+            .saturating_sub(event["durationMs"].as_u64().unwrap_or(0))
+    })
+}
+
+fn dashboard_activity(snapshot: &Value) -> Cow<'_, Value> {
+    let Some(secure) = secure_worker_activity(snapshot) else {
+        return Cow::Borrowed(snapshot);
+    };
+    // Merge only the reported data for this dashboard; leave connection
+    // states and per-route counters/receipts untouched in the source snapshot.
+    let mut observed = serde_json::Map::new();
+    for key in [
+        "requests",
+        "succeeded",
+        "failed",
+        "blocked",
+        "interrupted",
+        "active",
+    ] {
+        let total = observed_sum(snapshot[key].as_u64(), secure[key].as_u64());
+        observed.insert(key.into(), Value::from(total));
+    }
+    observed.insert(
+        "averageDurationMs".into(),
+        Value::from(observed_average(snapshot, secure)),
+    );
+    let count = |stats: &Value, tool: &str| {
+        stats["toolCalls"]
+            .as_object()?
+            .get(tool)
+            .map_or(Some(0), Value::as_u64)
+    };
+    let counts = TOOL_COUNTS
+        .iter()
+        .map(|(tool, _)| {
+            let private = web_tool_ids()
+                .contains(tool)
+                .then(|| count(secure, tool))
+                .flatten();
+            let calls = observed_sum(count(snapshot, tool), private);
+            ((*tool).into(), Value::from(calls))
+        })
+        .collect();
+    observed.insert("toolCalls".into(), Value::Object(counts));
+
+    let mut native = snapshot["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(16)
+        .filter(|event| event.is_object())
+        .peekable();
+    let mut private = secure["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(8)
+        .filter_map(|event| {
+            let tool = event["tool"].as_str()?;
+            let status = event["status"].as_str()?;
+            if !web_tool_ids().contains(&tool)
+                || !matches!(status, "succeeded" | "blocked" | "failed" | "interrupted")
+            {
+                return None;
+            }
+            Some(serde_json::json!({
+                "tool": tool,
+                "status": status,
+                "durationMs": event["durationMs"].as_u64()?,
+                "ageSeconds": event["ageSeconds"].as_u64()?,
+                "fromSecureWorker": true,
+            }))
+        })
+        .peekable();
+    let events = std::iter::from_fn(|| {
+        // Both streams are newest completed first. Preserve each order,
+        // breaking approximate cross-route ties in favor of the native feed.
+        let prefer_secure = match (native.peek(), private.peek()) {
+            (None, None) => return None,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (Some(left), Some(right)) => completion_age(left) > completion_age(right),
+        };
+        if prefer_secure {
+            private.next()
+        } else {
+            native.next().map(|event| {
+                let mut event = event.clone();
+                event["fromSecureWorker"] = Value::Bool(false);
+                event
+            })
+        }
+    })
+    .take(16)
+    .collect();
+    observed.insert("events".into(), Value::Array(events));
+    Cow::Owned(Value::Object(observed))
 }
 
 fn tailscale_status(snapshot: &Value) -> (&'static str, Tone) {
@@ -263,12 +402,11 @@ const TOOL_COUNTS: [(&str, &str); 6] = [
 fn tool_count(snapshot: &Value, name: &str) -> String {
     snapshot["toolCalls"].as_object().map_or_else(
         || "--".to_owned(),
-        |counts| {
-            counts
-                .get(name)
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .to_string()
+        |counts| match counts.get(name) {
+            None => "0".to_owned(),
+            Some(count) => count
+                .as_u64()
+                .map_or_else(|| "--".to_owned(), |n| n.to_string()),
         },
     )
 }
@@ -374,10 +512,12 @@ fn recent_rows(snapshot: &Value, width: usize, limit: usize) -> Lines {
         return vec![single("Activity feed not attached", Tone::Muted)];
     };
     if events.is_empty() {
-        return vec![single(
-            "No requests yet · use Yesko in your AI client",
-            Tone::Muted,
-        )];
+        let text = if snapshot["requests"].as_u64().is_some_and(|n| n > 0) {
+            "No recent requests observed"
+        } else {
+            "No requests yet · use Yesko in your AI client"
+        };
+        return vec![single(text, Tone::Muted)];
     }
     let mut rows = Vec::new();
     for event in events.iter().take(limit) {
@@ -385,7 +525,12 @@ fn recent_rows(snapshot: &Value, width: usize, limit: usize) -> Lines {
             break;
         }
         let name = field(event, "tool", "Unknown tool");
-        let mut display_name = tool_label(&name).to_owned();
+        let display = tool_label(&name);
+        let mut display_name = match event["fromSecureWorker"].as_bool() {
+            Some(true) => format!("SEC {display}"),
+            Some(false) => format!("L/T {display}"),
+            None => display.to_owned(),
+        };
         let mut label = match event["reason"].as_str() {
             Some("command_timeout") => "COMMAND TIMEOUT".into(),
             Some("request_timeout") => "REQUEST TIMEOUT".into(),
@@ -489,7 +634,9 @@ fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines
         single(tailscale, tailscale_tone),
         Line::new(),
         single(
-            if wide {
+            if secure_worker_activity(snapshot).is_some() {
+                "OBSERVED ACTIVITY"
+            } else if wide {
                 "LOCAL + TAILSCALE ACTIVITY"
             } else {
                 "DAEMON ACTIVITY"
@@ -527,23 +674,23 @@ fn pairs(snapshot: &Value, labels: &[(&str, &str); 2]) -> Line {
     ]
 }
 
-fn compact_sessions(snapshot: &Value, width: usize) -> Lines {
+fn compact_sessions(device: &Value, snapshot: &Value, width: usize, rows: usize) -> Lines {
     let attention = attention(snapshot);
     let attention_tone = match attention.as_str() {
         "0" | "--" => Tone::Text,
         _ => Tone::Failure,
     };
-    vec![
+    let mut lines = vec![
         single(
-            if snapshot["daemonStatus"] == "connected" {
+            if device["daemonStatus"] == "connected" {
                 "CONNECTED MACHINE"
             } else {
                 "LOCAL MACHINE"
             },
             Tone::Gold,
         ),
-        single(field(snapshot, "host", "waiting for device"), Tone::Text),
-        single(platform_label(snapshot), Tone::Muted),
+        single(field(device, "host", "waiting for device"), Tone::Text),
+        single(platform_label(device), Tone::Muted),
         Line::new(),
         aligned_metric("REQUESTS", metric(snapshot, "requests"), width, Tone::Pale),
         aligned_metric(
@@ -557,16 +704,23 @@ fn compact_sessions(snapshot: &Value, width: usize) -> Lines {
         aligned_metric("AVG RESPONSE", average(snapshot), width, Tone::Pale),
         Line::new(),
         single("TOOL CALLS", Tone::Gold),
-        pairs(
-            snapshot,
-            &[("desktop_snapshot", "SNAPSHOT"), ("list_files", "LIST")],
-        ),
-        pairs(snapshot, &[("read_file", "READ"), ("write_file", "WRITE")]),
-        pairs(
-            snapshot,
-            &[("delete_file", "DELETE"), ("run_command", "TERM")],
-        ),
-    ]
+    ];
+    let counts = if rows < 14 && secure_worker_activity(device).is_some() {
+        // The standard 80x24 dashboard has room for just one pair.
+        [
+            [("list_files", "LIST"), ("run_command", "TERM")],
+            [("desktop_snapshot", "SNAPSHOT"), ("read_file", "READ")],
+            [("write_file", "WRITE"), ("delete_file", "DELETE")],
+        ]
+    } else {
+        [
+            [("desktop_snapshot", "SNAPSHOT"), ("list_files", "LIST")],
+            [("read_file", "READ"), ("write_file", "WRITE")],
+            [("delete_file", "DELETE"), ("run_command", "TERM")],
+        ]
+    };
+    lines.extend(counts.iter().map(|labels| pairs(snapshot, labels)));
+    lines
 }
 
 fn wide_sessions(snapshot: &Value, width: usize) -> Lines {
@@ -632,7 +786,7 @@ fn summary(snapshot: &Value) -> Line {
     line
 }
 
-fn narrow_dashboard(snapshot: &Value, width: usize, body: usize) -> Lines {
+fn narrow_dashboard(snapshot: &Value, activity: &Value, width: usize, body: usize) -> Lines {
     let mut lines = vec![
         single(
             format!(
@@ -649,9 +803,9 @@ fn narrow_dashboard(snapshot: &Value, width: usize, body: usize) -> Lines {
         single(
             format!(
                 "REQUESTS {}  OK {}  ATTENTION {}",
-                metric(snapshot, "requests"),
-                metric(snapshot, "succeeded"),
-                attention(snapshot)
+                metric(activity, "requests"),
+                metric(activity, "succeeded"),
+                attention(activity)
             ),
             Tone::Text,
         ),
@@ -668,8 +822,8 @@ fn narrow_dashboard(snapshot: &Value, width: usize, body: usize) -> Lines {
         lines.push(single(
             format!(
                 "ACTIVE {}  AVG {}",
-                metric(snapshot, "active"),
-                average(snapshot)
+                metric(activity, "active"),
+                average(activity)
             ),
             Tone::Muted,
         ));
@@ -677,14 +831,14 @@ fn narrow_dashboard(snapshot: &Value, width: usize, body: usize) -> Lines {
         lines.push(single("TOOL COUNTS", Tone::Gold));
         for (name, label) in TOOL_COUNTS.into_iter().take(body.saturating_sub(10)) {
             lines.push(single(
-                format!("{label} {}", tool_count(snapshot, name)),
+                format!("{label} {}", tool_count(activity, name)),
                 Tone::Text,
             ));
         }
     }
     lines.push(single("RECENT ACTIVITY", Tone::Gold));
     lines.extend(recent_rows(
-        snapshot,
+        activity,
         width,
         body.saturating_sub(lines.len()),
     ));
@@ -694,8 +848,9 @@ fn narrow_dashboard(snapshot: &Value, width: usize, body: usize) -> Lines {
 
 fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
     let body = height - 10;
+    let activity = dashboard_activity(snapshot);
     if width < 72 || body < 5 {
-        return narrow_dashboard(snapshot, width.saturating_sub(4), body)
+        return narrow_dashboard(snapshot, &activity, width.saturating_sub(4), body)
             .into_iter()
             .map(|line| framed(line, width))
             .collect();
@@ -710,14 +865,14 @@ fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
         (height - 10).clamp(5, 16)
     };
     let mut rows = if is_wide {
-        donor_panel("REQUEST SUMMARY", width, 3, vec![summary(snapshot)], "")
+        donor_panel("REQUEST SUMMARY", width, 3, vec![summary(&activity)], "")
     } else {
         Vec::new()
     };
     let left_rows = if is_wide {
-        wide_sessions(snapshot, left - 2)
+        wide_sessions(&activity, left - 2)
     } else {
-        compact_sessions(snapshot, left - 2)
+        compact_sessions(snapshot, &activity, left - 2, panel_height - 2)
     };
     let device_title = if snapshot["daemonStatus"] == "connected" {
         "CONNECTED DEVICE"
@@ -742,8 +897,8 @@ fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
         "RECENT ACTIVITY",
         right,
         panel_height,
-        recent_rows(snapshot, right - 2, panel_height - 2),
-        &recent_age(snapshot),
+        recent_rows(&activity, right - 2, panel_height - 2),
+        &recent_age(&activity),
     );
     rows.extend(
         left.into_iter()
@@ -860,6 +1015,7 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
             } else {
                 options.push("Local Secure Tunnel service not verified.".into());
             }
+            options.push("Admin approval: local desktop only.".into());
             options.push("Web / Claude: Tailscale HTTPS with OAuth.".into());
             if snapshot["tunnelStatus"] == "ready" {
                 options.push(
@@ -1568,7 +1724,8 @@ fn small(state: &State, snapshot: &Value, width: usize, height: usize) -> Frame 
                 }
             }
             Page::Dashboard => {
-                for line in narrow_dashboard(snapshot, width, available) {
+                let activity = dashboard_activity(snapshot);
+                for line in narrow_dashboard(snapshot, &activity, width, available) {
                     frame.push_styled(fit_line(line, width));
                 }
             }

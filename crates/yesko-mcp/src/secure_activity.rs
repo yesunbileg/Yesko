@@ -1,6 +1,9 @@
-//! Owner-local aggregate receipts for the separate cross-UID worker.
+//! Owner-local aggregate and bounded activity receipts for the cross-UID worker.
 //! Never a tool, wire route, command log, or observation of provider health.
-use crate::{activity::Ledger, server::web_tool_ids};
+use crate::{
+    activity::{Ledger, Outcome},
+    server::web_tool_ids,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -19,6 +22,17 @@ const FILE: &str = "secure-activity.json";
 const MAX_BYTES: u64 = 8192;
 const INTERVAL: Duration = Duration::from_secs(3);
 const MAX_AGE_SECS: u64 = 10;
+const MAX_RECENT: usize = 8;
+const MAX_RECENT_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Recent {
+    tool: String,
+    status: Outcome,
+    duration_ms: u64,
+    age_seconds: u64,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -32,6 +46,9 @@ struct Aggregate {
     average_duration_ms: Option<u64>,
     uptime_seconds: u64,
     tool_calls: BTreeMap<String, u64>,
+    // A worker built before recent receipts contributed counts only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<Recent>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,25 +82,53 @@ fn birth(pid: u32) -> io::Result<u64> {
 }
 
 fn valid_counts(value: &Aggregate) -> bool {
-    let sum = |items: &[u64]| items.iter().fold(0_u64, |n, i| n.saturating_add(*i));
-    value.requests
-        == sum(&[
-            value.succeeded,
-            value.blocked,
-            value.failed,
-            value.interrupted,
-            value.active,
-        ])
-        && value.tool_calls.len() <= web_tool_ids().len()
-        && value
+    let totals = [
+        value.succeeded,
+        value.blocked,
+        value.failed,
+        value.interrupted,
+    ];
+    if totals
+        .iter()
+        .try_fold(value.active, |total, count| total.checked_add(*count))
+        != Some(value.requests)
+        || value.tool_calls.len() > web_tool_ids().len()
+        || value
             .tool_calls
-            .keys()
-            .all(|key| web_tool_ids().contains(&key.as_str()))
-        && value.requests
-            == value
+            .iter()
+            .any(|(key, count)| *count == 0 || !web_tool_ids().contains(&key.as_str()))
+        || value
+            .tool_calls
+            .values()
+            .try_fold(0_u64, |total, count| total.checked_add(*count))
+            != Some(value.requests)
+        || value.events.len() > MAX_RECENT
+    {
+        return false;
+    }
+    let mut remaining = totals;
+    let mut by_tool = BTreeMap::<&str, u64>::new();
+    value.events.iter().all(|event| {
+        let count = by_tool.entry(&event.tool).or_default();
+        *count += 1;
+        let index = match event.status {
+            Outcome::Succeeded => 0,
+            Outcome::Blocked => 1,
+            Outcome::Failed => 2,
+            Outcome::Interrupted => 3,
+        };
+        let Some(left) = remaining[index].checked_sub(1) else {
+            return false;
+        };
+        remaining[index] = left;
+        event.duration_ms <= MAX_RECENT_DURATION_MS
+            && event.age_seconds <= value.uptime_seconds
+            && event.duration_ms <= event.age_seconds.saturating_mul(1000).saturating_add(999)
+            && value
                 .tool_calls
-                .values()
-                .fold(0_u64, |n, i| n.saturating_add(*i))
+                .get(&event.tool)
+                .is_some_and(|total| *count <= *total)
+    })
 }
 
 fn report(path: &Path, ledger: &Ledger, pid: u32, start_ticks: u64) -> io::Result<()> {
@@ -102,6 +147,18 @@ fn report(path: &Path, ledger: &Ledger, pid: u32, start_ticks: u64) -> io::Resul
             .into_iter()
             .map(|(name, count)| (name.to_owned(), count))
             .collect(),
+        events: state
+            .events
+            .into_iter()
+            .filter(|event| event.duration_ms <= MAX_RECENT_DURATION_MS)
+            .take(MAX_RECENT)
+            .map(|event| Recent {
+                tool: event.tool.into(),
+                status: event.status,
+                duration_ms: event.duration_ms,
+                age_seconds: event.age_seconds,
+            })
+            .collect(),
     };
     if !valid_counts(&counts) {
         return Err(unavailable());
@@ -113,10 +170,13 @@ fn report(path: &Path, ledger: &Ledger, pid: u32, start_ticks: u64) -> io::Resul
         counts,
     })
     .map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(unavailable());
+    }
     atomic_write_private(path, &bytes)
 }
 
-/// Publish count-only evidence after the cross-UID route actually admits a session.
+/// Publish bounded owner-local evidence after the cross-UID route admits a session.
 pub(crate) fn publish(state: &Path, ledger: &Arc<Ledger>) -> io::Result<()> {
     let path = state.join(FILE);
     verify_private_parent(&path)?;
@@ -125,7 +185,7 @@ pub(crate) fn publish(state: &Path, ledger: &Arc<Ledger>) -> io::Result<()> {
     report(&path, ledger, pid, start_ticks)?;
     let ledger = Arc::downgrade(ledger);
     thread::Builder::new()
-        .name("yesko-secure-counts".into())
+        .name("yesko-secure-activity".into())
         .spawn(move || loop {
             thread::sleep(INTERVAL);
             let Some(ledger) = ledger.upgrade() else {
@@ -151,15 +211,21 @@ pub fn secure_activity_snapshot(state: &Path, expected_pid: u32) -> io::Result<s
     if bytes.len() as u64 > MAX_BYTES {
         return Err(unavailable());
     }
-    let record: Receipt = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    let mut record: Receipt = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    let age = now()?
+        .checked_sub(record.observed_unix)
+        .filter(|age| *age <= MAX_AGE_SECS)
+        .ok_or_else(unavailable)?;
     if record.pid != expected_pid
         || birth(expected_pid)? != record.start_ticks
-        || now()?
-            .checked_sub(record.observed_unix)
-            .is_none_or(|age| age > MAX_AGE_SECS)
         || !valid_counts(&record.counts)
     {
         return Err(unavailable());
+    }
+    // Snapshot age is already checked. Advance only relative ages; the TUI
+    // needs no timestamp or process identity to display these rows.
+    for event in &mut record.counts.events {
+        event.age_seconds = event.age_seconds.saturating_add(age);
     }
     serde_json::to_value(record.counts).map_err(io::Error::other)
 }
@@ -167,11 +233,11 @@ pub fn secure_activity_snapshot(state: &Path, expected_pid: u32) -> io::Result<s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::Outcome;
+    use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn only_count_telemetry_is_accepted_and_stale_process_is_rejected() {
+    fn only_scoped_telemetry_is_accepted_and_stale_process_is_rejected() {
         let state = tempfile::tempdir().unwrap();
         fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let ledger = Ledger::default();
@@ -190,7 +256,12 @@ mod tests {
         let result = secure_activity_snapshot(state.path(), pid).unwrap();
         assert_eq!(result["requests"], 2);
         assert_eq!(result["toolCalls"]["run_command"], 1);
-        assert!(result.get("events").is_none());
+        let latest = &result["events"][0];
+        assert_eq!(latest["tool"], "run_command");
+        assert_eq!(latest["status"], "blocked");
+        assert!(latest["durationMs"].as_u64().is_some());
+        assert!(latest["ageSeconds"].as_u64().is_some());
+        assert_eq!(latest.as_object().unwrap().len(), 4);
         assert!(secure_activity_snapshot(state.path(), 0).is_err());
         let mut receipt: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         receipt.start_ticks += 1;
@@ -200,5 +271,88 @@ mod tests {
         receipt.observed_unix = now().unwrap() - MAX_AGE_SECS - 1;
         atomic_write_private(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert!(secure_activity_snapshot(state.path(), pid).is_err());
+    }
+
+    #[test]
+    fn receipt_keeps_eight_real_completed_events_and_accepts_legacy_counts() {
+        let state = tempfile::tempdir().unwrap();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let ledger = Ledger::default();
+        for _ in 0..10 {
+            ledger
+                .begin("list_files")
+                .unwrap()
+                .finish(Outcome::Succeeded);
+        }
+        // A still-active call is counted but cannot generate a recent row.
+        let _active = ledger.begin("run_command").unwrap();
+        ledger.begin("read_file").unwrap().finish(Outcome::Blocked);
+        let pid = std::process::id();
+        let path = state.path().join(FILE);
+        report(&path, &ledger, pid, birth(pid).unwrap()).unwrap();
+        let record = secure_activity_snapshot(state.path(), pid).unwrap();
+        assert_eq!(record["requests"], 12);
+        assert_eq!(record["active"], 1);
+        let events = record["events"].as_array().unwrap();
+        assert_eq!(events.len(), MAX_RECENT);
+        assert_eq!(events[0]["tool"], "read_file");
+        assert_eq!(events[0]["status"], "blocked");
+        assert!(events[1..].iter().all(|event| {
+            event["tool"] == "list_files"
+                && event["status"] == "succeeded"
+                && event.as_object().is_some_and(|fields| fields.len() == 4)
+        }));
+        let mut legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy["counts"].as_object_mut().unwrap().remove("events");
+        atomic_write_private(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let old = secure_activity_snapshot(state.path(), pid).unwrap();
+        assert_eq!(old["requests"], 12);
+        assert!(old.get("events").is_none());
+    }
+
+    #[test]
+    fn rejects_private_or_unsubstantiated_recent_rows() {
+        let state = tempfile::tempdir().unwrap();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let ledger = Ledger::default();
+        ledger
+            .begin("list_files")
+            .unwrap()
+            .finish(Outcome::Succeeded);
+        let pid = std::process::id();
+        let path = state.path().join(FILE);
+        report(&path, &ledger, pid, birth(pid).unwrap()).unwrap();
+        let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for (key, data) in [
+            ("arguments", json!("synthetic do not display")),
+            ("result", json!("synthetic do not display")),
+            ("tool", json!("desktop_snapshot")),
+            ("tool", json!("read_file")),
+            ("status", json!("invented")),
+            ("status", json!("failed")),
+            ("durationMs", json!(MAX_RECENT_DURATION_MS + 1)),
+            ("ageSeconds", json!(u64::MAX)),
+        ] {
+            let mut bad = original.clone();
+            bad["counts"]["events"][0][key] = data;
+            atomic_write_private(&path, &serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(
+                secure_activity_snapshot(state.path(), pid).is_err(),
+                "{key}"
+            );
+        }
+        let mut duplicated = original.clone();
+        duplicated["counts"]["events"] = json!([
+            original["counts"]["events"][0].clone(),
+            original["counts"]["events"][0].clone()
+        ]);
+        atomic_write_private(&path, &serde_json::to_vec(&duplicated).unwrap()).unwrap();
+        assert!(secure_activity_snapshot(state.path(), pid).is_err());
+
+        let mut older = original;
+        older["observed_unix"] = json!(now().unwrap() - 2);
+        atomic_write_private(&path, &serde_json::to_vec(&older).unwrap()).unwrap();
+        let fresh = secure_activity_snapshot(state.path(), pid).unwrap();
+        assert!(fresh["events"][0]["ageSeconds"].as_u64().unwrap() >= 2);
     }
 }

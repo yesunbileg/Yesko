@@ -1,6 +1,6 @@
 use crate::{
     dispatch::{CallContext, Registry, Tool, ToolFailure},
-    read_capabilities::is_secret_path,
+    read_capabilities::{verify_owner_root_path, workspace_path_denied},
     server::ServerConfig,
 };
 use serde_json::{json, Value};
@@ -38,6 +38,7 @@ pub(crate) fn register(
     registry: &mut Registry,
     root: &Path,
     config: &ServerConfig,
+    isolated_owner_root: bool,
 ) -> Result<(), &'static str> {
     let context = Arc::new(CommandTools {
         root: root.to_owned(),
@@ -46,6 +47,7 @@ pub(crate) fn register(
         worker: config.job_worker.clone(),
         runtime: Arc::clone(&config.jobs),
         isolated_policy: config.isolated_policy.clone(),
+        isolated_owner_root,
     });
     for (name, description) in TOOLS {
         let mut descriptor = tools()[name].clone();
@@ -71,6 +73,7 @@ struct CommandTools {
     worker: PathBuf,
     runtime: Arc<Mutex<Option<Runtime>>>,
     isolated_policy: Option<Arc<WorkspacePolicy>>,
+    isolated_owner_root: bool,
 }
 
 impl CommandTools {
@@ -114,11 +117,18 @@ impl CommandTools {
             }
         }
         let target = self.root.join(input);
-        if is_secret_path(&target) {
+        if workspace_path_denied(&target, self.isolated_owner_root) {
             return Err(ToolFailure::PermissionRequired);
         }
+        if self.isolated_owner_root {
+            verify_owner_root_path(&target)?;
+        }
         let cwd = target.canonicalize().map_err(job_error)?;
-        if !cwd.starts_with(&self.root) || !cwd.is_dir() || is_secret_path(&cwd) {
+        if !cwd.starts_with(&self.root)
+            || !cwd.is_dir()
+            || workspace_path_denied(&cwd, self.isolated_owner_root)
+            || (self.isolated_owner_root && cwd != target)
+        {
             return Err(ToolFailure::PermissionRequired);
         }
         if let Some(policy) = self.isolated_policy.as_deref() {

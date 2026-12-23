@@ -2,7 +2,7 @@
 //! This is the synchronous counterpart to `search_start` and `search_results`.
 use crate::{
     dispatch::{CallContext, ToolFailure},
-    read_capabilities::{is_secret_path, resolve_read_target, verified_read_files},
+    read_capabilities::{resolve_read_target, verified_read_files, workspace_path_denied},
 };
 use serde_json::{json, Value};
 use std::{collections::VecDeque, fs, path::Path};
@@ -19,9 +19,10 @@ pub(crate) fn search_text(
     root: &Path,
     args: &Value,
     ctx: &CallContext,
+    isolated_owner_root: bool,
 ) -> Result<Value, ToolFailure> {
     let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let start = resolve_read_target(root, raw, true)?;
+    let start = resolve_read_target(root, raw, true, isolated_owner_root)?;
     if !start.is_dir() {
         return Err(ToolFailure::InvalidParams("path must be a directory."));
     }
@@ -48,7 +49,7 @@ pub(crate) fn search_text(
     let mut skipped_files = 0usize;
     let mut matches = Vec::new();
     let mut truncated = false;
-    let vf = verified_read_files(root.to_owned());
+    let vf = verified_read_files(root.to_owned(), isolated_owner_root);
 
     'walk: while let Some((dir, depth)) = dirs.pop_front() {
         if ctx.is_cancelled() {
@@ -93,7 +94,9 @@ pub(crate) fn search_text(
             }
             let path = dir.join(&name);
             // Do not scan hidden dot files or secret/config/credential paths.
-            if name.to_string_lossy().starts_with('.') || is_secret_path(&path) {
+            if name.to_string_lossy().starts_with('.')
+                || workspace_path_denied(&path, isolated_owner_root)
+            {
                 continue;
             }
             // Never follow symlink directories or files.
@@ -102,8 +105,12 @@ pub(crate) fn search_text(
             }
             if kind.is_dir() {
                 if depth < MAX_DEPTH {
-                    if let Ok(verified) = resolve_read_target(root, &path.to_string_lossy(), false)
-                    {
+                    if let Ok(verified) = resolve_read_target(
+                        root,
+                        &path.to_string_lossy(),
+                        false,
+                        isolated_owner_root,
+                    ) {
                         if verified == path {
                             dirs.push_back((verified, depth + 1));
                         } else {
@@ -125,7 +132,9 @@ pub(crate) fn search_text(
                 break 'walk;
             }
             scanned_files += 1;
-            let Ok(verified) = resolve_read_target(root, &path.to_string_lossy(), false) else {
+            let Ok(verified) =
+                resolve_read_target(root, &path.to_string_lossy(), false, isolated_owner_root)
+            else {
                 truncated = true;
                 skipped_files += 1;
                 continue;

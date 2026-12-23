@@ -3,9 +3,9 @@
 This Linux/systemd option exposes an explicitly selected set of up to 24
 Yesko Web tools to the owner's private ChatGPT workspace. It is different
 from the [restricted user-service stdio profile](README.md). It needs
-root-reviewed provisioning, a dedicated non-login OS account and
-a separate, narrow, owner-controlled workspace. Do not use it for a shared
-or public workspace.
+root-reviewed provisioning and a dedicated non-login OS account. Start
+with a separate, narrow, owner-controlled workspace. Do not use this
+option for a shared or public workspace.
 
 ```text
 ChatGPT private workspace → OpenAI Secure MCP Tunnel
@@ -31,6 +31,57 @@ passed to the desktop worker or subprocesses. Keep desktop and supervisor
 accounts out of one another's groups and never grant the tunnel account
 sudo, interactive login or other OS permissions.
 
+## Optional whole-filesystem scope
+
+Keep the narrow workspace unless you explicitly need a wider scope. Only
+the isolated, root-provisioned worker supports a literal `"root": "/"`
+in its approved profile; this does not enable the mode for the restricted
+user-service canary. It does not change Local MCP or Tailscale.
+The path `/` starts tools at the filesystem root **as the desktop
+user**, not as the root user. Normal OS permissions and Yesko's protected
+internal and system paths still apply to its guarded file and search
+tools. A refusal from the OS or policy is not a prompt for a password.
+
+With this opt-in, use an existing canonical 0700 state directory owned
+by the desktop user inside their real home under the reserved
+`.yesko-web-private` path. For example, for an account whose real home is
+`/home/desktop-owner`, review this profile before provisioning it:
+
+```json
+{
+  "root": "/",
+  "state_dir": "/home/desktop-owner/.yesko-web-private/secure-root",
+  "capabilities": ["list_files"]
+}
+```
+
+Still choose `allowedDirectories` and `blockedCommands` explicitly.
+For command and search starting directories, prefer specific necessary
+locations; use `["/"]` only if you intentionally want that breadth.
+Adding the path never offers more tools by itself. The allowlist, worker
+UID, and credential isolation stay the same. The dedicated worker
+accepts one supervisor peer and allows up to four in-flight requests
+within the existing tool conflict rules.
+
+## Admin approval stays on the desktop
+
+The MCP worker stays unprivileged (`NoNewPrivileges=yes`). If an exact,
+reviewed provisioning action needs admin rights, run that action yourself
+from the local desktop session, using the desktop's trusted graphical
+polkit agent. For example, the command form is
+`pkexec --disable-internal-agent /absolute/path/to/reviewed-program reviewed-arguments`.
+Use the actual verified program and arguments, not a generic shell or a
+script from an owner-writable staging directory. See the
+[polkit manual](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html)
+for the internal-agent flag.
+
+Only approve the expected request in the trusted local OS dialog. If the
+graphical agent is unavailable, the prompt is unexpected, or approval
+is cancelled or denied, stop. Do not retry through another login path.
+Never enter an OS password in ChatGPT, MCP input, or Yesko. This does not
+create an approval button in the TUI: its pairing and approval controls
+remain for Tailscale OAuth, not the OS or this Secure Tunnel.
+
 ## Provision the distinct identity and files
 
 Use the released, verified binaries; do not copy an unverified executable
@@ -47,9 +98,10 @@ actions, not a script that runs system changes automatically.
    checks the account and group without reading password contents.
 2. Prepare an owner-owned 0700 workspace and a distinct 0700 private state
    directory, each existing at a canonical absolute path with trusted,
-   nonsymlink ancestors. Prepare separate owner-only 0600 input files for
-   the approved config and policy, outside the workspace. Start with a harmless
-   file and only the following tool:
+   nonsymlink ancestors. For the optional `/` profile, use the
+   reserved state path described above. Keep separate owner-only 0600
+   input files for the approved config and policy; keep them outside a
+   narrow workspace. Start with a harmless file and only the following tool:
 
    ```json
    {
@@ -69,7 +121,7 @@ actions, not a script that runs system changes automatically.
    ```json
    {
      "allowedDirectories": ["/absolute/path/to/yesko-workspace"],
-     "blockedCommands": ["sudo", "su"]
+     "blockedCommands": ["sudo", "su", "pkexec"]
    }
    ```
 
@@ -169,8 +221,10 @@ actions, not a script that runs system changes automatically.
    both live UIDs and metadata-level credential separation. These checks
    do not prove a ChatGPT call worked.
 4. In ChatGPT Plugins, use the dedicated tunnel ID with
-   **Authentication: No authentication**. Confirm the connection is
-   private to the intended workspace. List only the canary tools and
+   **Authentication: No authentication**. This means no additional
+   app OAuth; the private tunnel still controls workspace access and does
+   not authorize OS administration. Confirm the connection is private
+   to the intended workspace. List only the canary tools and
    invoke `list_files` on the harmless marker. If verified, independently
    review each requested capability and expand the owner allowlist.
    Restart only the dedicated socket worker for an intentional profile

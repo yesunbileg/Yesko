@@ -21,6 +21,7 @@ SOCKET = "/run/yesko-secure-tunnel/mcp.sock"
 KEY_SOURCE = CONFIG + "/runtime-api-key"
 HEALTH_DIR = "yesko-secure-supervisor"
 FD_NAME = "yesko-secure-mcp"
+PRIVATE_WEB_STATE = ".yesko-web-private"
 MAX_PROFILE_BYTES = 64 * 1024
 MAX_POLICY_BYTES = 256 * 1024
 
@@ -77,12 +78,21 @@ def read_authorized_json(path, label, maximum):
         raise ValueError(f"{label} must contain a valid JSON object") from None
 
 
-def validate_documents(worker, policy):
+def workspace_path(value, label):
+    # Only the exact literal root is an explicit full-filesystem selection.
+    return Path("/") if value == "/" else literal_path(value, label)
+
+
+def validate_documents(worker, policy, desktop_home):
     if not isinstance(worker, dict) or set(worker) != {"root", "state_dir", "capabilities"}:
         raise ValueError("expected exactly root, state_dir and capabilities in the worker profile")
-    root = literal_path(worker["root"], "workspace root")
+    root = workspace_path(worker["root"], "workspace root")
     state = literal_path(worker["state_dir"], "workspace state directory")
-    if root.is_relative_to(state) or state.is_relative_to(root):
+    if root == Path("/"):
+        home = literal_path(desktop_home, "desktop home")
+        if not state.is_relative_to(home) or PRIVATE_WEB_STATE not in state.relative_to(home).parts:
+            raise ValueError("root workspace state must be in an owner-private .yesko-web-private path beneath the desktop home")
+    elif root.is_relative_to(state) or state.is_relative_to(root):
         raise ValueError("workspace and state must be separate")
     caps = worker["capabilities"]
     if (not isinstance(caps, list) or not 1 <= len(caps) <= 24
@@ -95,12 +105,25 @@ def validate_documents(worker, policy):
     dirs = policy["allowedDirectories"]
     if not isinstance(dirs, list) or not 1 <= len(dirs) <= 8:
         raise ValueError("explicit policy must select 1–8 allowed directories")
-    if any(not literal_path(item, "policy directory").is_relative_to(root) for item in dirs):
+    if any(not workspace_path(item, "policy directory").is_relative_to(root) for item in dirs):
         raise ValueError("policy directory must be inside its selected workspace")
     blocked = policy["blockedCommands"]
     if not isinstance(blocked, list) or any(not isinstance(item, str) or not item for item in blocked):
         raise ValueError("blockedCommands must be an explicit list of command names")
     return root, state
+
+
+def check_directories(root, state, policy, owner_uid):
+    for path in (root, state, *map(Path, policy["allowedDirectories"])):
+        if not path.is_dir() or path.resolve(strict=True) != path:
+            raise ValueError("workspace, state and policy directories must exist and be canonical")
+    for path in (root, state):
+        info = path.stat()
+        if path == Path("/"):
+            if info.st_uid != 0 or info.st_mode & 0o022 or os.access(path, os.W_OK):
+                raise ValueError("filesystem root must remain root-owned and nonwritable by the desktop owner")
+        elif info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("non-root workspace and state must be owner-owned 0700 directories")
 
 
 def render(tunnel_id, desktop_uid, desktop_gid, supervisor_uid, supervisor_gid,
@@ -113,7 +136,7 @@ def render(tunnel_id, desktop_uid, desktop_gid, supervisor_uid, supervisor_gid,
     if TUNNEL_ID.fullmatch(tunnel_id) is None:
         raise ValueError("expected a dedicated tunnel ID, not an API key")
     home = str(literal_path(desktop_home, "desktop home"))
-    validate_documents(worker, policy)
+    validate_documents(worker, policy, home)
 
     profile = {
         "config_version": 1,
@@ -128,7 +151,9 @@ def render(tunnel_id, desktop_uid, desktop_gid, supervisor_uid, supervisor_gid,
                 ]),
             }],
             "stdio_send_initialized_notification": True,
-            "max_concurrent_requests": 1,
+            # One authenticated stdio stream feeds the native dispatcher.
+            # It can run four reads in parallel but still serializes effects.
+            "max_concurrent_requests": 4,
         },
         "health": {"listen_addr": "127.0.0.1:0", "show_details": False},
         "log": {"level": "info", "format": "json", "http_raw_unsafe": False},
@@ -253,14 +278,8 @@ def main(argv=None):
         tunnel_uid, tunnel_gid = account_ids(owner, owner_gid)
         worker = read_authorized_json(options.web_config, "--web-config", MAX_PROFILE_BYTES)
         policy = read_authorized_json(options.workspace_policy, "--workspace-policy", MAX_POLICY_BYTES)
-        root, state = validate_documents(worker, policy)
-        for path in (root, state, *map(Path, policy["allowedDirectories"])):
-            if not path.is_dir() or path.resolve(strict=True) != path:
-                raise ValueError("workspace, state and policy directories must exist and be canonical")
-        for path in (root, state):
-            info = path.stat()
-            if info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o700:
-                raise ValueError("workspace and state must both be owner-owned 0700 directories")
+        root, state = validate_documents(worker, policy, owner.pw_dir)
+        check_directories(root, state, policy, owner_uid)
         plan = render(
             options.tunnel_id, owner_uid, owner_gid, tunnel_uid, tunnel_gid,
             owner.pw_dir, worker, policy,

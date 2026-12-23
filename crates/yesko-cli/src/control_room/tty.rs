@@ -21,7 +21,7 @@ use std::{
 };
 use yesko_mcp::{
     remote_http::{owner_pending, OwnerPairing},
-    server::local_tool_ids,
+    server::{local_tool_ids, web_tool_ids},
 };
 
 const INPUT: libc::c_int = libc::STDIN_FILENO;
@@ -394,7 +394,14 @@ mod approval_input_tests {
         use std::time::{Duration, Instant};
         let mut app = App::new(Path::new("/"), None, None);
         let stats = json!({"requests": 8, "succeeded": 7, "failed": 0, "blocked": 1,
-            "interrupted": 0, "active": 0, "averageDurationMs": 19, "private": "must-not-copy"});
+        "interrupted": 0, "active": 0, "averageDurationMs": 19, "private": "must-not-copy",
+        "toolCalls": {"list_files": 8},
+        "events": [
+            {"tool": "list_files", "status": "succeeded", "durationMs": 8, "ageSeconds": 1},
+            {"tool": "unregistered", "status": "succeeded", "durationMs": 8, "ageSeconds": 1},
+            {"tool": "list_files", "status": "succeeded", "durationMs": 8, "ageSeconds": 1,
+                "arguments": "must-not-copy"}
+        ]});
         let active = SecureServices::Isolated {
             worker_pid: Some(101),
         };
@@ -404,6 +411,11 @@ mod approval_input_tests {
         });
         assert_eq!(app.snapshot["secureActivity"]["requests"], 8);
         assert!(app.snapshot["secureActivity"]["private"].is_null());
+        assert_eq!(app.snapshot["secureActivity"]["toolCalls"]["list_files"], 8);
+        assert_eq!(
+            app.snapshot["secureActivity"]["events"],
+            json!([{"tool": "list_files", "status": "succeeded", "durationMs": 8, "ageSeconds": 1}])
+        );
         assert!(app.snapshot["requests"].is_null());
         let stale = Instant::now() - SECURE_SNAPSHOT_TTL - Duration::from_secs(1);
         app.apply_secure_observation(SecureObservation {
@@ -511,6 +523,39 @@ fn secure_activity_fields(input: &Value) -> Option<Value> {
         "averageDurationMs".into(),
         json!(input["averageDurationMs"].as_u64()),
     );
+    if let Some(calls) = input["toolCalls"].as_object().filter(|calls| {
+        calls.len() <= web_tool_ids().len()
+            && calls.iter().all(|(tool, count)| {
+                web_tool_ids().contains(&tool.as_str()) && count.as_u64().is_some()
+            })
+    }) {
+        fields.insert("toolCalls".into(), Value::Object(calls.clone()));
+    }
+    if let Some(events) = input["events"]
+        .as_array()
+        .filter(|events| events.len() <= 8)
+    {
+        let events = events
+            .iter()
+            .filter_map(|event| {
+                let tool = event["tool"].as_str()?;
+                let status = event["status"].as_str()?;
+                if event.as_object()?.len() != 4
+                    || !web_tool_ids().contains(&tool)
+                    || !matches!(status, "succeeded" | "blocked" | "failed" | "interrupted")
+                {
+                    return None;
+                }
+                Some(json!({
+                    "tool": tool,
+                    "status": status,
+                    "durationMs": event["durationMs"].as_u64()?,
+                    "ageSeconds": event["ageSeconds"].as_u64()?,
+                }))
+            })
+            .collect();
+        fields.insert("events".into(), Value::Array(events));
+    }
     Some(Value::Object(fields))
 }
 

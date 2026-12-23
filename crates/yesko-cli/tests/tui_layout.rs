@@ -630,10 +630,13 @@ fn secure_service_and_tailscale_have_independent_local_statuses() {
         overlay.contains("Local service running; ChatGPT access not tested."),
         "{overlay}"
     );
-    assert!(
-        overlay.contains("Claude: Tailscale HTTPS with OAuth"),
-        "{overlay}"
-    );
+    let admin = overlay
+        .find("Admin approval: local desktop only.")
+        .expect(&overlay);
+    let tailscale = overlay
+        .find("Claude: Tailscale HTTPS with OAuth")
+        .expect(&overlay);
+    assert!(admin < tailscale, "{overlay}");
 
     let opposite = json!({
         "daemonStatus": "connected",
@@ -647,41 +650,132 @@ fn secure_service_and_tailscale_have_independent_local_statuses() {
 }
 
 #[test]
-fn isolated_secure_aggregates_are_separate_from_the_local_daemon_and_route_status() {
+fn dashboard_combines_observed_activity_without_mixing_connection_state() {
     let active = json!({
         "daemonStatus": "connected", "tunnelStatus": "ready",
-        "requests": 123, "succeeded": 121,
+        "requests": 2, "succeeded": 1, "blocked": 0, "failed": 1,
+        "interrupted": 0, "active": 0, "averageDurationMs": 32,
+        "toolCalls": {"list_files": 1, "run_command": 1},
+        "events": [{"tool": "run_command", "status": "failed", "reason": "command_failed",
+            "durationMs": 78, "ageSeconds": 9}],
         "secureTunnelServiceActive": true, "secureTunnelMode": "isolated",
-        "secureTunnelWorkerActive": true, "secureStatsConfigured": true,
-        "secureActivity": {"requests": 9, "succeeded": 8, "blocked": 1, "failed": 0,
-            "interrupted": 0, "active": 0, "averageDurationMs": 21,
-            "events": [{"arguments": "not-renderable"}]}
+        "secureTunnelWorkerActive": true,
+        "secureActivity": {"requests": 11, "succeeded": 9, "blocked": 1, "failed": 0,
+            "interrupted": 0, "active": 1, "averageDurationMs": 13,
+            "toolCalls": {"list_files": 5, "run_command": 6},
+            "events": [
+                {"tool": "run_command", "status": "succeeded", "durationMs": 16, "ageSeconds": 1},
+                {"tool": "list_files", "status": "succeeded", "durationMs": 1, "ageSeconds": 3,
+                    "jobState": "not-renderable"},
+                {"tool": "not-renderable", "status": "succeeded", "durationMs": 1, "ageSeconds": 5}
+            ]}
     });
     let dashboard = render(&State::default(), &active, 80, 24).rows.join("\n");
-    assert!(dashboard.contains("SECURE SVCS ACTIVE"), "{dashboard}");
-    assert!(dashboard.contains("TAILSCALE LOCAL OK"), "{dashboard}");
-    assert!(dashboard.contains("SECURE REQ 9"), "{dashboard}");
-    assert!(dashboard.lines().any(|line| {
-        line.split('│').nth(1).is_some_and(|panel| {
-            panel.split_whitespace().collect::<Vec<_>>() == ["REQUESTS", "123"]
-        })
-    }));
+    for wanted in [
+        "SECURE SVCS ACTIVE",
+        "TAILSCALE LOCAL OK",
+        "SECURE REQ 11",
+        "SEC Terminal",
+        "SEC List files",
+    ] {
+        assert!(dashboard.contains(wanted), "{wanted}\n{dashboard}");
+    }
+    for wanted in [
+        "REQUESTS 13",
+        "SUCCEEDED 10",
+        "ATTENTION 2",
+        "IN FLIGHT 1",
+        "AVG RESPONSE 16 ms",
+        "LIST 6 TERM 7",
+    ] {
+        assert!(
+            dashboard.lines().any(|line| {
+                line.split('│').nth(1).is_some_and(|panel| {
+                    panel.split_whitespace().collect::<Vec<_>>().join(" ") == wanted
+                })
+            }),
+            "{wanted}\n{dashboard}"
+        );
+    }
+    let wide = render(&State::default(), &active, 132, 30).rows.join("\n");
+    let command = wide
+        .find("SEC Terminal command  SUCCEEDED  16ms")
+        .expect(&wide);
+    let list = wide.find("SEC List files  SUCCEEDED  1ms").expect(&wide);
+    let daemon = wide
+        .find("L/T Terminal command  COMMAND FAILED  78ms")
+        .expect(&wide);
+    assert!(command < list && list < daemon, "{wide}");
+    assert!(!wide.contains("not-renderable"), "{wide}");
+
     let mut state = State::default();
     state.key(' ');
     state.key('1');
     let overlay = render(&state, &active, 132, 30).rows.join("\n");
     assert!(overlay.contains("ChatGPT access not tested."), "{overlay}");
     assert!(
-        overlay.contains("Private worker: requests 9 | OK 8 | attention 1 | active 0 | avg 21 ms"),
+        overlay.contains("Private worker: requests 11 | OK 9 | attention 1 | active 1 | avg 13 ms"),
         "{overlay}"
     );
-    assert!(!overlay.contains("not-renderable"), "{overlay}");
 
     let mut idle = active.clone();
     idle["secureTunnelWorkerActive"] = json!(false);
     let overlay = render(&state, &idle, 132, 30).rows.join("\n");
     assert!(overlay.contains("private worker idle"), "{overlay}");
-    assert!(!overlay.contains("Private worker: requests 9"), "{overlay}");
+    assert!(
+        !overlay.contains("Private worker: requests 11"),
+        "{overlay}"
+    );
+    let dashboard = render(&State::default(), &idle, 54, 15).rows.join("\n");
+    assert!(
+        dashboard.contains("REQUESTS 2  OK 1  ATTENTION 1"),
+        "{dashboard}"
+    );
+    assert!(!dashboard.contains("SEC Terminal"), "{dashboard}");
+
+    let mut secure_only = active;
+    for key in [
+        "requests",
+        "succeeded",
+        "blocked",
+        "failed",
+        "interrupted",
+        "active",
+        "averageDurationMs",
+        "toolCalls",
+        "events",
+    ] {
+        secure_only[key] = serde_json::Value::Null;
+    }
+    let dashboard = render(&State::default(), &secure_only, 54, 15)
+        .rows
+        .join("\n");
+    assert!(
+        dashboard.contains("REQUESTS 11  OK 9  ATTENTION 1"),
+        "{dashboard}"
+    );
+    assert!(dashboard.contains("SEC Terminal"), "{dashboard}");
+    let wide = render(&State::default(), &secure_only, 132, 30)
+        .rows
+        .join("\n");
+    assert!(
+        wide.lines().any(|line| {
+            line.split('│').nth(1).is_some_and(|panel| {
+                panel.split_whitespace().collect::<Vec<_>>() == ["SNAPSHOT", "--"]
+            })
+        }),
+        "{wide}"
+    );
+    // Older verified receipts have counts but no recent rows.
+    secure_only["secureActivity"]["events"] = serde_json::Value::Null;
+    let dashboard = render(&State::default(), &secure_only, 80, 24)
+        .rows
+        .join("\n");
+    assert!(
+        dashboard.contains("No recent requests observed"),
+        "{dashboard}"
+    );
+    assert!(!dashboard.contains("No requests yet"), "{dashboard}");
 }
 
 #[test]

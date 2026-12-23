@@ -1,7 +1,7 @@
 use crate::{
     dispatch::{CallContext, Registry, Tool, ToolFailure},
     file_backups::BackupStore,
-    read_capabilities::is_secret_path,
+    read_capabilities::{verify_owner_root_path, workspace_path_denied},
 };
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
@@ -23,6 +23,7 @@ pub(crate) fn register(
     registry: &mut Registry,
     root: &Path,
     backups: BackupStore,
+    isolated_owner_root: bool,
 ) -> Result<(), &'static str> {
     let ops = Arc::new(FileOps::new(root).map_err(|_| "cannot pin workspace for file operations")?);
     let backups = Arc::new(backups);
@@ -36,7 +37,17 @@ pub(crate) fn register(
         registry.register(Tool::new(
             descriptor,
             move |args| validate(name, args),
-            move |args, context| execute(&ops, &root, &backups, name, &args, context),
+            move |args, context| {
+                execute(
+                    &ops,
+                    &root,
+                    &backups,
+                    name,
+                    &args,
+                    context,
+                    isolated_owner_root,
+                )
+            },
         )?)?;
     }
     Ok(())
@@ -63,14 +74,18 @@ fn execute(
     name: &str,
     args: &Value,
     context: &CallContext,
+    isolated_owner_root: bool,
 ) -> Result<Value, ToolFailure> {
     let checked_path = |key: &str| {
         let path = Path::new(args[key].as_str().expect("validated path"));
         let target = ops
             .target_path(path)
             .map_err(|_| ToolFailure::PermissionRequired)?;
-        if is_secret_path(&target) {
+        if workspace_path_denied(&target, isolated_owner_root) {
             return Err(ToolFailure::PermissionRequired);
+        }
+        if isolated_owner_root {
+            verify_owner_root_path(&target)?;
         }
         Ok(path)
     };

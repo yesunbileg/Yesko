@@ -1,6 +1,7 @@
 //! Secure Tunnel search. Uses a pinned Linux workspace and typed results,
 //! never passes any workspace file paths to an external executable.
 use super::{is_sensitive_workspace_path, rejected, short, SearchKind, SearchRequest, LOG_CAP};
+use crate::workspace_policy::is_isolated_owner_private_path;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,6 +37,8 @@ pub(super) struct Scope {
     root: PathBuf,
     device: u64,
     inode: u64,
+    #[serde(default)]
+    owner_filesystem: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,12 +79,17 @@ fn normalized_visible(path: &Path) -> bool {
         && !is_sensitive_workspace_path(path)
 }
 
-fn root_handle(path: &Path) -> io::Result<File> {
-    if !normalized_visible(path)
-        || path == Path::new("/")
-        || ["/proc", "/sys", "/dev", "/run"]
-            .iter()
-            .any(|p| path.starts_with(p))
+fn visible(path: &Path, owner_filesystem: bool) -> bool {
+    normalized_visible(path) && (!owner_filesystem || !is_isolated_owner_private_path(path))
+}
+
+fn root_handle(path: &Path, owner_filesystem: bool) -> io::Result<File> {
+    if !visible(path, owner_filesystem)
+        || (path == Path::new("/") && !owner_filesystem)
+        || (!owner_filesystem
+            && ["/proc", "/sys", "/dev", "/run"]
+                .iter()
+                .any(|p| path.starts_with(p)))
         || path.canonicalize().ok().as_deref() != Some(path)
     {
         return Err(denied());
@@ -99,16 +107,25 @@ fn root_handle(path: &Path) -> io::Result<File> {
 
 impl Scope {
     pub(super) fn pin(root: &Path) -> io::Result<Self> {
-        let metadata = root_handle(root)?.metadata()?;
+        Self::pin_for(root, false)
+    }
+
+    pub(super) fn pin_for_owner_filesystem(directory: &Path) -> io::Result<Self> {
+        Self::pin_for(directory, true)
+    }
+
+    fn pin_for(root: &Path, owner_filesystem: bool) -> io::Result<Self> {
+        let metadata = root_handle(root, owner_filesystem)?.metadata()?;
         Ok(Self {
             root: root.into(),
             device: metadata.dev(),
             inode: metadata.ino(),
+            owner_filesystem,
         })
     }
 
     fn anchor(&self) -> io::Result<File> {
-        let anchor = root_handle(&self.root)?;
+        let anchor = root_handle(&self.root, self.owner_filesystem)?;
         let metadata = anchor.metadata()?;
         if metadata.dev() != self.device || metadata.ino() != self.inode {
             return Err(denied());
@@ -126,7 +143,7 @@ impl Scope {
     }
 
     fn open_beneath(&self, anchor: &File, path: &Path, directory: bool) -> io::Result<File> {
-        if !normalized_visible(path) || !named(anchor, &self.root) {
+        if !visible(path, self.owner_filesystem) || !named(anchor, &self.root) {
             return Err(denied());
         }
         let relative = path.strip_prefix(&self.root).map_err(|_| denied())?;
@@ -388,7 +405,7 @@ pub(super) fn run(
                 continue;
             };
             let candidate = path.join(child.file_name());
-            if !normalized_visible(&candidate) {
+            if !visible(&candidate, scope.owner_filesystem) {
                 continue;
             }
             let Ok(kind) = child.file_type() else {
@@ -492,6 +509,7 @@ pub(super) fn page(
     log: &[u8],
     offset: usize,
     limit: usize,
+    owner_filesystem: bool,
 ) -> (usize, Vec<Value>) {
     let mut total = 0;
     let mut page = Vec::new();
@@ -502,7 +520,7 @@ pub(super) fn page(
         let Ok(row) = serde_json::from_slice::<Record>(line) else {
             continue;
         };
-        if !normalized_visible(&row.path)
+        if !visible(&row.path, owner_filesystem)
             || !row.path.starts_with(directory)
             || row.path == directory
         {

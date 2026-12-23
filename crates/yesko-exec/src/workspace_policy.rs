@@ -3,7 +3,7 @@ use std::{
     fs::OpenOptions,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub const PRIVATE_WEB_STATE: &str = ".yesko-web-private";
@@ -15,6 +15,31 @@ pub fn is_private_web_state(path: &Path) -> bool {
 
 pub fn state_can_be_inside_root(root: &Path, state: &Path) -> bool {
     root == Path::new("/") && is_private_web_state(state)
+}
+
+/// Lexical deny policy for logical paths in the isolated owner filesystem-root
+/// profile. Callers must also verify canonical names and filesystem identity.
+/// This filters typed path operations and explicit working directories; it
+/// is not a sandbox for programs running as the desktop account.
+pub fn is_isolated_owner_private_path(path: &Path) -> bool {
+    const PROTECTED: &[&str] = &[
+        "/etc/yesko-secure-tunnel",
+        "/etc/yesko-secure-worker",
+        "/etc/systemd/system/yesko-secure-tunnel.service",
+        "/etc/systemd/system/yesko-secure-tunnel.socket",
+        "/etc/systemd/system/yesko-secure-worker.service",
+        "/usr/local/libexec/yesko-secure-tunnel",
+        "/run/yesko-secure-tunnel",
+        "/run/yesko-secure-supervisor",
+        "/run/credentials",
+        "/proc",
+        "/sys",
+        "/dev",
+    ];
+    !path.is_absolute()
+        || path.components().any(|part| part == Component::ParentDir)
+        || PROTECTED.iter().any(|prefix| path.starts_with(prefix))
+        || crate::search::is_sensitive_workspace_path(path)
 }
 
 /// Keep the Local IPC endpoint outside a normal Web workspace. Filesystem-root
@@ -111,6 +136,44 @@ impl WorkspacePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_owner_private_paths_use_exact_components_and_keep_ordinary_paths() {
+        for blocked in [
+            "/etc/yesko-secure-tunnel",
+            "/etc/yesko-secure-worker/profile.json",
+            "/etc/systemd/system/yesko-secure-worker.service",
+            "/usr/local/libexec/yesko-secure-tunnel/Yesko",
+            "/run/yesko-secure-supervisor/health-url",
+            "/run/yesko-secure-tunnel/worker.sock",
+            "/run/credentials/example",
+            "/proc",
+            "/dev/null",
+            "/sys/kernel",
+            "/home/owner/.yesko-web-private/socket",
+            "/home/owner/.config/gh/hosts.yml",
+            "/tmp/../dev/null",
+            "ordinary-relative",
+        ] {
+            assert!(
+                is_isolated_owner_private_path(Path::new(blocked)),
+                "{blocked}"
+            );
+        }
+        for ordinary in [
+            "/",
+            "/mnt/work",
+            "/home/owner/projects/demo.txt",
+            "/etc/yesko-secure-tunnel-notes",
+            "/run/yesko-secure-tunnelized",
+            "/devlog",
+        ] {
+            assert!(
+                !is_isolated_owner_private_path(Path::new(ordinary)),
+                "{ordinary}"
+            );
+        }
+    }
 
     #[test]
     fn root_web_socket_requires_the_exact_reserved_parent() {

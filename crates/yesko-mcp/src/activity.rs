@@ -1,5 +1,5 @@
 //! Per-daemon, memory-only tool dispatch counters. Never an MCP tool or HTTP route.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
@@ -25,7 +25,7 @@ fn tool_name(name: &str) -> Option<&'static str> {
         .find(|id| *id == name)
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Outcome {
     Succeeded,
@@ -36,13 +36,13 @@ pub(crate) enum Outcome {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Event {
-    tool: &'static str,
-    status: Outcome,
-    duration_ms: u64,
+pub(crate) struct Event {
+    pub(crate) tool: &'static str,
+    pub(crate) status: Outcome,
+    pub(crate) duration_ms: u64,
     #[serde(skip)]
     started: Instant,
-    age_seconds: u64,
+    pub(crate) age_seconds: u64,
 }
 
 #[derive(Serialize)]
@@ -58,7 +58,7 @@ pub(crate) struct Snapshot {
     pub(crate) active: u64,
     pub(crate) average_duration_ms: Option<u64>,
     pub(crate) tool_calls: BTreeMap<&'static str, u64>,
-    events: Vec<Event>,
+    pub(crate) events: Vec<Event>,
 }
 
 #[derive(Default)]

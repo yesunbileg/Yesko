@@ -67,20 +67,57 @@ pub(crate) fn is_secret_path(path: &Path) -> bool {
     yesko_exec::search::is_sensitive_workspace_path(path)
 }
 
+pub(crate) fn workspace_path_denied(path: &Path, isolated_owner_root: bool) -> bool {
+    if isolated_owner_root {
+        yesko_exec::workspace_policy::is_isolated_owner_private_path(path)
+    } else {
+        is_secret_path(path)
+    }
+}
+
+/// Check each logical component before following any path for I/O, including
+/// when the leaf is absent. Callers still pin and revalidate actual objects.
+pub(crate) fn verify_owner_root_path(path: &Path) -> Result<(), ToolFailure> {
+    if workspace_path_denied(path, true) {
+        return Err(ToolFailure::PermissionRequired);
+    }
+    let mut checked = PathBuf::from("/");
+    for part in path.components() {
+        let std::path::Component::Normal(name) = part else {
+            continue;
+        };
+        checked.push(name);
+        match fs::symlink_metadata(&checked) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return Err(ToolFailure::PermissionRequired),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_read_target(
     root: &Path,
     raw: &str,
     allow_empty: bool,
+    isolated_owner_root: bool,
 ) -> Result<PathBuf, ToolFailure> {
     if raw.contains('\0') || (!allow_empty && raw.is_empty()) {
         return Err(ToolFailure::InvalidArguments);
     }
-    check_confined(root, &root.join(raw))
+    check_confined(root, &root.join(raw), isolated_owner_root)
 }
 
-fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
-    if is_secret_path(target) {
+fn check_confined(
+    root: &Path,
+    target: &Path,
+    isolated_owner_root: bool,
+) -> Result<PathBuf, ToolFailure> {
+    if workspace_path_denied(target, isolated_owner_root) {
         return Err(ToolFailure::PermissionRequired);
+    }
+    if isolated_owner_root {
+        verify_owner_root_path(target)?;
     }
     let canon_root = root
         .canonicalize()
@@ -94,7 +131,10 @@ fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
             return Err(ToolFailure::PermissionRequired);
         }
         let canon_target = target.canonicalize().map_err(|_| ToolFailure::Backend)?;
-        if !canon_target.starts_with(&canon_root) || is_secret_path(&canon_target) {
+        if !canon_target.starts_with(&canon_root)
+            || workspace_path_denied(&canon_target, isolated_owner_root)
+            || (isolated_owner_root && canon_target != target)
+        {
             return Err(ToolFailure::PermissionRequired);
         }
         return Ok(canon_target);
@@ -106,7 +146,9 @@ fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
             let ca = ancestor
                 .canonicalize()
                 .map_err(|_| ToolFailure::PermissionRequired)?;
-            if !ca.starts_with(&canon_root) {
+            if !ca.starts_with(&canon_root)
+                || (isolated_owner_root && (ca != ancestor || workspace_path_denied(&ca, true)))
+            {
                 return Err(ToolFailure::PermissionRequired);
             }
             return Err(ToolFailure::NotFound);
@@ -118,13 +160,15 @@ fn check_confined(root: &Path, target: &Path) -> Result<PathBuf, ToolFailure> {
 
 pub(crate) fn verified_read_files(
     root: PathBuf,
+    isolated_owner_root: bool,
 ) -> VerifiedFiles<impl Fn(&Path) -> Result<PathBuf, FileError>> {
     VerifiedFiles::new(move |path: &Path| {
-        let resolved = check_confined(&root, path).map_err(|err| match err {
-            ToolFailure::NotFound => FileError::NotFound,
-            ToolFailure::InvalidArguments => FileError::InvalidParams,
-            _ => FileError::Denied,
-        })?;
+        let resolved =
+            check_confined(&root, path, isolated_owner_root).map_err(|err| match err {
+                ToolFailure::NotFound => FileError::NotFound,
+                ToolFailure::InvalidArguments => FileError::InvalidParams,
+                _ => FileError::Denied,
+            })?;
         if resolved != path {
             return Err(FileError::Denied);
         }
@@ -216,6 +260,7 @@ struct DirectorySnapshot {
 
 fn scan_directory(
     directory: &Path,
+    isolated_logical_directory: Option<&Path>,
     is_cancelled: impl Fn() -> bool,
     max_entries: usize,
     max_bytes: usize,
@@ -234,7 +279,15 @@ fn scan_directory(
         }
         let entry = entry.map_err(|_| ToolFailure::Backend)?;
         let name = entry.file_name();
-        if is_secret_path(Path::new(&name)) {
+        let denied = match isolated_logical_directory {
+            Some(logical) => workspace_path_denied(&logical.join(&name), true),
+            None => is_secret_path(Path::new(&name)),
+        };
+        if denied {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|_| ToolFailure::Backend)?;
+        if isolated_logical_directory.is_some() && file_type.is_symlink() {
             continue;
         }
         let name = name.to_string_lossy().into_owned();
@@ -244,7 +297,6 @@ fn scan_directory(
         if retained_bytes > max_bytes {
             return Err(SCAN_LIMIT);
         }
-        let file_type = entry.file_type().map_err(|_| ToolFailure::Backend)?;
         let kind = if file_type.is_dir() {
             "dir"
         } else if file_type.is_file() {
@@ -273,10 +325,11 @@ impl DirectoryCache {
         &self,
         root: &Path,
         path: &Path,
+        isolated_owner_root: bool,
         ctx: &CallContext,
         expected: Option<&SnapshotId>,
     ) -> Result<DirectorySnapshot, ToolFailure> {
-        let verified = verified_read_files(root.to_path_buf());
+        let verified = verified_read_files(root.to_path_buf(), isolated_owner_root);
         let (snapshot, scanned) = verified
             .with_directory(path, |directory, revision| -> Result<_, DirectoryFailure> {
                 if ctx.is_cancelled() {
@@ -295,6 +348,7 @@ impl DirectoryCache {
                 }
                 let entries = scan_directory(
                     directory,
+                    isolated_owner_root.then_some(path),
                     || ctx.is_cancelled(),
                     MAX_DIRECTORY_SCAN_ENTRIES,
                     MAX_DIRECTORY_SCAN_BYTES,
@@ -508,6 +562,7 @@ pub(crate) fn register_shared<P, G>(
     search_worker: PathBuf,
     legacy: bool,
     fixed_directories: Option<Arc<Vec<PathBuf>>>,
+    isolated_owner_root: bool,
     gate: G,
 ) -> Result<(), &'static str>
 where
@@ -526,8 +581,8 @@ where
                 return Err(ToolFailure::Backend);
             }
             let raw = args["path"].as_str().ok_or(ToolFailure::InvalidArguments)?;
-            let confined = resolve_read_target(&root, raw, false)?;
-            let info = verified_read_files(root.as_ref().clone())
+            let confined = resolve_read_target(&root, raw, false, isolated_owner_root)?;
+            let info = verified_read_files(root.as_ref().clone(), isolated_owner_root)
                 .get_info(&confined)
                 .map_err(map_file_error)?;
             let modified: DateTime<Utc> = info.modified_at.into();
@@ -555,13 +610,14 @@ where
             }
             let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
             let revision_token = args.get("revision_cursor").and_then(Value::as_str);
-            let confined = resolve_read_target(&root, raw, !legacy).map_err(|error| {
-                if revision_token.is_some() && error == ToolFailure::NotFound {
-                    STALE_CURSOR
-                } else {
-                    error
-                }
-            })?;
+            let confined =
+                resolve_read_target(&root, raw, !legacy, isolated_owner_root).map_err(|error| {
+                    if revision_token.is_some() && error == ToolFailure::NotFound {
+                        STALE_CURSOR
+                    } else {
+                        error
+                    }
+                })?;
             if !confined.is_dir() {
                 return Err(if revision_token.is_some() {
                     STALE_CURSOR
@@ -585,6 +641,7 @@ where
             let snapshot = directories.list(
                 &root,
                 &confined,
+                isolated_owner_root,
                 ctx,
                 continuation.as_ref().map(|cursor| &cursor.revision),
             )?;
@@ -687,7 +744,7 @@ where
                     return Err(ToolFailure::Backend);
                 }
                 let path = raw.as_str().ok_or(ToolFailure::InvalidArguments)?;
-                match resolve_read_target(&root, path, false) {
+                match resolve_read_target(&root, path, false, isolated_owner_root) {
                     Ok(path) => {
                         authorized.push(path);
                         preflight.push(None);
@@ -699,7 +756,7 @@ where
                 None
             } else {
                 Some(
-                    verified_read_files(root.as_ref().clone())
+                    verified_read_files(root.as_ref().clone(), isolated_owner_root)
                         .read_multiple_files(&authorized, TEXT_BYTES)
                         .map_err(map_file_error)?,
                 )
@@ -749,7 +806,7 @@ where
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or(ToolFailure::InvalidArguments)?;
-            let confined = resolve_read_target(&root, raw, false)?;
+            let confined = resolve_read_target(&root, raw, false, isolated_owner_root)?;
             let start_line = args
                 .get("start_line")
                 .and_then(Value::as_u64)
@@ -766,7 +823,7 @@ where
                 .unwrap_or(32 * 1024)
                 .min(TEXT_BYTES);
 
-            let vf = verified_read_files(root.as_ref().clone());
+            let vf = verified_read_files(root.as_ref().clone(), isolated_owner_root);
 
             if !legacy && yesko_contract::mcp::uses_donor_line_range(&args) {
                 // Validated against the safe-integer donor contract before
@@ -850,7 +907,8 @@ where
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
-            let found = crate::search_capability::search_text(&root, &args, ctx)?;
+            let found =
+                crate::search_capability::search_text(&root, &args, ctx, isolated_owner_root)?;
             Ok(json_text(found, legacy))
         })?;
     }
@@ -865,12 +923,12 @@ where
                 return Err(ToolFailure::Backend);
             }
             let raw = args["path"].as_str().ok_or(ToolFailure::InvalidArguments)?;
-            let confined = resolve_read_target(&root, raw, false)?;
+            let confined = resolve_read_target(&root, raw, false, isolated_owner_root)?;
             let worker = image_worker
                 .as_ref()
                 .filter(|p| p.is_absolute())
                 .ok_or(ToolFailure::Backend)?;
-            let bytes = verified_read_files(root.as_ref().clone())
+            let bytes = verified_read_files(root.as_ref().clone(), isolated_owner_root)
                 .read_bounded_file(&confined, MAX_IMAGE_BYTES)
                 .map_err(map_file_error)?;
             let block = Decoder::new(worker).image_content(&bytes).map_err(|_| {
@@ -1015,6 +1073,7 @@ mod paging_r3_tests {
             PathBuf::new(),
             true,
             None,
+            false,
             || Ok(()),
         )
         .unwrap();
@@ -1231,19 +1290,23 @@ mod paging_r3_tests {
             fs::write(dir.path().join(name), b"x").unwrap();
         }
         assert_eq!(
-            scan_directory(dir.path(), || false, 2, 1024),
+            scan_directory(dir.path(), None, || false, 2, 1024),
             Err(SCAN_LIMIT)
         );
-        assert!(scan_directory(dir.path(), || false, 3, 1024)
+        assert!(scan_directory(dir.path(), None, || false, 3, 1024)
             .unwrap()
             .is_empty());
         fixture(dir.path());
-        assert_eq!(scan_directory(dir.path(), || false, 20, 1), Err(SCAN_LIMIT));
+        assert_eq!(
+            scan_directory(dir.path(), None, || false, 20, 1),
+            Err(SCAN_LIMIT)
+        );
         let flag = AtomicBool::new(false);
         let polls = AtomicUsize::new(0);
         assert_eq!(
             scan_directory(
                 dir.path(),
+                None,
                 || {
                     if polls.fetch_add(1, Ordering::SeqCst) == 2 {
                         flag.store(true, Ordering::Release);

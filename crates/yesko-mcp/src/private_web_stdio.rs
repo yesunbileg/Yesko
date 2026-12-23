@@ -23,7 +23,9 @@ use std::{
 };
 use yesko_auth::private_paths::{open_private_file, verify_private_parent};
 
-use yesko_exec::workspace_policy::WorkspacePolicy;
+use yesko_exec::workspace_policy::{
+    is_isolated_owner_private_path, is_private_web_state, WorkspacePolicy,
+};
 
 const MAX_PROFILE: u64 = 64 * 1024;
 const ISOLATED_PROFILE: &str = "/etc/yesko-secure-worker/profile.json";
@@ -108,7 +110,10 @@ impl Profile {
         // A fictitious leaf lets the no-follow helper validate the existing
         // owner-only state directory and every ancestor without creating it.
         verify_private_parent(&self.state_dir.join("state-check"))?;
+        self.validate_capabilities(catalog)
+    }
 
+    fn validate_capabilities(&self, catalog: &[&str]) -> io::Result<()> {
         let mut ids = HashSet::new();
         if self.capabilities.is_empty()
             || self.capabilities.len() > catalog.len()
@@ -124,6 +129,73 @@ impl Profile {
             }));
         }
         Ok(())
+    }
+
+    fn filesystem_root(&self) -> bool {
+        // This opt-in is the literal '/' in an already root-provisioned
+        // isolated profile. Aliases and the ordinary stdio profile never
+        // enter the full-desktop branch.
+        self.root.as_os_str() == "/"
+    }
+
+    fn validate_isolated(&self, path: &Path, home: &Path) -> io::Result<()> {
+        if self.filesystem_root() {
+            self.validate_activity_state(path, Some(home))?;
+            return self.validate_capabilities(web_tool_ids());
+        }
+
+        self.validate_for(path, web_tool_ids())?;
+        if home.starts_with(&self.root) {
+            return Err(bad(
+                "isolated worker workspace must not contain the desktop home",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_activity_state(&self, profile_path: &Path, home: Option<&Path>) -> io::Result<()> {
+        let state = &self.state_dir;
+        if !exact_absolute(&self.root)
+            || !exact_absolute(state)
+            || profile_path.starts_with(state)
+            || self.root.starts_with(state)
+        {
+            return Err(bad("secure worker state overlaps its workspace or profile"));
+        }
+
+        if self.filesystem_root() {
+            let os_root = fs::symlink_metadata("/")?;
+            if !os_root.is_dir() || os_root.uid() != 0 || os_root.mode() & 0o022 != 0 {
+                return Err(bad("isolated desktop root must be owned by the OS"));
+            }
+
+            let home = home.ok_or_else(|| bad("isolated desktop root needs the desktop home"))?;
+            if !exact_absolute(home)
+                || home == Path::new("/")
+                || !home.is_dir()
+                || home.canonicalize().ok().as_deref() != Some(home)
+                || !state
+                    .strip_prefix(home)
+                    .ok()
+                    .is_some_and(is_private_web_state)
+            {
+                return Err(bad(
+                    "isolated desktop state must be under .yesko-web-private in the desktop home",
+                ));
+            }
+            let metadata = fs::symlink_metadata(state)?;
+            if !metadata.is_dir() || metadata.mode() & 0o7777 != 0o700 {
+                return Err(bad(
+                    "isolated desktop state must be a private 0700 directory",
+                ));
+            }
+        } else if state.starts_with(&self.root) {
+            return Err(bad("secure worker state overlaps its workspace"));
+        }
+
+        // Open the existing owner-controlled directory without following a
+        // symlink in it or its ancestors. Never create or relocate state.
+        verify_private_parent(&state.join("state-check"))
     }
 
     fn registry(self) -> io::Result<Registry> {
@@ -188,24 +260,18 @@ fn read_provisioned_profile(path: &Path, worker_gid: u32) -> io::Result<Profile>
         .map_err(|_| bad("invalid provisioned Web profile"))
 }
 
+fn desktop_home() -> io::Result<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or_else(|| bad("isolated worker requires the desktop home for its scope check"))
+}
+
 fn secure_activity_state_from_profile(path: &Path, worker_gid: u32) -> io::Result<PathBuf> {
-    let Profile {
-        root, state_dir, ..
-    } = read_provisioned_profile(path, worker_gid)?;
-    if !exact_absolute(&root)
-        || !exact_absolute(&state_dir)
-        || state_dir.starts_with(&root)
-        || root.starts_with(&state_dir)
-        || path.starts_with(&state_dir)
-    {
-        return Err(bad(
-            "secure worker state is not separate from its workspace and profile",
-        ));
-    }
-    // Descriptor-relative, no-follow check of the entire path and its
-    // owner-private leaf directory. This does not create the directory.
-    verify_private_parent(&state_dir.join("state-check"))?;
-    Ok(state_dir)
+    let profile = read_provisioned_profile(path, worker_gid)?;
+    let home = profile.filesystem_root().then(desktop_home).transpose()?;
+    profile.validate_activity_state(path, home.as_deref())?;
+    Ok(profile.state_dir)
 }
 
 /// Read only the approved activity location after an owned isolated worker
@@ -262,16 +328,7 @@ pub fn serve_isolated_web_socket(path: &Path, supervisor_uid: u32) -> io::Result
     }
     let worker_gid = unsafe { libc::getegid() };
     let profile = read_provisioned_profile(path, worker_gid)?;
-    profile.validate_for(path, web_tool_ids())?;
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|p| p.canonicalize().ok())
-        .ok_or_else(|| bad("isolated worker requires the desktop home for its scope check"))?;
-    if home.starts_with(&profile.root) {
-        return Err(bad(
-            "isolated worker workspace must not contain the desktop home",
-        ));
-    }
+    profile.validate_isolated(path, &desktop_home()?)?;
     let policy =
         WorkspacePolicy::parse(&root_provisioned(Path::new(ISOLATED_POLICY), worker_gid)?)?;
     if policy.allowed_directories.iter().any(|dir| {
@@ -280,6 +337,7 @@ pub fn serve_isolated_web_socket(path: &Path, supervisor_uid: u32) -> io::Result
             || dir.canonicalize().ok().as_ref() != Some(dir)
             || !dir.is_dir()
             || is_secret_path(dir)
+            || (profile.filesystem_root() && is_isolated_owner_private_path(dir))
     }) {
         return Err(bad(
             "provisioned workspace policy must stay below the selected root",
@@ -496,6 +554,56 @@ mod tests {
         assert!(secure_activity_state_from_profile(&path, gid).is_err());
         fs::write(&path, "not a profile").unwrap();
         assert!(secure_activity_state_from_profile(&path, gid).is_err());
+    }
+
+    #[test]
+    fn filesystem_root_requires_a_root_provisioned_isolated_profile_and_reserved_state() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let home = base.join("desktop");
+        let reserved = home.join(".yesko-web-private");
+        let state = reserved.join("secure-state");
+        let path = base.join("profile.json");
+        for dir in [&home, &reserved, &state] {
+            private_dir(dir);
+        }
+        let mut profile = Profile {
+            root: PathBuf::from("/"),
+            state_dir: state.clone(),
+            capabilities: web_tool_ids().iter().map(|id| (*id).to_owned()).collect(),
+        };
+        // Private stdio selection does not inherit filesystem-root authority.
+        assert!(profile.validate_for(&path, secure_web_tool_ids()).is_err());
+        // The local executor may map / to the desktop UID; such a filesystem
+        // is not trusted by the production root-ownership checks.
+        if fs::symlink_metadata("/").unwrap().uid() != 0 {
+            assert!(profile.validate_isolated(&path, &home).is_err());
+            return;
+        }
+        assert!(profile.validate_isolated(&path, &home).is_ok());
+        assert!(profile.validate_activity_state(&path, Some(&home)).is_ok());
+        assert!(profile.validate_activity_state(&path, None).is_err());
+
+        let elsewhere = base.join(".yesko-web-private");
+        let similar = home.join(".yesko-web-private-copy");
+        for dir in [&elsewhere, &similar] {
+            private_dir(dir);
+            profile.state_dir = dir.clone();
+            assert!(profile.validate_isolated(&path, &home).is_err());
+        }
+        let alias = reserved.join("alias");
+        symlink(&state, &alias).unwrap();
+        profile.state_dir = alias;
+        assert!(profile.validate_isolated(&path, &home).is_err());
+        profile.state_dir = state.clone();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(profile.validate_isolated(&path, &home).is_err());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(profile
+            .validate_isolated(&state.join("profile.json"), &home)
+            .is_err());
+        profile.root = PathBuf::from("/.");
+        assert!(profile.validate_isolated(&path, &home).is_err());
     }
 
     #[test]

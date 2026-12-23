@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import pwd
 import shlex
+import stat
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -51,6 +53,7 @@ class FullSecurePlanTests(unittest.TestCase):
         profile = json.loads(files["client.yaml"])
         self.assertEqual(profile["control_plane"], {"tunnel_id": TUNNEL, "poll_channels": ["main"]})
         self.assertTrue(profile["mcp"]["stdio_send_initialized_notification"])
+        self.assertEqual(profile["mcp"]["max_concurrent_requests"], 4)
         self.assertNotIn("server_urls", profile["mcp"])
         (binding,) = profile["mcp"]["commands"]
         self.assertEqual(binding["channel"], "main")
@@ -94,6 +97,7 @@ class FullSecurePlanTests(unittest.TestCase):
             {"worker": PROFILE | {"listen": "127.0.0.1:18790"}},
             {"worker": PROFILE | {"capabilities": ["list_files", "list_files"]}},
             {"worker": PROFILE | {"root": PROFILE["state_dir"]}},
+            {"policy": POLICY | {"allowedDirectories": ["/"]}},
             {"policy": POLICY | {"allowedDirectories": ["/home/elsewhere"]}},
             {"desktop_home": "/home/desktop\n[Service]"},
         ):
@@ -108,6 +112,52 @@ class FullSecurePlanTests(unittest.TestCase):
             self.assertTrue(all(item.stat().st_mode & 0o777 == 0o600 for item in output.iterdir()))
             with self.assertRaises(FileExistsError):
                 plan.stage(str(output), self.make())
+
+    def test_explicit_filesystem_root_changes_only_reviewed_config(self):
+        home = "/home/desktop"
+        worker = PROFILE | {
+            "root": "/", "state_dir": home + "/.yesko-web-private/secure-root",
+        }
+        policy = POLICY | {"allowedDirectories": ["/", "/mnt/projects"]}
+        actual = self.make(desktop_home=home, worker=worker, policy=policy)
+        narrow = self.make(desktop_home=home)
+        self.assertEqual(json.loads(actual["profile.json"]), worker)
+        self.assertEqual(json.loads(actual["workspace-policy.json"]), policy)
+        for name in set(actual) - {"profile.json", "workspace-policy.json"}:
+            self.assertEqual(actual[name], narrow[name])
+
+    def test_root_requires_desktop_private_state_and_rejects_path_aliases(self):
+        home = "/home/desktop"
+        state = home + "/.yesko-web-private/secure-root"
+        for bad_state in (
+            home, home + "/private/state", home + "/.yesko-web-private-copy/state",
+            "/home/another/.yesko-web-private/state", home + "/../.yesko-web-private/state",
+        ):
+            with self.subTest(state=bad_state), self.assertRaises(ValueError):
+                self.make(desktop_home=home, worker=PROFILE | {"root": "/", "state_dir": bad_state})
+        for bad_root in ("//", "/.", "/tmp/..", " /", ""):
+            with self.subTest(root=bad_root), self.assertRaises(ValueError):
+                self.make(desktop_home=home, worker=PROFILE | {"root": bad_root, "state_dir": state})
+
+    def test_explicit_root_requires_immutable_root_and_owner_state(self):
+        root, state = Path("/"), Path("/home/desktop/.yesko-web-private/secure-root")
+        policy = POLICY | {"allowedDirectories": ["/"]}
+        def check(root_uid=0, root_mode=0o755, root_writable=False, state_mode=0o700, state_alias=False):
+            def metadata(path):
+                uid, mode = (root_uid, root_mode) if path == root else (1000, state_mode)
+                return SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | mode)
+            def resolve(path, *, strict=False):
+                return Path("/home/desktop/alias") if path == state and state_alias else path
+            with patch.object(Path, "is_dir", return_value=True), patch.object(Path, "stat", metadata), \
+                    patch.object(Path, "resolve", resolve), patch.object(plan.os, "access", return_value=root_writable):
+                plan.check_directories(root, state, policy, 1000)
+        check()
+        for kwargs in (
+            {"root_uid": 1000}, {"root_mode": 0o775}, {"root_writable": True},
+            {"state_mode": 0o755}, {"state_alias": True},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                check(**kwargs)
 
     def test_dedicated_account_is_not_shared_or_interactive(self):
         supervisor = pwd.struct_passwd(("yesko-tunnel", "x", 623, 623, "", "/nonexistent", "/usr/bin/nologin"))

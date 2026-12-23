@@ -166,6 +166,8 @@ pub(crate) fn build_isolated_web_registry(
     if policy.allowed_directories.is_empty()
         || policy.allowed_directories.iter().any(|dir| {
             !dir.starts_with(&cfg.root)
+                || (cfg.root == Path::new("/")
+                    && yesko_exec::workspace_policy::is_isolated_owner_private_path(dir))
                 || !dir.is_dir()
                 || dir.canonicalize().ok().as_ref() != Some(dir)
         })
@@ -212,14 +214,15 @@ fn build_web_registry_for(
             true,
         ),
     };
+    let isolated_owner_root = confined_search && root == Path::new("/");
     let mut reg =
         Registry::with_shared_gate(cfg.shared_gate.clone()).with_activity(cfg.activity.clone());
     desktop_tools::register_screenshot(&mut reg, cfg.image_worker.clone())?;
     if private.is_none() || confined_search {
-        command_tools::register(&mut reg, &root, &cfg)?;
+        command_tools::register(&mut reg, &root, &cfg, isolated_owner_root)?;
     }
     let backups = BackupStore::new(cfg.backup_dir, root.clone(), cfg.state_dir.clone());
-    file_mutations::register(&mut reg, &root, backups)?;
+    file_mutations::register(&mut reg, &root, backups, isolated_owner_root)?;
     read_capabilities::register_shared(
         &mut reg,
         root,
@@ -231,6 +234,7 @@ fn build_web_registry_for(
             .then_some(cfg.isolated_policy.as_ref())
             .flatten()
             .map(|policy| Arc::new(policy.allowed_directories.clone())),
+        isolated_owner_root,
         || Ok(()),
     )?;
     if let Some(allowed) = private {
@@ -329,6 +333,205 @@ mod tests {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"},\"capabilities\":{}}}\n",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n"
     );
+
+    fn owner_root_fixture() -> (tempfile::TempDir, ServerConfig) {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        fs::write(path.join("marker.txt"), "synthetic owner root marker").unwrap();
+        let state = path.join(".yesko-web-private");
+        let mut cfg = ServerConfig::new("/", state.join("search"));
+        cfg.backup_dir = state.join("backups");
+        cfg.job_dir = state.join("jobs");
+        cfg.isolated_policy = Some(Arc::new(WorkspacePolicy {
+            allowed_directories: vec![PathBuf::from("/")],
+            blocked_commands: vec![],
+        }));
+        (fixture, cfg)
+    }
+
+    #[test]
+    fn isolated_owner_root_directory_filters_protected_names_only_in_isolated_registry() {
+        use serde_json::json;
+        let (_fixture, cfg) = owner_root_fixture();
+        let isolated = build_isolated_web_registry(cfg.clone(), &["list_files"]).unwrap();
+        let public = build_web_registry(cfg).unwrap();
+        let list = |registry: &Registry| {
+            let response = registry
+                .invoke_tool(
+                    "list_files",
+                    json!({"path":"/"}),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap();
+            serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let named = |page: &Value, name| {
+            page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == name)
+        };
+        let own = list(&isolated);
+        let old = list(&public);
+        assert_eq!(own["path"], "/");
+        assert!(named(&own, "etc"));
+        for name in ["proc", "sys", "dev"] {
+            assert!(!named(&own, name), "{name}");
+            assert_eq!(
+                named(&old, name),
+                Path::new("/").join(name).symlink_metadata().is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_owner_root_read_surfaces_deny_protected_and_alias_paths() {
+        use crate::dispatch::ToolFailure;
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+        let (fixture, cfg) = owner_root_fixture();
+        let isolated = build_isolated_web_registry(
+            cfg,
+            &[
+                "get_file_info",
+                "list_files",
+                "read_file",
+                "read_multiple_files",
+                "search_text",
+            ],
+        )
+        .unwrap();
+        let call = |name, args| isolated.invoke_tool(name, args, Arc::new(AtomicBool::new(false)));
+        let root = fixture.path();
+        let marker = root.join("marker.txt");
+        let blocked = "/etc/yesko-secure-tunnel/yesko-synthetic-nonexisting";
+        for path in [
+            "/dev",
+            "/etc/yesko-secure-worker",
+            blocked,
+            "/run/yesko-secure-supervisor/nonexisting",
+        ] {
+            assert_eq!(
+                call("get_file_info", json!({"path":path})),
+                Err(ToolFailure::PermissionRequired),
+                "{path}"
+            );
+        }
+        assert!(call("read_file", json!({"path":marker})).is_ok());
+        let batch = call("read_multiple_files", json!({"paths":[blocked, marker]})).unwrap();
+        let data: Value =
+            serde_json::from_str(batch["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["results"][0]["error"], "Permission denied.");
+        assert_eq!(data["results"][1]["text"], "synthetic owner root marker");
+        assert_eq!(
+            call(
+                "search_text",
+                json!({"path":"/dev", "pattern":"fixture-marker"})
+            ),
+            Err(ToolFailure::PermissionRequired)
+        );
+        let ordinary = call(
+            "search_text",
+            json!({"path":root, "pattern":"synthetic owner root marker"}),
+        )
+        .unwrap();
+        assert!(ordinary.to_string().contains("marker.txt"));
+        let alias = root.join("harmless-alias");
+        symlink(root, &alias).unwrap();
+        for target in [alias.join("marker.txt"), alias.join("nonexisting")] {
+            assert_eq!(
+                call("get_file_info", json!({"path":target})),
+                Err(ToolFailure::PermissionRequired)
+            );
+        }
+        let listed = call("list_files", json!({"path":root})).unwrap();
+        assert!(!listed.to_string().contains("harmless-alias"));
+        let config = root.join(".config");
+        fs::create_dir_all(config.join("gh")).unwrap();
+        fs::write(config.join("ordinary.txt"), "synthetic ordinary data").unwrap();
+        let listed = call("list_files", json!({"path":config})).unwrap();
+        let listed: Value =
+            serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            listed["entries"],
+            json!([{"name":"ordinary.txt","kind":"file"}])
+        );
+    }
+
+    #[test]
+    fn isolated_owner_root_keeps_regular_owner_writes_and_commands() {
+        use crate::dispatch::ToolFailure;
+        use serde_json::json;
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let (fixture, cfg) = owner_root_fixture();
+        let isolated = build_isolated_web_registry(
+            cfg,
+            &["create_directory", "move_file", "run_command", "write_file"],
+        )
+        .unwrap();
+        let call = |name, args| isolated.invoke_tool(name, args, Arc::new(AtomicBool::new(false)));
+        let root = fixture.path();
+        let ordinary_dir = root.join("ordinary");
+        let changed = ordinary_dir.join("marker.txt");
+        call("create_directory", json!({"path":ordinary_dir})).unwrap();
+        call(
+            "move_file",
+            json!({"source":root.join("marker.txt"), "destination":changed}),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&changed).unwrap(),
+            "synthetic owner root marker"
+        );
+        // The backup guard requires a root-owned '/'. Some restricted CI
+        // runtimes remap that inode to a non-root owner. Verify the backed
+        // write there by also running this test in a mapped user namespace.
+        if fs::metadata("/").unwrap().uid() == 0 {
+            call(
+                "write_file",
+                json!({"path":changed,"content":"updated","overwrite":true}),
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&changed).unwrap(), "updated");
+        }
+        assert_eq!(
+            call(
+                "run_command",
+                json!({"cwd":"/dev","command":"/usr/bin/printf","args":["%s","marker"],"timeoutMs":1000})
+            ),
+            Err(ToolFailure::PermissionRequired)
+        );
+        for cwd in [Path::new("/"), root] {
+            let output = call(
+                "run_command",
+                json!({"cwd":cwd,"command":"/usr/bin/printf","args":["%s","owner command"],"timeoutMs":1000}),
+            )
+            .unwrap();
+            assert!(output.to_string().contains("owner command"));
+        }
+        let alias = root.join("fixture-link");
+        symlink(root, &alias).unwrap();
+        assert_eq!(
+            call(
+                "run_command",
+                json!({"cwd":alias,"command":"/usr/bin/printf","args":["%s","marker"],"timeoutMs":1000})
+            ),
+            Err(ToolFailure::PermissionRequired)
+        );
+        for (name, args) in [
+            ("create_directory", json!({"path":alias.join("new-dir")})),
+            (
+                "move_file",
+                json!({"source":changed, "destination":alias.join("new-file")}),
+            ),
+        ] {
+            assert_eq!(call(name, args), Err(ToolFailure::PermissionRequired));
+        }
+        assert!(!root.join("new-dir").exists());
+        assert!(!root.join("new-file").exists());
+    }
 
     #[test]
     fn isolated_registry_full_wire_parity_requires_an_explicit_pinned_policy() {

@@ -727,6 +727,10 @@ pub(crate) fn serve_until_shutdown<R: BufRead, W: Write + Send>(
 }
 
 #[cfg(test)]
+#[path = "dispatch_parallel_tests.rs"]
+mod parallel_dispatch_tests;
+
+#[cfg(test)]
 mod session_core_tests {
     use super::*;
     use crate::read_capabilities::capability;
