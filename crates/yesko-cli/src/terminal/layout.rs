@@ -852,8 +852,6 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                         metric(activity, "active"),
                         average(activity)
                     ));
-                } else if worker_active && snapshot["secureStatsConfigured"] != true {
-                    options.push("Private activity: provide --secure-state-dir to observe.".into());
                 } else {
                     options.push("Private worker activity not observed.".into());
                 }

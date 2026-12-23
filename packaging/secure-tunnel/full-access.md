@@ -174,9 +174,12 @@ actions, not a script that runs system changes automatically.
    invoke `list_files` on the harmless marker. If verified, independently
    review each requested capability and expand the owner allowlist.
    Restart only the dedicated socket worker for an intentional profile
-   change; verify the catalog again. `--secure-state-dir` in the native
-   TUI can read the full worker's bounded activity receipt, not the
-   supervisor credential or a public reachability probe.
+   change; verify the catalog again. Run `Yesko` in an interactive
+   terminal. For a verified isolated worker, it discovers the approved
+   activity directory from the root-provisioned profile and reads only
+   the worker's bounded activity receipt. `Yesko tui --secure-state-dir
+   ABSOLUTE_DIRECTORY` overrides discovery. Missing or invalid activity
+   stays unknown. This is not a public reachability probe.
 
 ## Rollback
 

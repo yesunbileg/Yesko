@@ -183,6 +183,42 @@ fn root_provisioned(path: &Path, worker_gid: u32) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_provisioned_profile(path: &Path, worker_gid: u32) -> io::Result<Profile> {
+    serde_json::from_slice(&root_provisioned(path, worker_gid)?)
+        .map_err(|_| bad("invalid provisioned Web profile"))
+}
+
+fn secure_activity_state_from_profile(path: &Path, worker_gid: u32) -> io::Result<PathBuf> {
+    let Profile {
+        root, state_dir, ..
+    } = read_provisioned_profile(path, worker_gid)?;
+    if !exact_absolute(&root)
+        || !exact_absolute(&state_dir)
+        || state_dir.starts_with(&root)
+        || root.starts_with(&state_dir)
+        || path.starts_with(&state_dir)
+    {
+        return Err(bad(
+            "secure worker state is not separate from its workspace and profile",
+        ));
+    }
+    // Descriptor-relative, no-follow check of the entire path and its
+    // owner-private leaf directory. This does not create the directory.
+    verify_private_parent(&state_dir.join("state-check"))?;
+    Ok(state_dir)
+}
+
+/// Read only the approved activity location after an owned isolated worker
+/// was observed. Never consult the tunnel API key, policy or OAuth files.
+pub fn discover_secure_activity_state() -> Option<PathBuf> {
+    // SAFETY: querying process identity has no memory effects.
+    let (real_uid, uid, gid) = unsafe { (libc::getuid(), libc::geteuid(), libc::getegid()) };
+    if uid == 0 || real_uid != uid {
+        return None;
+    }
+    secure_activity_state_from_profile(Path::new(ISOLATED_PROFILE), gid).ok()
+}
+
 /// Reject direct launches that inherit known parent credential references.
 /// Check presence only, without copying or displaying any value. The launcher
 /// must still exec with an allowlisted environment and keep the credentials
@@ -225,8 +261,7 @@ pub fn serve_isolated_web_socket(path: &Path, supervisor_uid: u32) -> io::Result
         ));
     }
     let worker_gid = unsafe { libc::getegid() };
-    let profile: Profile = serde_json::from_slice(&root_provisioned(path, worker_gid)?)
-        .map_err(|_| bad("invalid provisioned Web profile"))?;
+    let profile = read_provisioned_profile(path, worker_gid)?;
     profile.validate_for(path, web_tool_ids())?;
     let home = env::var_os("HOME")
         .map(PathBuf::from)
@@ -400,6 +435,67 @@ mod tests {
         assert!(descriptors
             .iter()
             .all(|tool| ids.contains(&tool["name"].as_str().unwrap())));
+    }
+
+    #[test]
+    fn isolated_activity_requires_provisioned_profile_and_private_state() {
+        // The positive case creates a root-owned fixture in a Linux user
+        // namespace; ordinary non-root tests confirm the same fixture is refused.
+        let fixture = tempfile::tempdir_in(".").unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let state = base.join("state");
+        let path = base.join("profile.json");
+        private_dir(&root);
+        private_dir(&state);
+        let profile = json!({
+            "root": root, "state_dir": state, "capabilities": ["list_files"]
+        });
+        let euid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        fs::write(&path, profile.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        if euid != 0 {
+            assert!(secure_activity_state_from_profile(&path, gid).is_err());
+            return;
+        }
+        assert_eq!(
+            secure_activity_state_from_profile(&path, gid).unwrap(),
+            state
+        );
+        assert!(secure_activity_state_from_profile(&path, gid ^ 1).is_err());
+        let alias = base.join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(secure_activity_state_from_profile(&alias, gid).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let nested = root.join("inside-workspace");
+        private_dir(&nested);
+        let mut disallowed = profile.clone();
+        disallowed["state_dir"] = json!(nested);
+        fs::write(&path, disallowed.to_string()).unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        symlink(&state, &alias).unwrap();
+        disallowed["state_dir"] = json!(alias);
+        fs::write(&path, disallowed.to_string()).unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        fs::write(&path, profile.to_string()).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o720)).unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path, vec![b' '; MAX_PROFILE as usize + 1]).unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
+        fs::write(&path, "not a profile").unwrap();
+        assert!(secure_activity_state_from_profile(&path, gid).is_err());
     }
 
     #[test]

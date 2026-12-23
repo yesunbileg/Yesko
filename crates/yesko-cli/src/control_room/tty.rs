@@ -14,7 +14,7 @@ use std::{
     io::{self, IsTerminal, Write},
     mem::{size_of, MaybeUninit},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -361,6 +361,34 @@ mod approval_input_tests {
     }
 
     #[test]
+    fn active_isolated_worker_uses_discovery_only_without_an_explicit_state() {
+        use super::{secure_activity_source, SecureServices};
+        use std::path::PathBuf;
+        let active = SecureServices::Isolated {
+            worker_pid: Some(101),
+        };
+        assert_eq!(
+            secure_activity_source(active, None, || Some(PathBuf::from("/owner/state"))),
+            Some((101, PathBuf::from("/owner/state")))
+        );
+        assert_eq!(
+            secure_activity_source(active, Some(Path::new("/explicit")), || panic!("override")),
+            Some((101, PathBuf::from("/explicit")))
+        );
+        assert_eq!(secure_activity_source(active, None, || None), None);
+        for service in [
+            SecureServices::Unverified,
+            SecureServices::Canary,
+            SecureServices::Isolated { worker_pid: None },
+        ] {
+            assert_eq!(
+                secure_activity_source(service, None, || panic!("not an active isolated worker")),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn secure_activity_is_numeric_current_worker_data_only() {
         use super::{SecureObservation, SecureServices, SECURE_SNAPSHOT_TTL};
         use std::time::{Duration, Instant};
@@ -452,6 +480,21 @@ struct SecureObservation {
     activity: Option<(Value, Instant)>,
 }
 
+fn secure_activity_source(
+    services: SecureServices,
+    explicit: Option<&Path>,
+    discover: impl FnOnce() -> Option<PathBuf>,
+) -> Option<(u32, PathBuf)> {
+    let SecureServices::Isolated {
+        worker_pid: Some(pid),
+    } = services
+    else {
+        return None;
+    };
+    let state = explicit.map(Path::to_path_buf).or_else(discover)?;
+    Some((pid, state))
+}
+
 fn secure_activity_fields(input: &Value) -> Option<Value> {
     let mut fields = serde_json::Map::new();
     for key in [
@@ -526,7 +569,6 @@ impl<'a> App<'a> {
                 "workspace": root.to_string_lossy(),
                 "tunnelStatus": "unmanaged",
                 "secureTunnelServiceActive": false,
-                "secureStatsConfigured": secure_state.is_some(),
                 "daemonStatus": "unmanaged",
                 "canRestartEngine": false,
                 "canStopTunnel": false,
@@ -870,17 +912,16 @@ impl<'a> App<'a> {
         let secure_state = self.secure_state.map(Path::to_path_buf);
         std::thread::spawn(move || {
             let services = lifecycle::observe_secure_services();
-            let activity = match (services, secure_state.as_deref()) {
-                (
-                    SecureServices::Isolated {
-                        worker_pid: Some(pid),
-                    },
-                    Some(state),
-                ) => yesko_mcp::daemon::secure_activity_snapshot(state, pid)
+            let activity = secure_activity_source(
+                services,
+                secure_state.as_deref(),
+                yesko_mcp::daemon::discover_secure_activity_state,
+            )
+            .and_then(|(pid, state)| {
+                yesko_mcp::daemon::secure_activity_snapshot(&state, pid)
                     .ok()
-                    .map(|value| (value, Instant::now())),
-                _ => None,
-            };
+                    .map(|value| (value, Instant::now()))
+            });
             let probe = lifecycle::probe_managed().map(|daemon| {
                 let activity = yesko_mcp::daemon::default_socket()
                     .and_then(|socket| yesko_mcp::daemon::activity_snapshot(&socket, daemon.pid))

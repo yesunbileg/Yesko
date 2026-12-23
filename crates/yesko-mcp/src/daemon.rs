@@ -3,7 +3,9 @@
 //! load a registry, start a backend, or interpret the MCP request stream.
 mod local_call;
 mod local_context;
-pub use crate::private_web_stdio::{serve_isolated_web_socket, serve_private_web_stdio};
+pub use crate::private_web_stdio::{
+    discover_secure_activity_state, serve_isolated_web_socket, serve_private_web_stdio,
+};
 pub use crate::secure_activity::secure_activity_snapshot;
 pub use local_call::{call_local, probe_local};
 
