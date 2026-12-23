@@ -28,6 +28,9 @@ pub fn is_isolated_owner_private_path(path: &Path) -> bool {
         "/etc/systemd/system/yesko-secure-tunnel.service",
         "/etc/systemd/system/yesko-secure-tunnel.socket",
         "/etc/systemd/system/yesko-secure-worker.service",
+        "/etc/systemd/user/yesko-secure-tunnel.socket",
+        "/etc/systemd/user/yesko-secure-worker.service",
+        "/etc/tmpfiles.d/yesko-secure-tunnel.conf",
         "/usr/local/libexec/yesko-secure-tunnel",
         "/run/yesko-secure-tunnel",
         "/run/yesko-secure-supervisor",
@@ -167,6 +170,37 @@ mod tests {
             "/etc/yesko-secure-tunnel-notes",
             "/run/yesko-secure-tunnelized",
             "/devlog",
+        ] {
+            assert!(
+                !is_isolated_owner_private_path(Path::new(ordinary)),
+                "{ordinary}"
+            );
+        }
+    }
+
+    #[test]
+    fn migrated_user_service_and_bootstrap_paths_stay_private_without_hiding_neighbors() {
+        for blocked in [
+            "/etc/systemd/user/yesko-secure-tunnel.socket",
+            "/etc/systemd/user/yesko-secure-worker.service",
+            "/etc/tmpfiles.d/yesko-secure-tunnel.conf",
+            "/etc/yesko-secure-worker/transport.json",
+            "/run/yesko-secure-tunnel/owner/mcp.sock",
+            "/etc/systemd/system/yesko-secure-tunnel.socket",
+            "/etc/systemd/system/yesko-secure-worker.service",
+            "/etc/systemd/system/yesko-secure-tunnel.service",
+        ] {
+            assert!(
+                is_isolated_owner_private_path(Path::new(blocked)),
+                "{blocked}"
+            );
+        }
+        for ordinary in [
+            "/etc/systemd/user/ordinary.service",
+            "/etc/tmpfiles.d/ordinary.conf",
+            "/etc/systemd/user/yesko-secure-tunnel.socket-notes",
+            "/etc/systemd/user/yesko-secure-worker.service-notes",
+            "/etc/tmpfiles.d/yesko-secure-tunnel.conf-notes",
         ] {
             assert!(
                 !is_isolated_owner_private_path(Path::new(ordinary)),

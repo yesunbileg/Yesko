@@ -2,10 +2,11 @@
 """Check the full Secure Tunnel transport using an already-isolated Linux fixture.
 
 This driver does not provision accounts, enable services, use OpenAI, or take
-credentials. Run only on a disposable offline fixture with a pre-created owner
-worker and two non-root client UIDs. The two clients must share the test socket
-group; only the configured supervisor UID is admitted by the worker. Never
-point this at an operator's active plugin or a real workspace.
+credentials. Run only on a disposable offline fixture with the isolated owner
+user-manager worker and synthetic clients. The wrong-peer probe shares the test
+socket group; the owner-deny probe uses the actual fixture owner identity.
+Only the configured supervisor UID/GID is admitted. Never point this at an
+operator's active plugin or a real workspace.
 """
 
 import argparse
@@ -20,10 +21,9 @@ import subprocess
 import sys
 import time
 
-from full_preflight import validate_proc_identity
+from full_preflight import SOCKET, exact_socket, owner_cgroup, read_transport, validate_proc_identity
 
 
-SOCKET = Path("/run/yesko-secure-tunnel/mcp.sock")
 MARKER = "yesko-native-canary.txt"
 MARKER_TEXT = "yesko-full-native-fixture-v1"
 COMMAND_TEXT = "yesko-native-printf-ok"
@@ -63,18 +63,6 @@ def tools_call(id_, name, arguments):
     return rpc(id_, "tools/call", {"name": name, "arguments": arguments})
 
 
-def exact_socket(supervisor_gid):
-    info = SOCKET.lstat()
-    require(
-        SOCKET.resolve(strict=True) == SOCKET
-        and stat.S_ISSOCK(info.st_mode)
-        and info.st_uid == 0
-        and info.st_gid == supervisor_gid
-        and stat.S_IMODE(info.st_mode) == 0o660,
-        "the expected root-owned 0660 fixture socket is absent",
-    )
-
-
 def check_binary(binary):
     path = Path(binary)
     require(
@@ -91,9 +79,9 @@ def check_binary(binary):
 
 
 @contextmanager
-def through_shim(binary, supervisor_gid):
+def through_shim(binary):
     proc = subprocess.Popen(
-        [str(binary), "web", "secure-shim", "--supervisor-gid", str(supervisor_gid)],
+        [str(binary), "web", "secure-shim"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -154,7 +142,7 @@ def payload(frame):
 def check_allowed(args):
     require(os.geteuid() == args.supervisor_uid, "run the allow probe as the fixture supervisor")
     binary = check_binary(args.yesko)
-    with through_shim(binary, args.supervisor_gid) as call:
+    with through_shim(binary) as call:
         tools = call(rpc(2, "tools/list", {})).get("result", {}).get("tools", [])
         require(
             len(tools) == 24
@@ -177,7 +165,7 @@ def check_allowed(args):
     print("PASS: configured supervisor, 24 schemas, isolated marker list/read")
     if args.program_tools:
         print("PASS: fixed workspace printf and OS denial of supervisor-only placeholder")
-        print("PASS: ordinary owner command identity, bounded timeout and explicit job stop")
+        print("PASS: ordinary owner command identity, owner-manager cgroup, bounded timeout and explicit job stop")
     else:
         print("NOT RUN: isolated program and supervisor-only placeholder boundary")
     print("NOT RUN: graphical authorization or elevated commands")
@@ -235,7 +223,15 @@ def check_owner_commands(call, desktop_uid, desktop_gid):
             and not proof.get("truncated"), "ordinary owner metadata probe failed")
     validate_proc_identity(output.splitlines(), desktop_uid, desktop_gid, role="owner")
 
-    timer = payload(call(tools_call(8, "run_command", {
+    context = payload(call(tools_call(8, "run_command", {
+        "command": "/usr/bin/cat", "args": ["/proc/self/cgroup"], "cwd": ".", "timeoutMs": 3000,
+    })))
+    membership = context.get("stdout")
+    require(context.get("code") == 0 and isinstance(membership, str) and len(membership) <= 2048
+            and not context.get("truncated"), "ordinary child cgroup probe failed")
+    owner_cgroup(membership.splitlines(), desktop_uid)
+
+    timer = payload(call(tools_call(9, "run_command", {
         "command": "/usr/bin/sleep", "args": ["15"], "cwd": ".", "timeoutMs": 1000,
     })))
     # TimeoutPending also sets timedOut, but yields truncated output and no
@@ -250,14 +246,14 @@ def check_owner_commands(call, desktop_uid, desktop_gid):
     # A separate short-lived inert job proves that stop is functional on
     # ordinary user processes. Stop only the exact returned job ID, never
     # an existing session; there is no privileged process or real data.
-    job = payload(call(tools_call(9, "run_long_command", {
+    job = payload(call(tools_call(10, "run_long_command", {
         "command": "/usr/bin/sleep", "args": ["15"], "cwd": ".",
     })))
     job_id = job.get("id")
     require(isinstance(job_id, str) and job_id.startswith("yesko-p-")
             and 8 < len(job_id) <= 128 and job.get("running") is True,
             "fixture background sleep did not return a running job")
-    stopped = payload(call(tools_call(10, "process_stop", {"id": job_id})))
+    stopped = payload(call(tools_call(11, "process_stop", {"id": job_id})))
     require(stopped.get("id") == job_id and stopped.get("stopped") is True
             and stopped.get("running") is False and stopped.get("cleanupPending") is False,
             "fixture background job stop was not confirmed")
@@ -273,6 +269,7 @@ def check_denied(args):
         try:
             client.connect(str(SOCKET))
         except PermissionError:
+            require(args.role != "owner-deny", "owner probe must reach the kernel peer check")
             print("PASS: DAC denial; NOT PROVEN: peer UID check (fixture group could not connect)")
             return 77
         try:
@@ -281,13 +278,13 @@ def check_denied(args):
         except (BrokenPipeError, ConnectionResetError):
             reply = b""
         require(not reply, "worker should close before sending any MCP reply to this UID")
-    print("PASS: socket group allowed connect, distinct peer UID was denied before MCP")
+    print("PASS: direct socket connection received no MCP reply from the worker")
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("role", choices=("allow", "deny"))
+    parser.add_argument("role", choices=("allow", "deny", "owner-deny"))
     parser.add_argument("--fixture-only", action="store_true", required=True)
     parser.add_argument("--supervisor-uid", type=int, required=True)
     parser.add_argument("--supervisor-gid", type=int, required=True)
@@ -298,18 +295,25 @@ def main():
     parser.add_argument("--synthetic-boundary", help="empty 0600 synthetic placeholder, never a key")
     args = parser.parse_args()
     try:
+        transport = read_transport()
+        uid, gid = os.geteuid(), os.getegid()
         require(
-            os.geteuid() != 0 and os.getegid() == args.supervisor_gid
-            and 0 < args.supervisor_uid < 2**32 - 1 and 0 < args.supervisor_gid < 2**32 - 1,
-            "use existing non-root test identities with the dedicated primary socket group",
+            uid != 0 and gid != 0 and os.getuid() == uid and os.getgid() == gid
+            and args.supervisor_uid == transport["supervisor_uid"]
+            and args.supervisor_gid == transport["supervisor_gid"]
+            and ((args.role == "owner-deny" and uid == transport["owner_uid"] and gid == transport["owner_gid"])
+                 or (args.role == "allow" and uid == args.supervisor_uid and gid == args.supervisor_gid)
+                 or (args.role == "deny" and uid not in (transport["owner_uid"], args.supervisor_uid)
+                     and gid == args.supervisor_gid)),
+            "use the exact pinned non-root fixture identity for this role",
         )
         require(
-            "NoNewPrivs:\t1" in Path("/proc/self/status").read_text().splitlines(),
+            args.role == "owner-deny" or "NoNewPrivs:\t1" in Path("/proc/self/status").read_text().splitlines(),
             "launch the fixture probe with no_new_privs",
         )
         require(
             args.role == "allow" and bool(args.yesko)
-            or args.role == "deny" and not args.yesko and not args.program_tools,
+            or args.role != "allow" and not args.yesko and not args.program_tools,
             "the allow probe needs the packaged binary; the deny probe takes no program",
         )
         require(
@@ -317,14 +321,16 @@ def main():
             "explicit program check needs an empty synthetic boundary placeholder",
         )
         require(
-            (args.program_tools and args.desktop_uid is not None and args.desktop_gid is not None
-             and 0 < args.desktop_uid < 2**32 - 1 and 0 < args.desktop_gid < 2**32 - 1
-             and args.desktop_uid != args.supervisor_uid and args.desktop_gid != args.supervisor_gid)
+            (args.program_tools and args.desktop_uid == transport["owner_uid"]
+             and args.desktop_gid == transport["owner_gid"])
             or (not args.program_tools and args.desktop_uid is None and args.desktop_gid is None),
             "program check needs the distinct non-root desktop fixture UID and GID",
         )
-        exact_socket(args.supervisor_gid)
-        return check_allowed(args) if args.role == "allow" else check_denied(args)
+        before = exact_socket(transport["owner_uid"], args.supervisor_gid)
+        result = check_allowed(args) if args.role == "allow" else check_denied(args)
+        require(exact_socket(transport["owner_uid"], args.supervisor_gid) == before,
+                "fixture listener changed during the probe")
+        return result
     except CheckError as error:
         print(f"FAIL: {error}", file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):

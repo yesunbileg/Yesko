@@ -1,28 +1,31 @@
-//! A root-provisioned Unix socket splits the credential-holding tunnel
+//! A root-pinned, owner-managed Unix socket splits the credential-holding tunnel
 //! supervisor from the desktop owner's Web tools. The supervisor shim relays
 //! bytes only. The owner worker accepts only the dedicated supervisor UID/GID
 //! and never opens a TCP listener or consumes tunnel credentials.
 use crate::compact::connect;
+use serde::Deserialize;
 use std::{
     env,
-    fs::{self, Metadata},
+    fs::{self, Metadata, OpenOptions},
     io::{self, Read, Write},
     mem::size_of,
     net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::{
-            fs::{FileTypeExt, MetadataExt},
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
             net::{UnixListener, UnixStream},
         },
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{mpsc, Arc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-pub const SOCKET_PATH: &str = "/run/yesko-secure-tunnel/mcp.sock";
+pub const SOCKET_PATH: &str = "/run/yesko-secure-tunnel/owner/mcp.sock";
+const TRANSPORT_PATH: &str = "/etc/yesko-secure-worker/transport.json";
+const TRANSPORT_MAX_BYTES: u64 = 4096;
 const ACTIVATION_FD: RawFd = 3;
 const ACTIVATION_NAME: &str = "yesko-secure-mcp";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -41,18 +44,133 @@ fn activation_error() -> io::Error {
     )
 }
 
-fn uid() -> u32 {
-    // SAFETY: no pointers or side effects.
-    unsafe { libc::geteuid() }
-}
-
-fn gid() -> u32 {
-    // SAFETY: no pointers or side effects.
-    unsafe { libc::getegid() }
-}
-
 fn valid_service_id(id: u32) -> bool {
     id != 0 && id != u32::MAX
+}
+
+fn exact_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.components().any(|part| part == Component::ParentDir)
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+fn root_directory(path: &Path) -> io::Result<Metadata> {
+    if !exact_absolute(path) {
+        return Err(denied());
+    }
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for parent in ancestors.into_iter().rev() {
+        let info = fs::symlink_metadata(parent)?;
+        if !info.is_dir() || info.uid() != 0 || info.mode() & 0o022 != 0 {
+            return Err(denied());
+        }
+    }
+    // Only root can replace these verified directory components.
+    fs::symlink_metadata(path)
+}
+
+fn exact_owner_mode(actual: (u32, u32, u32), expected: (u32, u32, u32)) -> bool {
+    (actual.0, actual.1, actual.2 & 0o7777) == expected
+}
+
+fn owner_mode(info: &Metadata, expected: (u32, u32, u32)) -> bool {
+    exact_owner_mode((info.uid(), info.gid(), info.mode()), expected)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportIdentity {
+    version: u32,
+    owner_uid: u32,
+    pub(crate) owner_gid: u32,
+    supervisor_uid: u32,
+    supervisor_gid: u32,
+}
+
+impl TransportIdentity {
+    pub fn owner_uid(&self) -> u32 {
+        self.owner_uid
+    }
+    pub fn owner_gid(&self) -> u32 {
+        self.owner_gid
+    }
+    pub fn supervisor_uid(&self) -> u32 {
+        self.supervisor_uid
+    }
+    pub fn supervisor_gid(&self) -> u32 {
+        self.supervisor_gid
+    }
+
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Secure Tunnel transport identity",
+            )
+        };
+        if bytes.len() as u64 > TRANSPORT_MAX_BYTES {
+            return Err(invalid());
+        }
+        let identity: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if identity.version != 1
+            || ![
+                identity.owner_uid,
+                identity.owner_gid,
+                identity.supervisor_uid,
+                identity.supervisor_gid,
+            ]
+            .into_iter()
+            .all(valid_service_id)
+            || identity.owner_uid == identity.supervisor_uid
+            || identity.owner_gid == identity.supervisor_gid
+        {
+            return Err(invalid());
+        }
+        Ok(identity)
+    }
+
+    fn read_from(path: &Path) -> io::Result<Self> {
+        if !exact_absolute(path) || path.file_name().is_none() {
+            return Err(denied());
+        }
+        root_directory(path.parent().ok_or_else(denied)?)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let info = file.metadata()?;
+        if !info.is_file()
+            || !owner_mode(&info, (0, 0, 0o644))
+            || info.nlink() != 1
+            || info.len() > TRANSPORT_MAX_BYTES
+        {
+            return Err(denied());
+        }
+        let mut bytes = Vec::new();
+        file.take(TRANSPORT_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        Self::parse(&bytes)
+    }
+
+    pub(crate) fn read() -> io::Result<Self> {
+        Self::read_from(Path::new(TRANSPORT_PATH))
+    }
+
+    pub(crate) fn verify_owner(self) -> io::Result<()> {
+        admit_identity(
+            EndpointRole::OwnerWorker,
+            self,
+            ProcessIdentity::current(),
+            inherited_no_new_privileges,
+        )
+    }
+}
+
+/// Root-pinned, identity-only configuration for the verified desktop owner.
+/// The path is fixed; this never opens a key, profile, or workspace.
+pub fn load_transport_identity() -> io::Result<TransportIdentity> {
+    let identity = TransportIdentity::read()?;
+    identity.verify_owner()?;
+    Ok(identity)
 }
 
 fn inherited_no_new_privileges() -> libc::c_int {
@@ -80,32 +198,54 @@ fn require_no_new_privileges(value: libc::c_int) -> io::Result<()> {
 }
 
 #[derive(Clone, Copy)]
-enum EndpointIdentity {
-    OwnerWorker { supervisor_uid: u32 },
-    SupervisorShim { supervisor_gid: u32 },
+enum EndpointRole {
+    OwnerWorker,
+    SupervisorShim,
+}
+
+#[derive(Clone, Copy)]
+struct ProcessIdentity {
+    uid: u32,
+    euid: u32,
+    gid: u32,
+    egid: u32,
+}
+
+impl ProcessIdentity {
+    fn current() -> Self {
+        // SAFETY: these identity queries have no memory effects.
+        unsafe {
+            Self {
+                uid: libc::getuid(),
+                euid: libc::geteuid(),
+                gid: libc::getgid(),
+                egid: libc::getegid(),
+            }
+        }
+    }
+
+    fn matches(self, uid: u32, gid: u32) -> bool {
+        self.uid == uid && self.euid == uid && self.gid == gid && self.egid == gid
+    }
 }
 
 fn admit_identity(
-    role: EndpointIdentity,
-    owner_uid: u32,
-    owner_gid: u32,
+    role: EndpointRole,
+    transport: TransportIdentity,
+    process: ProcessIdentity,
     probe: impl FnOnce() -> libc::c_int,
 ) -> io::Result<()> {
     let valid = match role {
-        EndpointIdentity::OwnerWorker { supervisor_uid } => {
+        EndpointRole::OwnerWorker => {
             // The verified desktop-account worker inherits ordinary OS
             // command authority. Never inspect, set or clear its NNP bit.
             // Privilege transitions remain governed by the OS; this
             // worker neither authorizes them nor guarantees a prompt.
-            valid_service_id(owner_uid)
-                && valid_service_id(supervisor_uid)
-                && owner_uid != supervisor_uid
+            process.matches(transport.owner_uid, transport.owner_gid)
         }
-        EndpointIdentity::SupervisorShim { supervisor_gid } => {
+        EndpointRole::SupervisorShim => {
             require_no_new_privileges(probe())?;
-            valid_service_id(owner_uid)
-                && valid_service_id(supervisor_gid)
-                && owner_gid == supervisor_gid
+            process.matches(transport.supervisor_uid, transport.supervisor_gid)
         }
     };
     valid.then_some(()).ok_or_else(denied)
@@ -137,41 +277,49 @@ pub fn check_scrubbed_environment() -> io::Result<()> {
     Ok(())
 }
 
-fn socket_metadata(path: &Path) -> io::Result<Metadata> {
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path.components().any(|c| c == Component::ParentDir)
-        || path
-            .components()
-            .collect::<std::path::PathBuf>()
-            .as_os_str()
-            != path.as_os_str()
-    {
+#[derive(PartialEq, Eq)]
+struct SocketIdentity {
+    parent: (u64, u64),
+    directory: (u64, u64),
+    node: (u64, u64),
+}
+
+fn inode(info: &Metadata) -> (u64, u64) {
+    (info.dev(), info.ino())
+}
+
+fn socket_metadata(path: &Path, transport: TransportIdentity) -> io::Result<SocketIdentity> {
+    if path != Path::new(SOCKET_PATH) || !exact_absolute(path) {
         return Err(denied());
     }
-    // Walk top-down; the only entity able to replace a checked component is
-    // root, which provisions and owns this trust boundary. Never follow
-    // symbolic links, even if they are themselves root-owned.
-    let parents: Vec<_> = path.ancestors().skip(1).collect();
-    for parent in parents.into_iter().rev() {
-        let info = fs::symlink_metadata(parent)?;
-        if !info.is_dir() || info.uid() != 0 || info.mode() & 0o022 != 0 {
-            return Err(denied());
-        }
+    let directory = path.parent().ok_or_else(denied)?;
+    let parent = root_directory(directory.parent().ok_or_else(denied)?)?;
+    let dir = fs::symlink_metadata(directory)?;
+    // Only this exact root-provisioned directory is delegated to the owner.
+    // The dedicated group can traverse it, but cannot list/replace entries.
+    if !owner_mode(&parent, (0, 0, 0o755))
+        || !dir.is_dir()
+        || !owner_mode(
+            &dir,
+            (transport.owner_uid, transport.supervisor_gid, 0o2710),
+        )
+    {
+        return Err(denied());
     }
     let info = fs::symlink_metadata(path)?;
     if !info.file_type().is_socket()
-        || info.uid() != 0
-        || info.mode() & 0o7777 != 0o660
-        || !valid_service_id(info.gid())
+        || !owner_mode(
+            &info,
+            (transport.owner_uid, transport.supervisor_gid, 0o660),
+        )
     {
         return Err(denied());
     }
-    Ok(info)
-}
-
-fn same_socket(before: &Metadata, after: &Metadata) -> bool {
-    before.dev() == after.dev() && before.ino() == after.ino() && before.gid() == after.gid()
+    Ok(SocketIdentity {
+        parent: inode(&parent),
+        directory: inode(&dir),
+        node: inode(&info),
+    })
 }
 
 fn systemd_activation(pid: u32, listen_pid: &str, fds: &str, name: &str) -> bool {
@@ -207,7 +355,7 @@ fn listening_stream(fd: RawFd) -> io::Result<bool> {
         && option(fd, libc::SO_ACCEPTCONN)? == 1)
 }
 
-fn activation_listener(path: &Path) -> io::Result<UnixListener> {
+fn activation_listener(path: &Path, owner_uid: u32) -> io::Result<UnixListener> {
     if !systemd_activation(
         std::process::id(),
         &env::var("LISTEN_PID").unwrap_or_default(),
@@ -219,10 +367,10 @@ fn activation_listener(path: &Path) -> io::Result<UnixListener> {
     }
 
     let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat initializes info on success. The systemd manager, not the
-    // owner worker, must have created this listening socket descriptor.
+    // SAFETY: fstat initializes info on success. The user manager owns
+    // this listening descriptor; its sockfs GID is not the socket node GID.
     if unsafe { libc::fstat(ACTIVATION_FD, info.as_mut_ptr()) } != 0
-        || unsafe { info.assume_init() }.st_uid != 0
+        || unsafe { info.assume_init() }.st_uid != owner_uid
     {
         return Err(activation_error());
     }
@@ -288,27 +436,19 @@ fn supervisor_peer(stream: &UnixStream, expected_uid: u32, expected_gid: u32) ->
 /// Serve authenticated supervisor connections without binding a new socket.
 /// Dispatch receives only admitted streams, so it cannot construct a grant or
 /// read a client byte before the kernel peer check. One live session max.
-pub fn serve_owner_socket(
-    expected_supervisor_uid: u32,
+pub(crate) fn serve_owner_socket(
+    transport: TransportIdentity,
     dispatch: impl Fn(UnixStream) -> io::Result<()> + Send + Sync + 'static,
 ) -> io::Result<()> {
     check_scrubbed_environment()?;
-    admit_identity(
-        EndpointIdentity::OwnerWorker {
-            supervisor_uid: expected_supervisor_uid,
-        },
-        uid(),
-        gid(),
-        inherited_no_new_privileges,
-    )?;
+    transport.verify_owner()?;
     let path = Path::new(SOCKET_PATH);
-    let metadata = socket_metadata(path)?;
-    let listener = activation_listener(path)?;
-    if !same_socket(&metadata, &socket_metadata(path)?) {
+    let metadata = socket_metadata(path, transport)?;
+    let listener = activation_listener(path, transport.owner_uid)?;
+    if metadata != socket_metadata(path, transport)? {
         return Err(denied());
     }
 
-    let supervisor_gid = metadata.gid();
     let dispatch = Arc::new(dispatch);
     let mut active: Option<JoinHandle<()>> = None;
     loop {
@@ -321,7 +461,7 @@ pub fn serve_owner_socket(
             let _ = active.take().expect("finished session").join();
         }
         if active.is_some()
-            || supervisor_peer(&stream, expected_supervisor_uid, supervisor_gid).is_err()
+            || supervisor_peer(&stream, transport.supervisor_uid, transport.supervisor_gid).is_err()
         {
             // Drop refused streams without sending a byte or building tools.
             continue;
@@ -382,26 +522,24 @@ fn relay_stdio(socket: UnixStream) -> io::Result<()> {
     })?
 }
 
-/// Supervisor-side stdio relay only. No config, workspace, registry or
-/// caller-selectable peer. Verify the root creator of the socket via the
+/// Supervisor-side stdio relay only. No workspace, registry or
+/// caller-selectable peer. Verify the approved owner identity via the
 /// kernel before processing stdin or writing anything to stdout.
-pub fn shim_stdio(expected_supervisor_gid: u32) -> io::Result<()> {
+pub fn shim_stdio() -> io::Result<()> {
     check_scrubbed_environment()?;
+    let transport = TransportIdentity::read()?;
     admit_identity(
-        EndpointIdentity::SupervisorShim {
-            supervisor_gid: expected_supervisor_gid,
-        },
-        uid(),
-        gid(),
+        EndpointRole::SupervisorShim,
+        transport,
+        ProcessIdentity::current(),
         inherited_no_new_privileges,
     )?;
     let path = Path::new(SOCKET_PATH);
-    let metadata = socket_metadata(path)?;
-    if metadata.gid() != expected_supervisor_gid {
-        return Err(denied());
-    }
+    let metadata = socket_metadata(path, transport)?;
     let stream = connect(path, Instant::now() + CONNECT_TIMEOUT)?;
-    if peer_credentials(&stream)?.uid != 0 || !same_socket(&metadata, &socket_metadata(path)?) {
+    if supervisor_peer(&stream, transport.owner_uid, transport.owner_gid).is_err()
+        || metadata != socket_metadata(path, transport)?
+    {
         return Err(denied());
     }
     relay_stdio(stream)
@@ -411,54 +549,148 @@ pub fn shim_stdio(expected_supervisor_gid: u32) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const REVIEWED: &[u8] = br#"{"version":1,"owner_uid":1000,"owner_gid":1000,"supervisor_uid":623,"supervisor_gid":623}"#;
+
+    fn pin() -> TransportIdentity {
+        TransportIdentity::parse(REVIEWED).unwrap()
+    }
+
+    fn process(uid: u32, gid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            uid,
+            euid: uid,
+            gid,
+            egid: gid,
+        }
+    }
+
+    #[test]
+    fn owner_session_contract_has_only_the_fixed_delegated_socket() {
+        assert_eq!(SOCKET_PATH, "/run/yesko-secure-tunnel/owner/mcp.sock");
+        assert_eq!(TRANSPORT_PATH, "/etc/yesko-secure-worker/transport.json");
+        assert!(socket_metadata(Path::new("/run/yesko-secure-tunnel/mcp.sock"), pin()).is_err());
+        assert!(socket_metadata(
+            Path::new("/run/yesko-secure-tunnel/owner/./mcp.sock"),
+            pin()
+        )
+        .is_err());
+    }
+
     #[test]
     fn only_supervisor_shim_depends_on_inherited_no_new_privileges() {
-        let worker = EndpointIdentity::OwnerWorker {
-            supervisor_uid: 623,
-        };
-        let shim = EndpointIdentity::SupervisorShim {
-            supervisor_gid: 623,
-        };
+        let worker = EndpointRole::OwnerWorker;
+        let shim = EndpointRole::SupervisorShim;
         // Pure synthetic identities: no privilege bit, process, or service
         // is changed. Normal owner execution must not depend on this bit.
-        assert!(admit_identity(worker, 1000, 1000, || 0).is_ok());
-        assert!(admit_identity(worker, 1000, 1000, || 1).is_ok());
-        assert!(admit_identity(worker, 1000, 1000, || panic!(
-            "owner admission does not inspect this bit"
-        ))
-        .is_ok());
-        assert!(admit_identity(shim, 623, 623, || 1).is_ok());
-        assert!(admit_identity(shim, 623, 623, || 0).is_err());
-        assert!(admit_identity(shim, 623, 623, || -1).is_err());
+        assert!(admit_identity(worker, pin(), process(1000, 1000), || 0).is_ok());
+        assert!(admit_identity(worker, pin(), process(1000, 1000), || 1).is_ok());
+        assert!(
+            admit_identity(worker, pin(), process(1000, 1000), || panic!(
+                "owner admission does not inspect this bit"
+            ))
+            .is_ok()
+        );
+        assert!(admit_identity(shim, pin(), process(623, 623), || 1).is_ok());
+        assert!(admit_identity(shim, pin(), process(623, 623), || 0).is_err());
+        assert!(admit_identity(shim, pin(), process(623, 623), || -1).is_err());
     }
 
     #[test]
     fn endpoint_roles_reject_invalid_or_conflicting_os_identities() {
-        let worker = EndpointIdentity::OwnerWorker {
-            supervisor_uid: 623,
-        };
-        for (user, group) in [(0, 1000), (u32::MAX, 1000), (623, 623)] {
+        for (role, uid, gid, opposite) in [
+            (EndpointRole::OwnerWorker, 1000, 1000, 623),
+            (EndpointRole::SupervisorShim, 623, 623, 1000),
+        ] {
+            let exact = process(uid, gid);
+            assert!(admit_identity(role, pin(), exact, || 1).is_ok());
+            for mismatch in [
+                process(0, gid),
+                process(uid, 0),
+                process(u32::MAX, gid),
+                process(opposite, opposite),
+                ProcessIdentity {
+                    euid: opposite,
+                    ..exact
+                },
+                ProcessIdentity {
+                    uid: opposite,
+                    ..exact
+                },
+                ProcessIdentity {
+                    egid: opposite,
+                    ..exact
+                },
+                ProcessIdentity {
+                    gid: opposite,
+                    ..exact
+                },
+            ] {
+                assert!(admit_identity(role, pin(), mismatch, || 1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn root_pin_requires_bounded_exact_distinct_role_identities() {
+        use serde_json::{json, Value};
+        let good: Value = serde_json::from_slice(REVIEWED).unwrap();
+        for (field, value) in [
+            ("version", json!(2)),
+            ("owner_uid", json!(0)),
+            ("owner_gid", json!(u32::MAX)),
+            ("supervisor_uid", json!(1000)),
+            ("supervisor_gid", json!(1000)),
+            ("supervisor_uid", json!(0)),
+            ("supervisor_gid", json!(-1)),
+            ("owner_uid", json!("1000")),
+            ("key", json!("never-authorized")),
+            ("socket_path", json!("/tmp/untrusted")),
+        ] {
+            let mut candidate = good.clone();
+            candidate[field] = value;
             assert!(
-                admit_identity(worker, user, group, || panic!("owner must not inspect NNP"))
-                    .is_err()
+                TransportIdentity::parse(&serde_json::to_vec(&candidate).unwrap()).is_err(),
+                "{field}"
             );
         }
-        for supervisor in [0, u32::MAX, 1000] {
-            assert!(admit_identity(
-                EndpointIdentity::OwnerWorker {
-                    supervisor_uid: supervisor
-                },
-                1000,
-                1000,
-                || panic!("owner must not inspect NNP"),
-            )
-            .is_err());
+        let mut omitted = good.clone();
+        omitted.as_object_mut().unwrap().remove("owner_gid");
+        assert!(TransportIdentity::parse(&serde_json::to_vec(&omitted).unwrap()).is_err());
+        let mut duplicate = REVIEWED.to_vec();
+        duplicate.pop();
+        duplicate.extend_from_slice(br#", "owner_uid":1000}"#);
+        assert!(TransportIdentity::parse(&duplicate).is_err());
+        let mut oversized = REVIEWED.to_vec();
+        oversized.resize(TRANSPORT_MAX_BYTES as usize + 1, b' ');
+        assert!(TransportIdentity::parse(&oversized).is_err());
+    }
+
+    #[test]
+    fn transport_metadata_matches_only_the_reviewed_owner_and_modes() {
+        for expected in [
+            (0, 0, 0o644),
+            (0, 0, 0o755),
+            (1000, 623, 0o2710),
+            (1000, 623, 0o660),
+        ] {
+            assert!(exact_owner_mode(expected, expected));
+            assert!(!exact_owner_mode(
+                (expected.0 ^ 1, expected.1, expected.2),
+                expected
+            ));
+            assert!(!exact_owner_mode(
+                (expected.0, expected.1 ^ 1, expected.2),
+                expected
+            ));
+            assert!(!exact_owner_mode(
+                (expected.0, expected.1, expected.2 ^ 0o010),
+                expected
+            ));
+            assert!(!exact_owner_mode(
+                (expected.0, expected.1, expected.2 ^ 0o2000),
+                expected
+            ));
         }
-        let shim = EndpointIdentity::SupervisorShim {
-            supervisor_gid: 623,
-        };
-        assert!(admit_identity(shim, 0, 623, || 1).is_err());
-        assert!(admit_identity(shim, 623, 1000, || 1).is_err());
     }
 
     #[test]
@@ -486,8 +718,8 @@ mod tests {
             .write_all(b"not consumed by peer verification")
             .unwrap();
         let peer = peer_credentials(&left).unwrap();
-        assert_eq!(peer.uid, uid());
-        assert_eq!(peer.gid, gid());
+        assert_eq!(peer.uid, ProcessIdentity::current().euid);
+        assert_eq!(peer.gid, ProcessIdentity::current().egid);
         assert!(supervisor_peer(&left, peer.uid, peer.gid + 1).is_err());
         assert!(supervisor_peer(&left, peer.uid + 1, peer.gid).is_err());
         assert!(supervisor_peer(&left, peer.uid, peer.gid).is_ok());
@@ -507,8 +739,10 @@ mod tests {
         fs::write(&leaf, b"not a socket").unwrap();
         let alias = parent.join("alias");
         symlink(&leaf, &alias).unwrap();
-        assert!(socket_metadata(&leaf).is_err());
-        assert!(socket_metadata(&alias).is_err());
-        assert!(socket_metadata(&parent.join("../elsewhere")).is_err());
+        assert!(socket_metadata(&leaf, pin()).is_err());
+        assert!(socket_metadata(&alias, pin()).is_err());
+        assert!(socket_metadata(&parent.join("../elsewhere"), pin()).is_err());
+        assert!(TransportIdentity::read_from(&alias).is_err());
+        assert!(root_directory(&alias).is_err());
     }
 }

@@ -11,11 +11,13 @@ option for a shared or public workspace.
 ChatGPT private workspace → OpenAI Secure MCP Tunnel
   → tunnel-client-runtime (yesko-tunnel UID; systemd credential)
   → keyless Yesko stdio shim (same dedicated UID, clean environment)
-  → systemd-owned Unix socket (root:yesko-tunnel, 0660)
-  → Yesko Web worker (ordinary desktop UID; verifies shim UID/GID on the socket)
+  → /run/yesko-secure-tunnel/owner/mcp.sock (desktop UID:yesko-tunnel GID, 0660)
+  → Yesko Web worker (desktop's systemd user manager; ordinary desktop UID)
 ```
 
-The worker never accepts TCP connections or uses the runtime key. Local
+Each native endpoint checks the other's expected kernel peer UID and GID
+before relaying any MCP bytes. The worker never accepts TCP connections
+or uses the runtime key. Local
 Yesko MCP and Tailscale Web OAuth retain their existing entry points,
 settings and authorization. Neither the generator nor any verification
 below starts or stops Universal Developer.
@@ -27,11 +29,19 @@ running as the desktop user. Commands can access other desktop-user
 files and services, even outside the workspace. Only explicitly select
 these capabilities for the trusted owner. The worker and its commands
 start under the normal non-root desktop account, with no granted
-capabilities. The distinct tunnel supervisor and shim remain hardened
-with no-new-privileges. The key is kept separately by the root service
-manager, not passed to ordinary worker processes or subprocesses. Keep
-the two accounts out of each other's groups and never grant the tunnel
-account sudo, interactive login or other OS permissions. This is
+capabilities. The full worker is an ordinary user-manager service, not a
+system-service filesystem sandbox. Unlike the previous full system worker,
+it does not depend on system-service mount restrictions such as
+`ProtectSystem`, `ProtectProc` or `InaccessiblePaths`. Ordinary Linux
+file permissions and typed path protections still apply. The distinct
+tunnel supervisor and shim remain hardened with no-new-privileges.
+The key is kept separately by the root service manager, not passed to
+ordinary worker processes or subprocesses. Keep the two accounts out
+of each other's groups and never grant the tunnel account sudo,
+interactive login or other OS permissions. The desktop owner controls
+the socket endpoint; its provisioned directory and kernel peer checks
+exclude other UIDs, not other processes running as the same desktop UID.
+This is
 credential separation for **unprivileged** processes, not isolation from
 OS-authorized root access. Root can access or alter host secrets,
 including the supervisor credential. Never test with a live key.
@@ -81,9 +91,15 @@ remain separate.
 
 A graphical polkit prompt depends on the caller's real session and the
 desktop's registered authentication agent, not just matching the owner's
-UID or having a Wayland display. The full worker is a system service, and
-its remaining service restrictions can affect particular programs even
-after approval. Do not assume unrestricted desktop root parity. The
+UID or having a Wayland display. The full worker is socket-activated by
+the desktop's systemd user manager instead of PID 1's system manager.
+This gives ordinary commands the user-manager context; Linux logind can
+associate that context with the owner's display even if
+`loginctl show-session self` has no session to show. Polkit may find the
+owner's graphical session through logind's owner-UID/display lookup.
+Actual agent availability and effective OS policy still decide the
+outcome. Do not assume unrestricted desktop root parity or a GUI prompt
+merely from this change. The
 [polkit manual](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html)
 describes how `--disable-internal-agent` disables pkexec's internal
 text prompt; it does not force a graphical prompt or a fresh password
@@ -105,6 +121,18 @@ partial effects; inspect the intended state before any new attempt.
 Use the released, verified binaries; do not copy an unverified executable
 into a root-controlled service path. This guide lists manual operator
 actions, not a script that runs system changes automatically.
+
+For an existing full system-worker deployment, preserve a reviewed
+root-controlled backup of its matching binaries, units, profile and
+client configuration before migration. Keep its key in its existing
+secure root-only storage. The old **system** worker and socket are
+separate from the new **user** worker and socket, even though their unit
+names match. During cutover, stop and retire only the old dedicated
+Yesko system supervisor, system socket and system worker; confirm the
+old activation route and tunnel client cannot run in parallel with the
+new route. The old system socket and worker must be inactive and not
+enabled. Preserve the old reviewed files for rollback. Do not touch
+UD, Local or Tailscale units or keys.
 
 1. In the operating system, verify that **`yesko-tunnel`** is available as
    a new dedicated username and group, or already belongs solely to this
@@ -155,14 +183,13 @@ actions, not a script that runs system changes automatically.
      --output /absolute/path/to/new-reviewed-plan
    ```
 
-   This stages **six files** in a mode 0700 directory. It changes no
+   This stages **eight files** in a mode 0700 directory. It changes no
    system config and accepts no key. Optional `--desktop-session` pins
    the active Wayland and, if present, Hyprland session names in the
    worker only. It does not copy cookies, provider keys or bus addresses
-   or attach the service to a polkit authentication session. Omit it for
-   the file canary. Regenerate after session names change.
-4. After review, install only the following new system files (not user
-   units):
+   or override polkit's session lookup. Omit it for the file canary.
+   Regenerate after session names change.
+4. After review, install only the following separately scoped files:
 
    | From | Destination | Owner / mode |
    | --- | --- | --- |
@@ -170,7 +197,10 @@ actions, not a script that runs system changes automatically.
    | Verified official runtime binary | `/usr/local/libexec/yesko-secure-tunnel/tunnel-client-runtime` | root:root 0755 |
    | Staged `client.yaml` | `/etc/yesko-secure-tunnel/client.yaml` | root:root 0644 |
    | Staged `profile.json` and `workspace-policy.json` | `/etc/yesko-secure-worker/` (same names) | root:desktop-primary-group 0640 |
-   | Staged two `.service` and one `.socket` files | `/etc/systemd/system/` (same names) | root:root 0644 |
+   | Staged `transport.json` | `/etc/yesko-secure-worker/transport.json` | root:root 0644 |
+   | Staged `yesko-secure-tunnel.conf` | `/etc/tmpfiles.d/yesko-secure-tunnel.conf` | root:root 0644 |
+   | Staged `yesko-secure-tunnel.service` (supervisor only) | `/etc/systemd/system/yesko-secure-tunnel.service` | root:root 0644 |
+   | Staged `yesko-secure-tunnel.socket` and `yesko-secure-worker.service` | `/etc/systemd/user/` (same names) | root:root 0644 |
    | New dedicated runtime key | `/etc/yesko-secure-tunnel/runtime-api-key` | root:root 0400 |
 
    All executable/config directories and ancestors must be real
@@ -184,19 +214,52 @@ actions, not a script that runs system changes automatically.
    before installing or loading them; never execute a system unit directly
    from an owner-writable staging directory or follow links during transfer.
 
+   The root-owned `transport.json` pins version 1 and exact numeric
+   `owner_uid`, `owner_gid`, `supervisor_uid` and `supervisor_gid`.
+   The native worker and shim use those identities; the tunnel
+   configuration does not provide caller-selected peers. The socket and
+   worker user units are restricted to the intended owner's manager.
+   They do not run as root.
+
+   The root-installed non-recursive tmpfiles declarations provision the
+   volatile runtime directories at boot. Before initial startup, the
+   root operator creates just these reviewed directories from the staged
+   declarations, refusing unexpected existing files, aliases or owners:
+
+   | Directory | Owner / mode |
+   | --- | --- |
+   | `/run/yesko-secure-tunnel` | root:root 0755 |
+   | `/run/yesko-secure-tunnel/owner` | desktop UID:supervisor GID 02710 |
+
+   The leaf's setgid bit lets the user-manager-created
+   `/run/yesko-secure-tunnel/owner/mcp.sock` inherit the supervisor GID.
+   The node must be owned by the desktop UID with mode 0660; the
+   supervisor group can traverse the leaf but not list or modify it.
+   The owner is not added to the supervisor group, and the user socket
+   unit does not set `SocketUser` or `SocketGroup`. Verify actual
+   inheritance before proceeding. Do not use the old root-owned system
+   listener, a world-accessible or abstract socket. The supervisor's
+   `ProtectHome=yes` stays intact, so the connection path is outside
+   homes and `/run/user`. Keep the leaf for this socket only, never
+   secrets. Do not let a root cleanup process follow user-controlled
+   descendants.
+
    Enter the restricted OpenAI key (Tunnels Read + Use) through a trusted
    root-only local input, never using a secret as command argv or shell
    history. The example units use systemd `LoadCredential` from the
    specified owner-inaccessible file, not an environment variable. Keep
    the source away from tool workspaces and allowlisted actions. The
-   desktop worker's ordinary identity and service masks keep the
-   supervisor config and credential paths out of reach. Do not assume
+   desktop worker's ordinary identity and separate supervisor credential
+   ownership keep the key out of reach of unprivileged processes. Typed
+   file and search tools also exclude worker, supervisor and runtime
+   paths. Do not assume
    that this isolates them from OS-authorized root access. A root
    operator can adapt to encrypted systemd credentials after reviewing
    the unit adjustments and validating equivalent access separation.
 5. Run the metadata-only preflight as the desktop owner. It checks the
-   installed unit files against the staged plan, verifies owned file modes
-   and asserts that the desktop user cannot read the key source. It does
+   eight installed files against the staged plan, verifies the root-pinned
+   identities and owned file modes, and checks that the desktop user
+   cannot read the key source. It does
    **not** open, hash or display the key:
 
    ```bash
@@ -206,32 +269,53 @@ actions, not a script that runs system changes automatically.
 
 ## Test in order, and cut over only this tunnel
 
-1. On the system manager, load the **three dedicated units**, then start
-   **only** `yesko-secure-tunnel.socket`. The worker is socket activated.
+1. Load the reviewed supervisor on the system manager and the socket and
+   worker on the desktop user's manager. Start **only**
+   `yesko-secure-tunnel.socket` using the owner's `systemctl --user`,
+   from the actual owner's desktop. The worker is socket activated by
+   that user manager, with the exact `yesko-secure-mcp` activation
+   descriptor. No login session or linger setting is created or changed
+   for this purpose. If the owner manager is unavailable, the route
+   must fail closed; there is no system-worker fallback.
    With the supervisor stopped, use the authenticated shim from the actual
    dedicated UID/GID under `no_new_privs` to perform a local initialization,
    tool-list and fixture-root `list_files` check. Test that direct access
-   from the desktop or unrelated UID fails. No API key or network is
-   needed for this gate. The socket itself is mode 0660, has the exact
-   `yesko-secure-mcp` activation descriptor, and has a root-owned parent.
+   from the desktop or unrelated UID is rejected before any MCP reply,
+   including a desktop self-connection that may pass filesystem access.
+   No API key or network is needed for this gate. Verify the socket's
+   desktop ownership, supervisor group, mode 0660 and exact provisioned
+   directory. Both endpoints check their expected kernel peer identities,
+   not merely the filesystem node owner/group.
    Qualify control-plane credential isolation with **synthetic** data in a
    separate approved fixture. Never attempt to read a live key in a tool
-   call. `full_preflight.py --check-socket` checks the local socket admission
-   prerequisites without invoking the worker's tools. The
+   call. `full_preflight.py --check-socket` checks the user-manager socket
+   admission prerequisites and retirement of the old system worker and
+   socket without invoking the worker's tools. The
    [native smoke driver](full_native_smoke.py) is for an approved disposable
-   fixture, not an installed live user's workspace. Run it under the
-   dedicated non-root UID and primary GID with `no_new_privs`. On a fresh,
-   idle fixture use **deny first, allow second** with the same dedicated
-   group but distinct fixture UID for deny. A filesystem permission denial
-   alone does not prove peer rejection, and a busy socket can also reject
-   a connection. The fixture must not have a polling supervisor or
-   concurrent clients. The helper expects the exact documented synthetic
-   marker and cannot provision accounts or start services. The optional
-   `--program-tools` allow probe also requires `--desktop-uid N`,
+   fixture, not an installed live user's workspace. Each role requires
+   `--fixture-only` and its `--supervisor-uid N` and
+   `--supervisor-gid N` must match the root transport pin:
+
+   - `deny`: a distinct non-root fixture UID with the dedicated
+     primary supervisor group and `no_new_privs`.
+   - `owner-deny`: the exact desktop fixture owner UID/GID. This
+     verifies a self-connection is refused before MCP data.
+   - `allow`: the dedicated supervisor UID/GID with
+     `no_new_privs` and `--yesko` pointing to the verified packaged
+     native binary.
+
+   Run both denial probes on an idle fixture before the allow probe.
+   Filesystem permission denial alone does not prove peer rejection,
+   and a busy socket can also reject a connection. The fixture must not
+   have a polling supervisor or concurrent clients. The helper expects
+   the exact documented synthetic marker and cannot provision accounts
+   or start services. The optional `--program-tools` allow probe also
+   requires `--desktop-uid N`,
    `--desktop-gid N`, and `--synthetic-boundary ABSOLUTE_PATH`. Supply
    the distinct non-root desktop fixture IDs and only an empty synthetic
-   placeholder, never a key. This checks ordinary command and background
-   job behavior and non-root access boundaries, not a graphical prompt.
+   placeholder, never a key. This checks ordinary command identity,
+   its user-manager cgroup, background job behavior and non-root access
+   boundaries, not a graphical prompt.
 2. For real ChatGPT validation, use a different canary tunnel ID while
    an old one is running. If you intentionally reuse the same ID after
    local verification, stop only that ID's temporary Yesko client before
@@ -244,7 +328,10 @@ actions, not a script that runs system changes automatically.
    `/run/yesko-secure-supervisor/health-url` (directory 0700, dedicated
    supervisor-owned). Do not expose or proxy the health service publicly.
    Run `full_preflight.py --check-runtime` as the desktop user to confirm
-   both live UIDs and metadata-level credential separation. These checks
+   both live process identities, independent manager placements, logind
+   owner-UID association, desktop-owner peer denial and metadata-level
+   credential separation. An active system supervisor does not imply the
+   user socket is active or ChatGPT can call tools. These checks alone
    do not prove a ChatGPT call worked.
 4. In ChatGPT Plugins, use the dedicated tunnel ID with
    **Authentication: No authentication**. This means no additional
@@ -253,8 +340,9 @@ actions, not a script that runs system changes automatically.
    to the intended workspace. List only the canary tools and
    invoke `list_files` on the harmless marker. If verified, independently
    review each requested capability and expand the owner allowlist.
-   Restart only the dedicated socket worker for an intentional profile
-   change; verify the catalog again. Run `Yesko` in an interactive
+   Restart only the dedicated worker via the owner's user manager for an
+   intentional profile change; verify the catalog again. Run `Yesko`
+   in an interactive
    terminal. For a verified isolated worker, it discovers the approved
    activity directory from the root-provisioned profile and reads only
    the worker's bounded activity receipt. `Yesko tui --secure-state-dir
@@ -264,7 +352,11 @@ actions, not a script that runs system changes automatically.
 5. If the owner wants native OS prompts from the full worker, qualify
    them separately on the actual desktop before relying on them. Confirm
    the ordinary worker stays non-root with no granted capabilities and
-   that the supervisor still has no-new-privileges. Only in an approved
+   that the supervisor still has no-new-privileges. Verify that
+   `sd_pid_get_owner_uid` identifies the actual worker PID as belonging
+   to the desktop owner's user manager and confirm ordinary commands
+   inherit that context. This is a logind association check, not
+   authentication. Only in an approved
    disposable test with an active trusted graphical session, where the
    explicit tool selection and command policy already allow it, the
    exact read-only check is
@@ -279,7 +371,13 @@ actions, not a script that runs system changes automatically.
 
 ## Rollback
 
-Stop only the dedicated system supervisor, Unix socket and socket worker.
+Stop the dedicated system supervisor first, then stop the dedicated
+user-manager socket and worker. Do not stop unrelated units. Remove or
+retire only verified dedicated staged files and never recursively remove
+the owner-writable runtime leaf as root. For a migration rollback,
+restore the previously reviewed matching binaries, client configuration
+and old system socket/worker units as a coherent set, with the new user
+route stopped before restarting any old tunnel client.
 If desired, disconnect only this plugin and revoke its own runtime key.
 Keep the staging artifacts and approved owner state for review. Do not
 remove or modify the existing Universal Developer connector, Local

@@ -2,9 +2,11 @@
 
 import importlib.util
 import json
+import stat
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +45,125 @@ def status(uid, gid, nnp, bounding, **changes):
 
 
 class NativeWorkerIdentityTests(unittest.TestCase):
+    def test_owner_worker_fragment_is_root_installed_user_unit(self):
+        unit = "yesko-secure-worker.service"
+        props = {"FragmentPath": "/etc/systemd/user/" + unit, "DropInPaths": "", "NeedDaemonReload": "no"}
+        preflight.exact_fragment(unit, props)
+        with self.assertRaises(ValueError):
+            preflight.exact_fragment(unit, props | {"FragmentPath": "/etc/systemd/system/" + unit})
+        with self.assertRaises(ValueError):
+            preflight.exact_fragment(unit, props | {"DropInPaths": "/home/foo/replacement.conf"})
+        supervisor = "yesko-secure-tunnel.service"
+        preflight.exact_fragment(supervisor, props | {"FragmentPath": "/etc/systemd/system/" + supervisor})
+
+    def test_transport_identity_pin_rejects_extra_fields_colliding_or_root_ids(self):
+        pin = {"version": 1, "owner_uid": 1000, "owner_gid": 1001, "supervisor_uid": 623, "supervisor_gid": 624}
+        self.assertEqual(preflight.transport_value(json.dumps(pin).encode()), pin)
+        self.assertEqual(preflight.SOCKET, Path("/run/yesko-secure-tunnel/owner/mcp.sock"))
+        self.assertEqual(str(plan.SOCKET), str(preflight.SOCKET))
+        for changes in ({"owner_uid": 0}, {"version": True}, {"owner_gid": 624},
+                        {"supervisor_uid": 1000}, {"unexpected": "fixture"}, {"owner_uid": "1000"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                preflight.transport_value(json.dumps(pin | changes).encode())
+        with self.assertRaises(ValueError):
+            preflight.transport_value(json.dumps(pin).replace('"owner_uid": 1000', '"owner_uid":1000,"owner_uid":1000').encode())
+        with self.assertRaises(ValueError):
+            preflight.transport_value(json.dumps(pin).encode() + b" " * 4096)
+
+    def test_only_pinned_delegated_socket_metadata_is_accepted(self):
+        fixed = preflight.SOCKET
+        outer = SimpleNamespace(st_dev=77, st_ino=121)
+        parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o2710, st_uid=1000, st_gid=624,
+                                 st_dev=77, st_ino=122)
+        node = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=1000, st_gid=624,
+                               st_nlink=1, st_dev=77, st_ino=123)
+        def verify(parent_info, node_info):
+            def metadata(path):
+                return parent_info if path == fixed.parent else node_info
+            with patch.object(preflight, "root_path", return_value=outer), patch.object(Path, "lstat", metadata):
+                return preflight.exact_socket(1000, 624)
+        self.assertEqual(verify(parent, node), ((77, 121), (77, 122), (77, 123)))
+        for changes in ({"st_mode": stat.S_IFDIR | 0o770}, {"st_gid": 1001}, {"st_uid": 0}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                verify(SimpleNamespace(**(vars(parent) | changes)), node)
+        for changes in ({"st_mode": stat.S_IFSOCK | 0o666}, {"st_mode": stat.S_IFLNK | 0o777},
+                        {"st_uid": 0}, {"st_gid": 1001}, {"st_nlink": 2}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                verify(parent, SimpleNamespace(**(vars(node) | changes)))
+
+    def test_old_system_route_must_be_absent_or_inactive_and_masked(self):
+        with patch.object(preflight.os.path, "lexists", return_value=False), \
+                patch.object(preflight, "unit_properties") as show:
+            show.return_value = {"LoadState": "not-found", "ActiveState": "inactive", "UnitFileState": ""}
+            preflight.verify_retired_system_route()
+            show.return_value = {"LoadState": "masked", "ActiveState": "inactive", "UnitFileState": "masked"}
+            preflight.verify_retired_system_route()
+            for changes in ({}, {"ActiveState": "active"}, {"UnitFileState": "enabled"}, {"UnitFileState": "masked-runtime"}):
+                show.return_value = {"LoadState": "loaded", "ActiveState": "inactive", "UnitFileState": "disabled"} | changes
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    preflight.verify_retired_system_route()
+            show.return_value = {"LoadState": "not-found", "ActiveState": "inactive", "UnitFileState": ""}
+            with patch.object(preflight.os.path, "lexists", return_value=True), self.assertRaises(ValueError):
+                preflight.verify_retired_system_route()
+
+    def test_owner_cgroup_is_exact_unified_service_hierarchy(self):
+        group = "/user.slice/user-1000.slice/user@1000.service/app.slice/yesko-secure-worker.service"
+        self.assertEqual(preflight.owner_cgroup(["0::" + group], 1000, group), group)
+        self.assertEqual(preflight.owner_cgroup(["0::" + group], 1000), group)
+        for changed in ("/system.slice/yesko-secure-worker.service", group.replace("user@1000", "user@1001"),
+                        group.replace("/app.slice/", "/../"), group + "/child", group + "-other"):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                preflight.owner_cgroup(["0::" + changed], 1000)
+        with self.assertRaises(ValueError):
+            preflight.owner_cgroup(["0::" + group], 1000, group.replace("app.slice", "other.slice"))
+        with self.assertRaises(ValueError):
+            preflight.owner_cgroup(["0::" + group, "0::" + group], 1000)
+
+    def test_stock_owner_uid_query_failure_or_wrong_uid_fails_closed(self):
+        group = "/user.slice/user-1000.slice/user@1000.service/app.slice/yesko-secure-worker.service"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "321"
+            proc.mkdir()
+            (proc / "cgroup").write_text("0::" + group + "\n")
+            def lookup(result, uid):
+                def get_owner(pid, output):
+                    self.assertEqual(pid, 321)
+                    output._obj.value = uid
+                    return result
+                return patch.object(preflight.ctypes, "CDLL", return_value=SimpleNamespace(sd_pid_get_owner_uid=get_owner))
+            with lookup(0, 1000):
+                preflight.verify_owner_manager(proc, 1000, group)
+            for result, uid in ((-2, 0), (-61, 1000), (0, 1001)):
+                with self.subTest(result=result, uid=uid), lookup(result, uid), self.assertRaises(ValueError):
+                    preflight.verify_owner_manager(proc, 1000, group)
+
+    def test_manager_queries_stay_split(self):
+        with patch.object(preflight.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout="ActiveState=active\n")
+            for unit, manager in (("yesko-secure-tunnel.service", "--system"),
+                                  ("yesko-secure-worker.service", "--user"), ("yesko-secure-tunnel.socket", "--user")):
+                self.assertEqual(preflight.unit_properties(unit, ("ActiveState",)), {"ActiveState": "active"})
+                self.assertEqual(run.call_args.args[0][1], manager)
+            run.return_value = SimpleNamespace(returncode=0, stdout="ActiveState=active\nActiveState=inactive\n")
+            with self.assertRaises(ValueError):
+                preflight.unit_properties("yesko-secure-worker.service", ("ActiveState",))
+
+    def test_direct_owner_fixture_requires_connected_peer_and_no_mcp_bytes(self):
+        with patch.object(preflight, "exact_socket", return_value=(77, 123)), \
+                patch.object(preflight.socket, "socket") as opened:
+            client = opened.return_value.__enter__.return_value
+            client.recv.return_value = b""
+            preflight.owner_peer_denied(1000, 624)
+            client.connect.assert_called_with(str(preflight.SOCKET))
+            frame = json.loads(client.sendall.call_args.args[0])
+            self.assertEqual(frame["method"], "initialize")
+            client.recv.return_value = b"x"
+            with self.assertRaises(ValueError):
+                preflight.owner_peer_denied(1000, 624)
+            client.connect.side_effect = PermissionError("fixture denied before handshake")
+            with self.assertRaises(PermissionError):
+                preflight.owner_peer_denied(1000, 624)
+
     def test_supervisor_must_not_hold_permitted_capabilities(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "status").write_text(
@@ -89,11 +210,13 @@ class NativeWorkerIdentityTests(unittest.TestCase):
                 preflight.validate_proc_identity(status(1000, 1001, 0, bound).splitlines(), 1000, 1001, role="owner")
 
     @staticmethod
-    def fake_mcp(owner_status=None, timed_out=True, stopped=True, pending=False):
+    def fake_mcp(owner_status=None, timed_out=True, stopped=True, pending=False, manager=True):
         calls = []
+        group = "/user.slice/user-1000.slice/user@1000.service/app.slice/yesko-secure-worker.service"
         results = {
             "run_command": [
                 {"code": 0, "stdout": owner_status if owner_status is not None else status(1000, 1001, 0, 0xff)},
+                {"code": 0, "stdout": "0::" + (group if manager else "/system.slice/yesko-secure-worker.service") + "\n"},
                 {"code": None, "stdout": "", "timedOut": timed_out, "mayHavePartiallyCompleted": True,
                  "signal": None if pending else "SIGTERM", "truncated": pending},
             ],
@@ -110,17 +233,19 @@ class NativeWorkerIdentityTests(unittest.TestCase):
         call, calls = self.fake_mcp()
         smoke.check_owner_commands(call, 1000, 1001)
         self.assertEqual([(name, args.get("command")) for name, args in calls], [
-            ("run_command", "/usr/bin/grep"), ("run_command", "/usr/bin/sleep"),
+            ("run_command", "/usr/bin/grep"), ("run_command", "/usr/bin/cat"), ("run_command", "/usr/bin/sleep"),
             ("run_long_command", "/usr/bin/sleep"), ("process_stop", None),
         ])
         self.assertEqual(calls[0][1]["args"][-1], "/proc/self/status")
-        self.assertEqual(calls[1][1]["timeoutMs"], 1000)
+        self.assertEqual(calls[1][1]["args"], ["/proc/self/cgroup"])
+        self.assertEqual(calls[2][1]["timeoutMs"], 1000)
         self.assertEqual(calls[-1][1], {"id": "yesko-p-fixture"})
 
     def test_native_program_fixture_rejects_wrong_identity_or_unconfirmed_cancellation(self):
         for settings, expected_calls in (({"owner_status": status(0, 0, 0, 0xff)}, 1),
                                          ({"owner_status": status(1000, 1001, 1, 0xff)}, 1),
-                                         ({"timed_out": False}, 2), ({"pending": True}, 2), ({"stopped": False}, 4)):
+                                         ({"manager": False}, 2),
+                                         ({"timed_out": False}, 3), ({"pending": True}, 3), ({"stopped": False}, 5)):
             with self.subTest(settings=settings):
                 call, calls = self.fake_mcp(**settings)
                 with self.assertRaises(ValueError):

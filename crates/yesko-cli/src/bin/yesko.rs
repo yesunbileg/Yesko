@@ -18,13 +18,13 @@ Usage:
   Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY] [--secure-state-dir ABSOLUTE_DIRECTORY]
   Yesko web tunnel-config --web-config ABSOLUTE_PRIVATE_JSON
   Yesko web secure-stdio --web-config ABSOLUTE_PRIVATE_JSON
-  Yesko web secure-socket --web-config ABSOLUTE_PROVISIONED_JSON --supervisor-uid UID
-  Yesko web secure-shim --supervisor-gid GID
+  Yesko web secure-socket --web-config /etc/yesko-secure-worker/profile.json
+  Yesko web secure-shim
   Yesko --help | --version
 
 Web secure-stdio is a private, explicitly scoped Secure MCP Tunnel target.
 It does not open a network listener or replace the Tailscale OAuth server.
-Web secure-socket and secure-shim are the system-provisioned cross-UID route.
+Web secure-socket and secure-shim are the root-pinned owner-session cross-UID route.
 Yesko call uses the existing Local daemon, with a read-only tool in a fresh session.
 Its default socket is $XDG_RUNTIME_DIR/.yesko-web-private/yesko.sock.
 A socket session uses the daemon root unless explicitly given a canonical descendant.
@@ -43,13 +43,8 @@ enum Action {
     },
     TunnelConfig(PathBuf),
     SecureWebStdio(PathBuf),
-    SecureWebSocket {
-        config: PathBuf,
-        supervisor_uid: u32,
-    },
-    SecureWebShim {
-        supervisor_gid: u32,
-    },
+    SecureWebSocket(PathBuf),
+    SecureWebShim,
     Call {
         tool: String,
         arguments: Value,
@@ -196,27 +191,16 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         {
             return Ok(Action::Help);
         }
-        [web, sub, flag, raw, uid_flag, uid]
-            if web == "web"
-                && sub == "secure-socket"
-                && flag == "--web-config"
-                && uid_flag == "--supervisor-uid" =>
+        [web, sub, flag, raw]
+            if web == "web" && sub == "secure-socket" && flag == "--web-config" =>
         {
-            let config = PathBuf::from(raw);
-            if !config.is_absolute() {
-                return Err("Web config path must be absolute");
+            if raw != "/etc/yesko-secure-worker/profile.json" {
+                return Err("isolated worker requires its fixed provisioned profile");
             }
-            return Ok(Action::SecureWebSocket {
-                config,
-                supervisor_uid: numeric_identity(uid)?,
-            });
+            return Ok(Action::SecureWebSocket(PathBuf::from(raw)));
         }
-        [web, sub, flag, gid]
-            if web == "web" && sub == "secure-shim" && flag == "--supervisor-gid" =>
-        {
-            return Ok(Action::SecureWebShim {
-                supervisor_gid: numeric_identity(gid)?,
-            });
+        [web, sub] if web == "web" && sub == "secure-shim" => {
+            return Ok(Action::SecureWebShim);
         }
         [web, sub, flag, raw]
             if web == "web"
@@ -258,17 +242,6 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         _ => return Err("unsupported Yesko command"),
     };
     Ok(Action::Serve(admit_mcp_root(&requested_root)?))
-}
-
-fn numeric_identity(value: &str) -> Result<u32, &'static str> {
-    if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("expected an explicit non-root numeric supervisor identity");
-    }
-    value
-        .parse::<u32>()
-        .ok()
-        .filter(|id| *id != 0 && *id != u32::MAX)
-        .ok_or("expected an explicit non-root numeric supervisor identity")
 }
 
 fn main() -> ExitCode {
@@ -337,25 +310,22 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Action::SecureWebSocket {
-            config,
-            supervisor_uid,
-        }) => match yesko_mcp::daemon::serve_isolated_web_socket(&config, supervisor_uid) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Yesko Web secure-socket: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        Ok(Action::SecureWebShim { supervisor_gid }) => {
-            match yesko_mcp::secure_tunnel_socket::shim_stdio(supervisor_gid) {
+        Ok(Action::SecureWebSocket(config)) => {
+            match yesko_mcp::daemon::serve_isolated_web_socket(&config) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("Yesko Web secure-shim: {error}");
+                    eprintln!("Yesko Web secure-socket: {error}");
                     ExitCode::FAILURE
                 }
             }
         }
+        Ok(Action::SecureWebShim) => match yesko_mcp::secure_tunnel_socket::shim_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Yesko Web secure-shim: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Action::Call {
             tool,
             arguments,

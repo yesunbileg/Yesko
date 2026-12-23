@@ -59,7 +59,7 @@ class FullSecurePlanTests(unittest.TestCase):
         self.assertEqual(binding["channel"], "main")
         self.assertEqual(shlex.split(binding["command"]), [
             "/usr/bin/env", "-i", "PATH=/usr/bin:/bin",
-            plan.LIBEXEC + "/Yesko", "web", "secure-shim", "--supervisor-gid", "623",
+            plan.LIBEXEC + "/Yesko", "web", "secure-shim",
         ])
         supervisor = files["yesko-secure-tunnel.service"]
         self.assertIn("User=yesko-tunnel\nGroup=yesko-tunnel\n", supervisor)
@@ -70,34 +70,61 @@ class FullSecurePlanTests(unittest.TestCase):
         worker = files["yesko-secure-worker.service"]
         self.assertNotIn("LoadCredential", worker)
         self.assertNotIn("runtime-api-key", worker)
-        self.assertIn("User=1000\nGroup=1000\n", worker)
+        self.assertIn("ConditionUser=1000\n", worker)
+        self.assertNotIn("\nUser=", worker)
+        self.assertNotIn("\nGroup=", worker)
+        self.assertNotIn("Requires=yesko-secure-tunnel.socket", supervisor)
+        self.assertNotIn("After=yesko-secure-tunnel.socket", supervisor)
         # The owner worker starts as an ordinary desktop UID. OS admin
         # authorization (if ever requested) is not decided by this renderer.
         self.assertIn("NoNewPrivileges=no\n", worker)
         self.assertNotIn("CapabilityBoundingSet=", worker)
-        self.assertIn("AmbientCapabilities=\n", worker)
-        self.assertIn("ProtectSystem=full\n", worker)
-        self.assertIn("ProtectProc=invisible\n", worker)
+        for incompatible in ("AmbientCapabilities=", "ProtectSystem=", "ProtectProc=", "PrivateUsers=", "InaccessiblePaths="):
+            self.assertNotIn(incompatible, worker)
         self.assertIn("NoNewPrivileges=yes\n", supervisor)
         self.assertIn("CapabilityBoundingSet=\n", supervisor)
         self.assertIn("AmbientCapabilities=\n", supervisor)
-        self.assertIn("InaccessiblePaths=-/etc/yesko-secure-tunnel ", worker)
         self.assertIn('ExecStart=/usr/bin/env -i "PATH=/usr/bin:/bin"', worker)
         self.assertIn('HOME=/home/desktop \\"%%u$$test', worker)
         self.assertIn('"LISTEN_PID=${LISTEN_PID}" "LISTEN_FDS=${LISTEN_FDS}" "LISTEN_FDNAMES=${LISTEN_FDNAMES}"', worker)
-        self.assertIn('"/etc/yesko-secure-worker/profile.json" "--supervisor-uid" "623"', worker)
+        self.assertIn('"/etc/yesko-secure-worker/profile.json"\n', worker)
+        self.assertNotIn("--supervisor-uid", worker)
 
-    def test_only_fixed_root_socket_and_reviewed_worker_configuration(self):
+    def test_only_fixed_owner_socket_and_reviewed_worker_configuration(self):
         files = self.make()
         sock = files["yesko-secure-tunnel.socket"]
-        self.assertIn("ListenStream=/run/yesko-secure-tunnel/mcp.sock\n", sock)
-        self.assertIn("SocketUser=root\nSocketGroup=yesko-tunnel\nSocketMode=0660\n", sock)
-        self.assertIn("DirectoryMode=0755", sock)
+        self.assertIn("ConditionUser=1000\n", sock)
+        self.assertIn("ConditionPathIsDirectory=/run/yesko-secure-tunnel/owner\n", sock)
+        self.assertIn("ListenStream=/run/yesko-secure-tunnel/owner/mcp.sock\n", sock)
+        self.assertIn("SocketMode=0660\n", sock)
+        self.assertNotIn("SocketUser=", sock)
+        self.assertNotIn("SocketGroup=", sock)
+        self.assertIn("[Install]\nWantedBy=sockets.target\n", sock)
         self.assertIn("Accept=no\nService=yesko-secure-worker.service\n", sock)
         self.assertIn("FileDescriptorName=yesko-secure-mcp", sock)
         self.assertEqual(json.loads(files["profile.json"]), PROFILE)
         self.assertEqual(json.loads(files["workspace-policy.json"]), POLICY)
-        self.assertEqual(len(files), 6)
+        self.assertEqual(set(files), {
+            "client.yaml", "profile.json", "workspace-policy.json", "transport.json",
+            "yesko-secure-tunnel.conf", "yesko-secure-tunnel.socket",
+            "yesko-secure-worker.service", "yesko-secure-tunnel.service",
+        })
+        self.assertEqual(json.loads(files["transport.json"]), {
+            "version": 1, "owner_uid": 1000, "owner_gid": 1000,
+            "supervisor_uid": 623, "supervisor_gid": 623,
+        })
+        self.assertEqual(files["yesko-secure-tunnel.conf"].splitlines(), [
+            "d /run/yesko-secure-tunnel 0755 root root -",
+            "d /run/yesko-secure-tunnel/owner 02710 1000 623 -",
+        ])
+
+    def test_transport_manifest_pins_independent_uid_and_gid(self):
+        files = self.make(desktop_gid=1001, supervisor_gid=624)
+        self.assertEqual(json.loads(files["transport.json"]), {
+            "version": 1, "owner_uid": 1000, "owner_gid": 1001,
+            "supervisor_uid": 623, "supervisor_gid": 624,
+        })
+        self.assertIn("02710 1000 624 -", files["yesko-secure-tunnel.conf"])
 
     def test_reject_colliding_identities_or_broader_profiles(self):
         for overrides in (

@@ -277,12 +277,9 @@ fn secure_activity_state_from_profile(path: &Path, worker_gid: u32) -> io::Resul
 /// Read only the approved activity location after an owned isolated worker
 /// was observed. Never consult the tunnel API key, policy or OAuth files.
 pub fn discover_secure_activity_state() -> Option<PathBuf> {
-    // SAFETY: querying process identity has no memory effects.
-    let (real_uid, uid, gid) = unsafe { (libc::getuid(), libc::geteuid(), libc::getegid()) };
-    if uid == 0 || real_uid != uid {
-        return None;
-    }
-    secure_activity_state_from_profile(Path::new(ISOLATED_PROFILE), gid).ok()
+    let transport = crate::secure_tunnel_socket::TransportIdentity::read().ok()?;
+    transport.verify_owner().ok()?;
+    secure_activity_state_from_profile(Path::new(ISOLATED_PROFILE), transport.owner_gid).ok()
 }
 
 /// Reject direct launches that inherit known parent credential references.
@@ -319,14 +316,16 @@ pub fn serve_private_web_stdio(path: &Path) -> io::Result<()> {
 /// Full private Web, exposed only by the separately authenticated socket.
 /// Shell tools retain desktop account authority. The tunnel key belongs to
 /// a different account and isn't in the worker or subprocess environment.
-pub fn serve_isolated_web_socket(path: &Path, supervisor_uid: u32) -> io::Result<()> {
+pub fn serve_isolated_web_socket(path: &Path) -> io::Result<()> {
     check_launch_environment()?;
-    if path.as_os_str() != ISOLATED_PROFILE || unsafe { libc::geteuid() } == 0 {
+    if path.as_os_str() != ISOLATED_PROFILE {
         return Err(bad(
             "isolated worker requires its fixed provisioned profile and a non-root owner",
         ));
     }
-    let worker_gid = unsafe { libc::getegid() };
+    let transport = crate::secure_tunnel_socket::TransportIdentity::read()?;
+    transport.verify_owner()?;
+    let worker_gid = transport.owner_gid;
     let profile = read_provisioned_profile(path, worker_gid)?;
     profile.validate_isolated(path, &desktop_home()?)?;
     let policy =
@@ -349,7 +348,7 @@ pub fn serve_isolated_web_socket(path: &Path, supervisor_uid: u32) -> io::Result
     cfg.shared_gate = Some(Arc::default());
     cfg.isolated_policy = Some(Arc::new(policy));
     cfg.activity = Some(ledger.clone());
-    crate::secure_tunnel_socket::serve_owner_socket(supervisor_uid, move |mut socket| {
+    crate::secure_tunnel_socket::serve_owner_socket(transport, move |mut socket| {
         let allowed: Vec<_> = profile.capabilities.iter().map(String::as_str).collect();
         let registry = build_isolated_web_registry(cfg.clone(), &allowed).map_err(bad)?;
         if let Ok(mut published) = published.lock() {

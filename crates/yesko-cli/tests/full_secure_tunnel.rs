@@ -14,6 +14,7 @@ use std::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_Yesko");
 const TIMEOUT: Duration = Duration::from_secs(8);
+const FIXED_PROFILE: &str = "/etc/yesko-secure-worker/profile.json";
 
 struct ChildGuard(Option<Child>);
 
@@ -111,8 +112,7 @@ impl Fixture {
     fn worker(&self) -> Command {
         let mut cmd = cli(self.base.path());
         cmd.args(["web", "secure-socket", "--web-config"])
-            .arg(&self.config)
-            .args(["--supervisor-uid", "55101"]);
+            .arg(&self.config);
         cmd
     }
 }
@@ -136,6 +136,23 @@ fn compiled_help_has_separate_local_private_and_full_web_modes() {
 }
 
 #[test]
+fn owner_session_contract_has_only_the_fixed_identity_free_commands() {
+    let fixture = Fixture::new();
+    let mut cmd = cli(fixture.base.path());
+    cmd.arg("--help");
+    let answer = output(cmd);
+    assert!(answer.status.success());
+    let help = String::from_utf8(answer.stdout).unwrap();
+    assert!(help.lines().any(|line| line.trim()
+        == "Yesko web secure-socket --web-config /etc/yesko-secure-worker/profile.json"));
+    assert!(help
+        .lines()
+        .any(|line| line.trim() == "Yesko web secure-shim"));
+    assert!(!help.contains("--supervisor-uid"));
+    assert!(!help.contains("--supervisor-gid"));
+}
+
+#[test]
 fn absent_or_invalid_activation_never_falls_back_to_stdio_or_http() {
     let fixture = Fixture::new();
     let before = fs::read(&fixture.config).unwrap();
@@ -146,9 +163,22 @@ fn absent_or_invalid_activation_never_falls_back_to_stdio_or_http() {
         .env("LISTEN_FDS", "1")
         .env("LISTEN_FDNAMES", "yesko-secure-mcp");
     rejected(wrong_activation);
-    let mut credential = fixture.worker();
-    credential.env("CONTROL_PLANE_API_KEY", "synthetic-do-not-print");
-    rejected(credential);
+    // Correct lexical entry, but an inherited synthetic credential must
+    // be rejected before opening root configuration or reaching a socket.
+    for entry in ["secure-socket", "secure-shim"] {
+        let mut credential = cli(fixture.base.path());
+        credential.args(["web", entry]);
+        if entry == "secure-socket" {
+            credential.args(["--web-config", FIXED_PROFILE]);
+        }
+        credential.env("CONTROL_PLANE_API_KEY", "synthetic-do-not-print");
+        let answer = output(credential);
+        assert!(!answer.status.success());
+        assert!(answer.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&answer.stderr);
+        assert!(diagnostic.contains("sanitized environment"), "{diagnostic}");
+        assert!(!diagnostic.contains("synthetic-do-not-print"));
+    }
     assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&fixture.state).unwrap().count(), 0);
     assert_eq!(fs::read(&fixture.config).unwrap(), before);
@@ -160,15 +190,22 @@ fn neither_native_endpoint_accepts_transport_or_identity_overrides() {
     for arguments in [
         &["--socket", "/tmp/unexpected.sock"][..],
         &["--listen", "127.0.0.1:0"][..],
+        &["--owner-uid", "1000"][..],
+        &["--transport-config", "/tmp/unexpected.json"][..],
         &["--supervisor-uid", "55102"][..],
     ] {
-        let mut cmd = fixture.worker();
+        let mut cmd = cli(fixture.base.path());
+        cmd.args(["web", "secure-socket", "--web-config", FIXED_PROFILE]);
         cmd.args(arguments);
         rejected(cmd);
     }
     // Invalid arguments are rejected without contacting the fixed real socket.
     for arguments in [
-        &[][..],
+        &["--supervisor-gid", "55101"][..],
+        &["--supervisor-uid", "55101"][..],
+        &["--owner-uid", "1000"][..],
+        &["--transport-config", "/tmp/unexpected.json"][..],
+        &["--socket", "/tmp/unexpected.sock"][..],
         &["--supervisor-gid", "not-a-group"][..],
         &[
             "--supervisor-gid",

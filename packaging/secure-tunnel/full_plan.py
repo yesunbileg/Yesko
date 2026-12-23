@@ -17,7 +17,9 @@ ACCOUNT = "yesko-tunnel"
 LIBEXEC = "/usr/local/libexec/yesko-secure-tunnel"
 CONFIG = "/etc/yesko-secure-tunnel"
 WORKER_CONFIG = "/etc/yesko-secure-worker"
-SOCKET = "/run/yesko-secure-tunnel/mcp.sock"
+RUNTIME_PARENT = "/run/yesko-secure-tunnel"
+OWNER_RUNTIME = RUNTIME_PARENT + "/owner"
+SOCKET = OWNER_RUNTIME + "/mcp.sock"
 KEY_SOURCE = CONFIG + "/runtime-api-key"
 HEALTH_DIR = "yesko-secure-supervisor"
 FD_NAME = "yesko-secure-mcp"
@@ -147,7 +149,6 @@ def render(tunnel_id, desktop_uid, desktop_gid, supervisor_uid, supervisor_gid,
                 "command": shlex.join([
                     "/usr/bin/env", "-i", "PATH=/usr/bin:/bin",
                     LIBEXEC + "/Yesko", "web", "secure-shim",
-                    "--supervisor-gid", str(supervisor_gid),
                 ]),
             }],
             "stdio_send_initialized_notification": True,
@@ -167,7 +168,6 @@ def render(tunnel_id, desktop_uid, desktop_gid, supervisor_uid, supervisor_gid,
     fd_env = ' "LISTEN_PID=${LISTEN_PID}" "LISTEN_FDS=${LISTEN_FDS}" "LISTEN_FDNAMES=${LISTEN_FDNAMES}"'
     worker_args = [
         LIBEXEC + "/Yesko", "web", "secure-socket", "--web-config", WORKER_CONFIG + "/profile.json",
-        "--supervisor-uid", str(supervisor_uid),
     ]
     worker_exec = (
         "/usr/bin/env -i " + " ".join(map(systemd_arg, desktop_env))
@@ -177,44 +177,51 @@ def render(tunnel_id, desktop_uid, desktop_gid, supervisor_uid, supervisor_gid,
         "client.yaml": json.dumps(profile, ensure_ascii=False, indent=2) + "\n",
         "profile.json": json.dumps(worker, ensure_ascii=False, indent=2) + "\n",
         "workspace-policy.json": json.dumps(policy, ensure_ascii=False, indent=2) + "\n",
+        "transport.json": json.dumps({
+            "version": 1,
+            "owner_uid": desktop_uid, "owner_gid": desktop_gid,
+            "supervisor_uid": supervisor_uid, "supervisor_gid": supervisor_gid,
+        }, indent=2) + "\n",
+        # Root provisions this one delegated leaf before user socket startup.
+        # The setgid directory supplies the socket group without adding the
+        # desktop account to the supervisor's group.
+        "yesko-secure-tunnel.conf": (
+            f"d {RUNTIME_PARENT} 0755 root root -\n"
+            f"d {OWNER_RUNTIME} 02710 {desktop_uid} {supervisor_gid} -\n"
+        ),
         "yesko-secure-tunnel.socket": f"""[Unit]
 Description=Yesko private Unix socket for the dedicated ChatGPT tunnel
+ConditionUser={desktop_uid}
+ConditionPathIsDirectory={OWNER_RUNTIME}
 
 [Socket]
 ListenStream={SOCKET}
-SocketUser=root
-SocketGroup={ACCOUNT}
 SocketMode=0660
-DirectoryMode=0755
 RemoveOnStop=yes
 Accept=no
 Service=yesko-secure-worker.service
 FileDescriptorName={FD_NAME}
+
+[Install]
+WantedBy=sockets.target
 """,
         "yesko-secure-worker.service": f"""[Unit]
 Description=Yesko owner Web worker for a private Secure MCP Tunnel
+ConditionUser={desktop_uid}
 Requires=yesko-secure-tunnel.socket
 After=yesko-secure-tunnel.socket
 
 [Service]
 Type=simple
-User={desktop_uid}
-Group={desktop_gid}
 ExecStart={worker_exec}
 UMask=0077
 NoNewPrivileges=no
-AmbientCapabilities=
-ProtectSystem=full
-ProtectProc=invisible
-InaccessiblePaths=-{CONFIG} -/run/credentials/yesko-secure-tunnel.service
 LimitCORE=0
 KillMode=control-group
 TimeoutStopSec=15s
 """,
         "yesko-secure-tunnel.service": f"""[Unit]
 Description=Yesko ChatGPT Secure MCP Tunnel supervisor
-Requires=yesko-secure-tunnel.socket
-After=yesko-secure-tunnel.socket
 
 [Service]
 Type=simple
@@ -291,7 +298,7 @@ def main(argv=None):
         parser.error(str(error))
     except OSError:
         parser.error("could not verify the selected Web config or stage a fresh directory")
-    print(f"Staged six files for operator review at {staged}. Nothing was installed or started.")
+    print(f"Staged eight files for operator review at {staged}. Nothing was installed or started.")
     return 0
 
 

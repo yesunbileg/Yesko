@@ -7,7 +7,7 @@ use std::{
     io::{self, Read},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
+        unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -21,6 +21,10 @@ const SECURE_TUNNEL_UNIT: &str = "yesko-secure-tunnel.service";
 const SECURE_SOCKET_UNIT: &str = "yesko-secure-tunnel.socket";
 const SECURE_WORKER_UNIT: &str = "yesko-secure-worker.service";
 const SECURE_SUPERVISOR_USER: &str = "yesko-tunnel";
+const SYSTEM_SUPERVISOR_FRAGMENT: &str = "/etc/systemd/system/yesko-secure-tunnel.service";
+const USER_SOCKET_FRAGMENT: &str = "/etc/systemd/user/yesko-secure-tunnel.socket";
+const USER_WORKER_FRAGMENT: &str = "/etc/systemd/user/yesko-secure-worker.service";
+const OWNER_SOCKET_PATH: &str = "/run/yesko-secure-tunnel/owner/mcp.sock";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const COMMON: &[&str] = &["--no-pager", "--no-ask-password"];
 const SHOW: &[&str] = &[
@@ -45,7 +49,7 @@ const SHOW_SECURE_TUNNEL: &[&str] = &[
     "--property=InvocationID",
     SECURE_TUNNEL_UNIT,
 ];
-const SHOW_ISOLATED_SECURE_TUNNEL: &[&str] = &[
+const SHOW_ISOLATED_SECURE_FIELDS: &[&str] = &[
     "show",
     "--all",
     "--property=Id",
@@ -55,13 +59,15 @@ const SHOW_ISOLATED_SECURE_TUNNEL: &[&str] = &[
     "--property=MainPID",
     "--property=InvocationID",
     "--property=User",
-    SECURE_TUNNEL_UNIT,
-    SECURE_SOCKET_UNIT,
-    SECURE_WORKER_UNIT,
+    "--property=Group",
+    "--property=FragmentPath",
+    "--property=DropInPaths",
+    "--property=NeedDaemonReload",
+    "--property=ControlGroup",
 ];
 const TRY_RESTART: &[&str] = &["--job-mode=fail", "try-restart", UNIT];
 const PROBE_BUDGET: Duration = Duration::from_secs(3);
-const SECURE_TUNNEL_PROBE_BUDGET: Duration = Duration::from_millis(750);
+const SECURE_TUNNEL_PROBE_BUDGET: Duration = Duration::from_secs(2);
 const RESTART_BUDGET: Duration = Duration::from_secs(20);
 const READINESS_BUDGET: Duration = Duration::from_secs(6);
 const MAX_STDOUT: usize = 8 * 1024;
@@ -210,17 +216,25 @@ pub(super) enum SecureServices {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct IsolatedSecureReceipt {
-    supervisor: ManagedDaemon,
-    socket_invocation: String,
-    worker: Option<ManagedDaemon>,
+struct SecureProcessReceipt {
+    daemon: ManagedDaemon,
+    cgroup: String,
 }
 
-fn parse_isolated_secure_receipt(text: &str, owner: u32) -> Option<IsolatedSecureReceipt> {
-    let fields: Vec<BTreeMap<&str, &str>> = text
+#[derive(Debug, Eq, PartialEq)]
+struct IsolatedSecureReceipt {
+    supervisor: SecureProcessReceipt,
+    socket_invocation: String,
+    worker: Option<SecureProcessReceipt>,
+}
+
+type SecureUnitFields<'a> = BTreeMap<&'a str, &'a str>;
+
+fn parse_secure_units(text: &str, count: usize) -> Option<Vec<SecureUnitFields<'_>>> {
+    let units = text
         .trim()
         .split("\n\n")
-        .take(4)
+        .take(count + 1)
         .map(|part| {
             let mut entries = BTreeMap::new();
             for line in part.lines() {
@@ -233,6 +247,11 @@ fn parse_isolated_secure_receipt(text: &str, owner: u32) -> Option<IsolatedSecur
                         | "MainPID"
                         | "InvocationID"
                         | "User"
+                        | "Group"
+                        | "FragmentPath"
+                        | "DropInPaths"
+                        | "NeedDaemonReload"
+                        | "ControlGroup"
                 ) || entries.insert(name, value).is_some()
                 {
                     return None;
@@ -240,20 +259,84 @@ fn parse_isolated_secure_receipt(text: &str, owner: u32) -> Option<IsolatedSecur
             }
             Some(entries)
         })
-        .collect::<Option<_>>()?;
-    if fields.len() != 3 || owner == 0 {
+        .collect::<Option<Vec<_>>>()?;
+    (units.len() == count).then_some(units)
+}
+
+fn secure_invocation(fields: &SecureUnitFields<'_>) -> Option<String> {
+    let id = fields.get("InvocationID")?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !id.bytes().all(|b| b == b'0'))
+        .then(|| id.to_ascii_lowercase())
+}
+
+fn verified_unit(fields: &SecureUnitFields<'_>, unit: &str, fragment: &str) -> bool {
+    fields.get("Id").copied() == Some(unit)
+        && fields.get("LoadState") == Some(&"loaded")
+        && fields.get("FragmentPath").copied() == Some(fragment)
+        && fields.get("DropInPaths") == Some(&"")
+        && fields.get("NeedDaemonReload") == Some(&"no")
+}
+
+fn running_secure_process(fields: &SecureUnitFields<'_>) -> Option<SecureProcessReceipt> {
+    if fields.get("ActiveState") != Some(&"active") || fields.get("SubState") != Some(&"running") {
         return None;
     }
-    let unit = |id: &str| {
-        fields.iter().find(|fields| {
-            fields.get("Id") == Some(&id) && fields.get("LoadState") == Some(&"loaded")
+    let pid = fields.get("MainPID")?.parse::<u32>().ok()?;
+    (2..=i32::MAX as u32)
+        .contains(&pid)
+        .then_some(SecureProcessReceipt {
+            daemon: ManagedDaemon {
+                pid,
+                invocation_id: secure_invocation(fields)?,
+            },
+            cgroup: fields.get("ControlGroup")?.to_string(),
         })
+}
+
+fn owner_worker_cgroup(cgroup: &str, owner: u32) -> bool {
+    let prefix = format!("/user.slice/user-{owner}.slice/user@{owner}.service/");
+    let Some(relative) = cgroup.strip_prefix(&prefix) else {
+        return false;
     };
-    let supervisor = unit(SECURE_TUNNEL_UNIT)?;
-    let socket = unit(SECURE_SOCKET_UNIT)?;
-    let worker = unit(SECURE_WORKER_UNIT)?;
-    if supervisor.get("User") != Some(&SECURE_SUPERVISOR_USER)
-        || worker.get("User")?.parse::<u32>().ok() != Some(owner)
+    let mut parts = relative.rsplit('/');
+    if parts.next() != Some(SECURE_WORKER_UNIT) {
+        return false;
+    }
+    // Systemd normally uses app.slice; also allow its genuine direct
+    // child service or a nested user slice, rather than a system service.
+    parts.all(|part| {
+        part.len() > ".slice".len()
+            && part.ends_with(".slice")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
+}
+
+fn parse_isolated_secure_receipt(
+    system: &str,
+    user: &str,
+    owner: u32,
+) -> Option<IsolatedSecureReceipt> {
+    if owner == 0 {
+        return None;
+    }
+    let system = parse_secure_units(system, 1)?;
+    let user = parse_secure_units(user, 2)?;
+    let supervisor = &system[0];
+    let socket = user
+        .iter()
+        .find(|u| u.get("Id") == Some(&SECURE_SOCKET_UNIT))?;
+    let worker = user
+        .iter()
+        .find(|u| u.get("Id") == Some(&SECURE_WORKER_UNIT))?;
+    if !verified_unit(supervisor, SECURE_TUNNEL_UNIT, SYSTEM_SUPERVISOR_FRAGMENT)
+        || !verified_unit(socket, SECURE_SOCKET_UNIT, USER_SOCKET_FRAGMENT)
+        || !verified_unit(worker, SECURE_WORKER_UNIT, USER_WORKER_FRAGMENT)
+        || supervisor.get("User") != Some(&SECURE_SUPERVISOR_USER)
+        || supervisor.get("Group") != Some(&SECURE_SUPERVISOR_USER)
+        || worker.get("User") != Some(&"")
+        || worker.get("Group") != Some(&"")
         || socket.get("ActiveState") != Some(&"active")
         || !matches!(
             socket.get("SubState").copied(),
@@ -262,38 +345,27 @@ fn parse_isolated_secure_receipt(text: &str, owner: u32) -> Option<IsolatedSecur
     {
         return None;
     }
-    let invocation = |fields: &BTreeMap<&str, &str>| {
-        let id = fields.get("InvocationID")?;
-        (id.len() == 32
-            && id.bytes().all(|b| b.is_ascii_hexdigit())
-            && !id.bytes().all(|b| b == b'0'))
-        .then(|| id.to_ascii_lowercase())
-    };
-    let running = |fields: &BTreeMap<&str, &str>| {
-        if fields.get("ActiveState") != Some(&"active")
-            || fields.get("SubState") != Some(&"running")
-        {
-            return None;
-        }
-        let pid = fields.get("MainPID")?.parse::<u32>().ok()?;
-        (2..=i32::MAX as u32)
-            .contains(&pid)
-            .then_some(ManagedDaemon {
-                pid,
-                invocation_id: invocation(fields)?,
-            })
-    };
+    let supervisor = running_secure_process(supervisor)?;
+    if supervisor.cgroup != format!("/system.slice/{SECURE_TUNNEL_UNIT}") {
+        return None;
+    }
     let worker = match (
         worker.get("ActiveState").copied(),
         worker.get("SubState").copied(),
     ) {
-        (Some("active"), Some("running")) => Some(running(worker)?),
+        (Some("active"), Some("running")) => {
+            let worker = running_secure_process(worker)?;
+            if !owner_worker_cgroup(&worker.cgroup, owner) {
+                return None;
+            }
+            Some(worker)
+        }
         (Some("inactive"), Some("dead")) if worker.get("MainPID") == Some(&"0") => None,
         _ => return None,
     };
     Some(IsolatedSecureReceipt {
-        supervisor: running(supervisor)?,
-        socket_invocation: invocation(socket)?,
+        supervisor,
+        socket_invocation: secure_invocation(socket)?,
         worker,
     })
 }
@@ -303,41 +375,219 @@ fn proc_owner(pid: u32) -> Option<u32> {
     meta.is_dir().then(|| meta.uid())
 }
 
-fn isolated_secure_services(owner: u32) -> Option<SecureServices> {
-    let deadline = Instant::now() + SECURE_TUNNEL_PROBE_BUDGET;
-    let inspect = || {
-        let output = systemctl_call(None, SHOW_ISOLATED_SECURE_TUNNEL, deadline).ok()?;
-        parse_isolated_secure_receipt(&output, owner)
-    };
-    let before = inspect()?;
-    if !proc_owner(before.supervisor.pid).is_some_and(|uid| uid != 0 && uid != owner)
-        || before
-            .worker
-            .as_ref()
-            .is_some_and(|worker| proc_owner(worker.pid) != Some(owner))
-        || !inspect().is_some_and(|after| after == before)
-    {
-        return None;
-    }
-    // Reuse the now-confirmed worker receipt instead of assuming this
-    // socket-activated worker runs while waiting for its first request.
-    Some(SecureServices::Isolated {
-        worker_pid: before.worker.map(|worker| worker.pid),
+fn root_ancestors(path: &Path) -> bool {
+    path.ancestors().skip(1).all(|ancestor| {
+        fs::symlink_metadata(ancestor).is_ok_and(|meta| {
+            meta.is_dir() && meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0
+        })
     })
 }
 
-/// Probe the fixed-name isolated system services and the legacy owner user
-/// canary independently from the Local engine. No config, logs or key data.
-pub(super) fn observe_secure_services() -> SecureServices {
-    // SAFETY: reading the effective uid has no memory effects.
-    let owner = unsafe { libc::geteuid() };
-    isolated_secure_services(owner).unwrap_or_else(|| {
-        if secure_canary_running(owner) {
-            SecureServices::Canary
-        } else {
-            SecureServices::Unverified
-        }
+fn reviewed_root_file(path: &Path, mode: u32) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (root_ancestors(path)
+        && meta.is_file()
+        && meta.uid() == 0
+        && meta.gid() == 0
+        && meta.nlink() == 1
+        && meta.permissions().mode() & 0o7777 == mode)
+        .then_some((meta.dev(), meta.ino()))
+}
+
+fn owner_socket_stamp(owner: u32, supervisor_gid: u32) -> Option<(u64, u64)> {
+    let path = Path::new(OWNER_SOCKET_PATH);
+    let owner_dir = path.parent()?;
+    let root_dir = owner_dir.parent()?;
+    let outer = fs::symlink_metadata(root_dir).ok()?;
+    let inner = fs::symlink_metadata(owner_dir).ok()?;
+    let socket = fs::symlink_metadata(path).ok()?;
+    (root_ancestors(root_dir)
+        && outer.is_dir()
+        && outer.uid() == 0
+        && outer.gid() == 0
+        && outer.permissions().mode() & 0o7777 == 0o755
+        && inner.is_dir()
+        && inner.uid() == owner
+        && inner.gid() == supervisor_gid
+        && inner.permissions().mode() & 0o7777 == 0o2710
+        && socket.file_type().is_socket()
+        && socket.uid() == owner
+        && socket.gid() == supervisor_gid
+        && socket.permissions().mode() & 0o7777 == 0o660)
+        .then_some((socket.dev(), socket.ino()))
+}
+
+fn read_proc_metadata(path: &Path) -> Option<String> {
+    const MAX: usize = 32768;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take((MAX + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn kernel_ids_match(status: &str, uid: u32, gid: u32) -> bool {
+    let check = |prefix: &str, expected: u32| {
+        let mut fields = status.lines().filter_map(|line| line.strip_prefix(prefix));
+        let Some(ids) = fields.next() else {
+            return false;
+        };
+        let ids = ids
+            .split_ascii_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>();
+        ids.is_ok_and(|ids| ids == [expected; 4]) && fields.next().is_none()
+    };
+    check("Uid:", uid) && check("Gid:", gid)
+}
+
+fn kernel_cgroup_matches(cgroups: &str, expected: &str) -> bool {
+    let mut unified = cgroups.lines().filter_map(|line| line.strip_prefix("0::"));
+    unified.next() == Some(expected) && unified.next().is_none()
+}
+
+fn verify_secure_pid(process: &SecureProcessReceipt, uid: u32, gid: u32) -> bool {
+    let pid = process.daemon.pid;
+    if proc_owner(pid) != Some(uid) {
+        return false;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    read_proc_metadata(&proc_dir.join("status"))
+        .is_some_and(|status| kernel_ids_match(&status, uid, gid))
+        && read_proc_metadata(&proc_dir.join("cgroup"))
+            .is_some_and(|cgroups| kernel_cgroup_matches(&cgroups, &process.cgroup))
+}
+
+fn verify_owner_worker_image(pid: u32) -> bool {
+    let expected = Path::new("/usr/local/libexec/yesko-secure-tunnel/Yesko");
+    let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    reviewed_root_file(expected, 0o755).is_some_and(|stamp| {
+        fs::read_link(&proc_exe).is_ok_and(|image| image == expected)
+            && fs::metadata(proc_exe).is_ok_and(|meta| (meta.dev(), meta.ino()) == stamp)
     })
+}
+
+fn absent_path(path: &str) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn show_scoped_units(
+    runtime: Option<&Path>,
+    units: &[&str],
+    deadline: Instant,
+) -> io::Result<String> {
+    let mut args = SHOW_ISOLATED_SECURE_FIELDS.to_vec();
+    args.extend_from_slice(units);
+    systemctl_call(runtime, &args, deadline)
+}
+
+fn no_loaded_system_units(units: &[&str], deadline: Instant) -> bool {
+    let mut args = vec!["list-units", "--all", "--plain", "--no-legend", "--full"];
+    args.extend_from_slice(units);
+    systemctl_call(None, &args, deadline).is_ok_and(|out| out.trim().is_empty())
+}
+
+fn isolated_secure_services(
+    owner: u32,
+    owner_gid: u32,
+    supervisor_uid: u32,
+    supervisor_gid: u32,
+) -> Option<SecureServices> {
+    let runtime = private_runtime(owner).ok()?;
+    if runtime != PathBuf::from(format!("/run/user/{owner}")) {
+        return None;
+    }
+    for fragment in [
+        SYSTEM_SUPERVISOR_FRAGMENT,
+        USER_SOCKET_FRAGMENT,
+        USER_WORKER_FRAGMENT,
+    ] {
+        reviewed_root_file(Path::new(fragment), 0o644)?;
+    }
+    let retired = || {
+        absent_path("/etc/systemd/system/yesko-secure-tunnel.socket")
+            && absent_path("/etc/systemd/system/yesko-secure-worker.service")
+            && absent_path("/run/yesko-secure-tunnel/mcp.sock")
+    };
+    if !retired() {
+        return None;
+    }
+    let deadline = Instant::now() + SECURE_TUNNEL_PROBE_BUDGET;
+    let inspect = || {
+        // A system unit and a user unit with the same name are not equivalent;
+        // the desktop worker must be observed from the real owner manager.
+        if !no_loaded_system_units(&[SECURE_SOCKET_UNIT, SECURE_WORKER_UNIT], deadline) {
+            return None;
+        }
+        let system = show_scoped_units(None, &[SECURE_TUNNEL_UNIT], deadline).ok()?;
+        let user = show_scoped_units(
+            Some(&runtime),
+            &[SECURE_SOCKET_UNIT, SECURE_WORKER_UNIT],
+            deadline,
+        )
+        .ok()?;
+        parse_isolated_secure_receipt(&system, &user, owner)
+    };
+    let verify = |receipt: &IsolatedSecureReceipt| {
+        verify_secure_pid(&receipt.supervisor, supervisor_uid, supervisor_gid)
+            && receipt.worker.as_ref().is_none_or(|worker| {
+                verify_secure_pid(worker, owner, owner_gid)
+                    && verify_owner_worker_image(worker.daemon.pid)
+            })
+    };
+    let socket = owner_socket_stamp(owner, supervisor_gid)?;
+    let before = inspect()?;
+    if !verify(&before)
+        || !inspect().is_some_and(|after| after == before && verify(&after))
+        || owner_socket_stamp(owner, supervisor_gid) != Some(socket)
+        || !retired()
+        || !yesko_mcp::secure_tunnel_socket::load_transport_identity().is_ok_and(|identity| {
+            identity.owner_uid() == owner
+                && identity.owner_gid() == owner_gid
+                && identity.supervisor_uid() == supervisor_uid
+                && identity.supervisor_gid() == supervisor_gid
+        })
+    {
+        return None;
+    }
+    Some(SecureServices::Isolated {
+        worker_pid: before.worker.map(|worker| worker.daemon.pid),
+    })
+}
+
+/// Local observation only: never infer a live ChatGPT connection or an OS
+/// authorization decision. A malformed full-route pin is not a canary.
+pub(super) fn observe_secure_services() -> SecureServices {
+    // SAFETY: reading effective process identities has no memory effects.
+    let owner = unsafe { libc::geteuid() };
+    if owner == 0 {
+        return SecureServices::Unverified;
+    }
+    match yesko_mcp::secure_tunnel_socket::load_transport_identity() {
+        Ok(identity) => isolated_secure_services(
+            identity.owner_uid(),
+            identity.owner_gid(),
+            identity.supervisor_uid(),
+            identity.supervisor_gid(),
+        )
+        .unwrap_or_default(),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && no_loaded_system_units(
+                    &[SECURE_TUNNEL_UNIT, SECURE_SOCKET_UNIT, SECURE_WORKER_UNIT],
+                    Instant::now() + SECURE_TUNNEL_PROBE_BUDGET,
+                )
+                && secure_canary_running(owner) =>
+        {
+            SecureServices::Canary
+        }
+        _ => SecureServices::Unverified,
+    }
 }
 
 fn secure_canary_running(owner: u32) -> bool {
@@ -627,48 +877,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn isolated_secure_tunnel_accepts_socket_idle_and_owner_worker_only() {
+    fn mixed_owner_receipt_fixture() -> (String, String) {
         let supervisor = format!(
-            "{}User=yesko-tunnel\n",
-            show_output(101, OLD).replace(UNIT, SECURE_TUNNEL_UNIT)
-        );
+        "Id={SECURE_TUNNEL_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=101\nInvocationID={OLD}\nUser=yesko-tunnel\nGroup=yesko-tunnel\nFragmentPath=/etc/systemd/system/{SECURE_TUNNEL_UNIT}\nDropInPaths=\nNeedDaemonReload=no\nControlGroup=/system.slice/{SECURE_TUNNEL_UNIT}\n"
+    );
         let socket = format!(
-            "Id={SECURE_SOCKET_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=listening\nInvocationID={NEW}\n"
+        "Id={SECURE_SOCKET_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=listening\nInvocationID={NEW}\nFragmentPath=/etc/systemd/user/{SECURE_SOCKET_UNIT}\nDropInPaths=\nNeedDaemonReload=no\n",
+    );
+        let worker = format!(
+        "Id={SECURE_WORKER_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=102\nInvocationID={NEW}\nUser=\nGroup=\nFragmentPath=/etc/systemd/user/{SECURE_WORKER_UNIT}\nDropInPaths=\nNeedDaemonReload=no\nControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/{SECURE_WORKER_UNIT}\n"
+    );
+        (supervisor, format!("{socket}\n{worker}"))
+    }
+
+    #[test]
+    fn owner_manager_receipts_must_be_accepted() {
+        let (system, user) = mixed_owner_receipt_fixture();
+        let parsed = parse_isolated_secure_receipt(&system, &user, 1000).unwrap();
+        assert_eq!(parsed.supervisor.daemon, receipt(101, OLD));
+        assert_eq!(parsed.worker.unwrap().daemon, receipt(102, NEW));
+        let idle = user.replace(
+            "ActiveState=active\nSubState=running\nMainPID=102",
+            "ActiveState=inactive\nSubState=dead\nMainPID=0",
         );
-        let idle = format!(
-            "Id={SECURE_WORKER_UNIT}\nLoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nUser=1000\n"
-        );
-        let active = format!(
-            "{}User=1000\n",
-            show_output(102, NEW).replace(UNIT, SECURE_WORKER_UNIT)
-        );
-        let capture = |worker: &str| format!("{supervisor}\n{socket}\n{worker}");
-        assert_eq!(
-            parse_isolated_secure_receipt(&capture(&idle), 1000)
-                .unwrap()
-                .worker,
-            None
-        );
-        assert_eq!(
-            parse_isolated_secure_receipt(&capture(&active), 1000)
-                .unwrap()
-                .worker,
-            Some(receipt(102, NEW))
-        );
-        let system = capture(&active);
+        assert!(parse_isolated_secure_receipt(&system, &idle, 1000)
+            .unwrap()
+            .worker
+            .is_none());
+
+        // A mixed topology uses one system unit and exactly the two user units;
+        // old system units or unexpected user units do not count as this route.
         for invalid in [
-            system.replace("User=yesko-tunnel", "User=1000"),
-            system.replace("User=1000", "User=1001"),
-            system.replace("SubState=listening", "SubState=dead"),
-            system.replace(SECURE_SOCKET_UNIT, "unrelated.socket"),
-            system.replace(SECURE_WORKER_UNIT, SECURE_TUNNEL_UNIT),
-            system.replace("MainPID=102", "MainPID=0"),
-            system.clone() + "\nId=other.service\n",
+            system.replace("User=yesko-tunnel", "User="),
+            system.replace("Group=yesko-tunnel", "Group=1000"),
+            system.replace("/etc/systemd/system/", "/etc/systemd/user/"),
+            system.replace(
+                "DropInPaths=",
+                "DropInPaths=/etc/systemd/system/override.conf",
+            ),
+            system.replace("ControlGroup=/system.slice/", "ControlGroup=/user.slice/"),
+            format!("{system}\n{user}"),
         ] {
-            assert!(parse_isolated_secure_receipt(&invalid, 1000).is_none());
+            assert!(parse_isolated_secure_receipt(&invalid, &user, 1000).is_none());
         }
-        assert!(parse_isolated_secure_receipt(&system, 0).is_none());
+        for invalid in [
+            user.replace("User=\n", "User=1000\n"),
+            user.replace("Group=\n", "Group=1000\n"),
+            user.replace("/etc/systemd/user/", "/etc/systemd/system/"),
+            user.replace("NeedDaemonReload=no", "NeedDaemonReload=yes"),
+            user.replace("DropInPaths=", "DropInPaths=/tmp/override.conf"),
+            user.replace("user@1000.service", "user@1001.service"),
+            user.replace(
+                "ControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/",
+                "ControlGroup=/system.slice/",
+            ),
+            user.replace("SubState=listening", "SubState=dead"),
+            user.replace("MainPID=102", "MainPID=0"),
+            format!("{user}\nId=unrelated.service\n"),
+        ] {
+            assert!(parse_isolated_secure_receipt(&system, &invalid, 1000).is_none());
+        }
+        assert!(parse_isolated_secure_receipt(&system, &user, 0).is_none());
+        assert!(parse_isolated_secure_receipt(&system, &user, 1001).is_none());
+    }
+
+    #[test]
+    fn actual_uid_gid_and_manager_cgroup_are_required() {
+        let status = "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+        assert!(kernel_ids_match(status, 1000, 1000));
+        assert!(!kernel_ids_match(status, 1001, 1000));
+        assert!(!kernel_ids_match(status, 1000, 1001));
+        assert!(!kernel_ids_match(
+            &format!("{status}Uid:\t1000\n"),
+            1000,
+            1000
+        ));
+        assert!(!kernel_ids_match(
+            "Uid:\t1000\t0\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n",
+            1000,
+            1000
+        ));
+
+        let actual =
+            format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{SECURE_WORKER_UNIT}");
+        assert!(owner_worker_cgroup(&actual, 1000));
+        assert!(!owner_worker_cgroup(&actual, 1001));
+        assert!(!owner_worker_cgroup(
+            &format!("/system.slice/{SECURE_WORKER_UNIT}"),
+            1000
+        ));
+        assert!(kernel_cgroup_matches(&format!("0::{actual}\n"), &actual));
+        assert!(!kernel_cgroup_matches(
+            &format!("0::/system.slice/{SECURE_WORKER_UNIT}\n"),
+            &actual
+        ));
+        assert!(!kernel_cgroup_matches(
+            &format!("0::{actual}\n0::{actual}\n"),
+            &actual
+        ));
     }
 
     #[derive(Default)]
