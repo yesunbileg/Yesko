@@ -602,7 +602,7 @@ fn secure_service_and_tailscale_have_independent_local_statuses() {
     });
     let dashboard = render(&State::default(), &snapshot, 80, 24).rows.join("\n");
     assert!(dashboard.contains("LOCAL NOT VERIFIED"), "{dashboard}");
-    assert!(dashboard.contains("SECURE SVC ACTIVE"), "{dashboard}");
+    assert!(dashboard.contains("SECURE SVC LOCAL"), "{dashboard}");
     assert!(dashboard.contains("TAILSCALE UNVERIFIED"), "{dashboard}");
     assert!(!dashboard.contains("CHATGPT CONNECTED"), "{dashboard}");
     for (width, height, tailscale) in [
@@ -614,7 +614,7 @@ fn secure_service_and_tailscale_have_independent_local_statuses() {
         let compact = render(&State::default(), &snapshot, width, height)
             .rows
             .join("\n");
-        assert!(compact.contains("SECURE SVC ACTIVE"), "{compact}");
+        assert!(compact.contains("SECURE SVC LOCAL"), "{compact}");
         assert!(compact.contains(tailscale), "{compact}");
     }
 
@@ -646,7 +646,7 @@ fn secure_service_and_tailscale_have_independent_local_statuses() {
     let dashboard = render(&State::default(), &opposite, 80, 24).rows.join("\n");
     assert!(dashboard.contains("SECURE UNVERIFIED"), "{dashboard}");
     assert!(dashboard.contains("TAILSCALE LOCAL OK"), "{dashboard}");
-    assert!(!dashboard.contains("SECURE SVC ACTIVE"), "{dashboard}");
+    assert!(!dashboard.contains("SECURE SVC LOCAL"), "{dashboard}");
 }
 
 #[test]
@@ -672,7 +672,7 @@ fn dashboard_combines_observed_activity_without_mixing_connection_state() {
     });
     let dashboard = render(&State::default(), &active, 80, 24).rows.join("\n");
     for wanted in [
-        "SECURE SVCS ACTIVE",
+        "SECURE SVCS LOCAL",
         "TAILSCALE LOCAL OK",
         "SECURE REQ 11",
         "SEC Terminal",

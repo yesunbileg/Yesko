@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 
-from full_plan import ACCOUNT, CONFIG, FD_NAME, KEY_SOURCE, LIBEXEC, WORKER_CONFIG, account_ids
+from full_plan import ACCOUNT, CONFIG, FD_NAME, KEY_SOURCE, LIBEXEC, RESUME_UNIT, WORKER_CONFIG, account_ids
 from profile import literal_path
 
 
@@ -88,7 +88,7 @@ def read_transport():
 
 
 def unit_directory(unit):
-    return UNIT_DIRECTORY if unit == UNITS[1] else USER_UNIT_DIRECTORY
+    return UNIT_DIRECTORY if unit in (UNITS[1], RESUME_UNIT) else USER_UNIT_DIRECTORY
 
 
 def check_installed(plan, desktop_uid, desktop_gid, tunnel_uid, tunnel_gid):
@@ -99,7 +99,7 @@ def check_installed(plan, desktop_uid, desktop_gid, tunnel_uid, tunnel_gid):
         raise ValueError("reviewed plan must be an owner-private 0700 directory")
     for filename in PROGRAMS:
         root_path(Path(LIBEXEC) / filename, mode=0o755)
-    for filename in (*UNITS, "client.yaml", "transport.json", "yesko-secure-tunnel.conf"):
+    for filename in (*UNITS, RESUME_UNIT, "client.yaml", "transport.json", "yesko-secure-tunnel.conf"):
         installed_dir = (
             Path(CONFIG) if filename == "client.yaml" else
             Path(WORKER_CONFIG) if filename == "transport.json" else
@@ -109,6 +109,10 @@ def check_installed(plan, desktop_uid, desktop_gid, tunnel_uid, tunnel_gid):
         root_path(target, mode=0o644)
         if bounded_read(plan / filename) != bounded_read(target):
             raise ValueError(f"installed file differs from the reviewed plan: {filename}")
+    resume_link = UNIT_DIRECTORY / "sleep.target.wants" / RESUME_UNIT
+    root_path(resume_link, kind=stat.S_ISLNK)
+    if Path(os.readlink(resume_link)) not in (UNIT_DIRECTORY / RESUME_UNIT, Path("..") / RESUME_UNIT):
+        raise ValueError("unexpected sleep.target activation link for the reviewed resume unit")
     if read_transport() != {"version": 1, "owner_uid": desktop_uid, "owner_gid": desktop_gid,
                             "supervisor_uid": tunnel_uid, "supervisor_gid": tunnel_gid}:
         raise ValueError("root-installed transport identities differ from the checked accounts")
@@ -130,7 +134,7 @@ def check_installed(plan, desktop_uid, desktop_gid, tunnel_uid, tunnel_gid):
 
 
 def unit_properties(unit, names, *, manager=None, allow_missing=False):
-    manager = manager or ("system" if unit == UNITS[1] else "user")
+    manager = manager or ("system" if unit_directory(unit) == UNIT_DIRECTORY else "user")
     if manager not in ("system", "user"):
         raise ValueError("unexpected service manager")
     command = ["/usr/bin/systemctl", "--" + manager, "show", "--no-pager", "--all",
@@ -350,6 +354,7 @@ def main(argv=None):
             print("Exact owner-manager socket active; dedicated group and retired system route verified.")
 
         if options.check_runtime:
+            exact_fragment(RESUME_UNIT, unit_properties(RESUME_UNIT, fragment_fields))
             owner_inheritable = read_owner_manager_inheritable(uid, gid)
             fields = ("ActiveState", "SubState", "MainPID", "User", "Group", "NoNewPrivileges", "ControlGroup", *fragment_fields)
             for unit, user, group, worker_uid, worker_gid, role in (

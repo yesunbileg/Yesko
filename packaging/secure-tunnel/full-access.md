@@ -183,7 +183,7 @@ UD, Local or Tailscale units or keys.
      --output /absolute/path/to/new-reviewed-plan
    ```
 
-   This stages **eight files** in a mode 0700 directory. It changes no
+   This stages **nine files** in a mode 0700 directory. It changes no
    system config and accepts no key. Optional `--desktop-session` pins
    the active Wayland and, if present, Hyprland session names in the
    worker only. It does not copy cookies, provider keys or bus addresses
@@ -199,7 +199,7 @@ UD, Local or Tailscale units or keys.
    | Staged `profile.json` and `workspace-policy.json` | `/etc/yesko-secure-worker/` (same names) | root:desktop-primary-group 0640 |
    | Staged `transport.json` | `/etc/yesko-secure-worker/transport.json` | root:root 0644 |
    | Staged `yesko-secure-tunnel.conf` | `/etc/tmpfiles.d/yesko-secure-tunnel.conf` | root:root 0644 |
-   | Staged `yesko-secure-tunnel.service` (supervisor only) | `/etc/systemd/system/yesko-secure-tunnel.service` | root:root 0644 |
+   | Staged `yesko-secure-tunnel.service` and `yesko-secure-resume.service` (system manager) | `/etc/systemd/system/` (same names) | root:root 0644 |
    | Staged `yesko-secure-tunnel.socket` and `yesko-secure-worker.service` | `/etc/systemd/user/` (same names) | root:root 0644 |
    | New dedicated runtime key | `/etc/yesko-secure-tunnel/runtime-api-key` | root:root 0400 |
 
@@ -256,9 +256,17 @@ UD, Local or Tailscale units or keys.
    that this isolates them from OS-authorized root access. A root
    operator can adapt to encrypted systemd credentials after reviewing
    the unit adjustments and validating equivalent access separation.
-5. Run the metadata-only preflight as the desktop owner. It checks the
-   eight installed files against the staged plan, verifies the root-pinned
-   identities and owned file modes, and checks that the desktop user
+5. As root, enable the reviewed sleep integration without starting it:
+   `systemctl --system enable yesko-secure-resume.service`. This creates the
+   `sleep.target.wants` link. Don't use `--now` or manually start sleep
+   targets. The oneshot has no resident process. When the sleep
+   transaction releases it, the unit queues a restart only of an already
+   active system supervisor. PID 1 keeps any conflicting stop job, and
+   the action skips shutdown. Canceled sleep can also release the unit.
+   It does not restart a stopped tunnel, the user worker, or other tools.
+6. Run the metadata-only preflight as the desktop owner. It checks the
+   nine installed files and sleep activation link against the staged plan,
+   verifies the root-pinned identities and owned file modes, and checks that the desktop user
    cannot read the key source. It does
    **not** open, hash or display the key:
 
@@ -380,9 +388,24 @@ fixture-only `--expanded-desktop-catalog` expects 31 names as before;
 `--desktop-input-catalog` expects a disposable profile explicitly configured
 with all 34 names. Catalog discovery does not send input or prove GUI effects.
 
+## Updating only sleep recovery
+
+For an existing matching installation, stage and review the new resume unit
+and the nine-file plan; reuse the verified existing credentials, pins, and
+binaries. Install and enable only the new system unit, then rerun preflight
+and verify that ChatGPT can still call a benign tool. This neither restarts
+the running supervisor immediately nor suspends the device. To confirm
+real-world recovery after the owner's next normal wake, check for a new
+supervisor PID and a successful ChatGPT tool call; local readiness alone
+does not verify upstream polling.
+
 ## Rollback
 
-Stop the dedicated system supervisor first, then stop the dedicated
+For just the sleep integration, disable `yesko-secure-resume.service`
+without `--now`, remove only that verified unit, and reload the system
+manager. Restore the prior reviewed plan and use its matching preflight.
+For a full rollback, disable the same resume unit, stop the dedicated
+system supervisor, then stop the dedicated
 user-manager socket and worker. Do not stop unrelated units. Remove or
 retire only verified dedicated staged files and never recursively remove
 the owner-writable runtime leaf as root. For a migration rollback,

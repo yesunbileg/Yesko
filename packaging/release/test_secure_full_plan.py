@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import pwd
 import shlex
+import shutil
+import subprocess
 import stat
 import sys
 import tempfile
@@ -108,6 +110,7 @@ class FullSecurePlanTests(unittest.TestCase):
             "client.yaml", "profile.json", "workspace-policy.json", "transport.json",
             "yesko-secure-tunnel.conf", "yesko-secure-tunnel.socket",
             "yesko-secure-worker.service", "yesko-secure-tunnel.service",
+            "yesko-secure-resume.service",
         })
         self.assertEqual(json.loads(files["transport.json"]), {
             "version": 1, "owner_uid": 1000, "owner_gid": 1000,
@@ -117,6 +120,70 @@ class FullSecurePlanTests(unittest.TestCase):
             "d /run/yesko-secure-tunnel 0755 root root -",
             "d /run/yesko-secure-tunnel/owner 02710 1000 623 -",
         ])
+
+    @unittest.skipUnless(shutil.which("systemctl"), "requires systemd's offline install tool")
+    def test_resume_unit_enables_only_under_sleep_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp).resolve()
+            reviewed = temp / "staged"
+            plan.stage(str(reviewed), self.make())
+            name = "yesko-secure-resume.service"
+            source = reviewed / name
+            self.assertTrue(source.is_file(), "reviewed plan has no post-sleep reconnect unit")
+            units = temp / "root/etc/systemd/system"
+            units.mkdir(parents=True)
+            (units / name).write_bytes(source.read_bytes())
+            subprocess.run(
+                ["systemctl", "--root", str(temp / "root"), "enable", name],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            self.assertEqual(
+                {entry.relative_to(units).as_posix() for entry in units.rglob("*") if entry.is_symlink()},
+                {"sleep.target.wants/yesko-secure-resume.service"},
+            )
+
+    def test_resume_stop_only_enqueues_safe_restart_for_running_system(self):
+        files = self.make()
+        self.assertIn("yesko-secure-resume.service", files, "no post-sleep action was generated")
+        unit = files["yesko-secure-resume.service"]
+        # Execute the exact generated action, replacing only systemd's
+        # external IPC boundary with a recorder. Never talk to host PID 1.
+        (command,) = [line.removeprefix("ExecStop=") for line in unit.splitlines()
+                      if line.startswith("ExecStop=")]
+        argv = shlex.split(command)
+        self.assertEqual(argv[:2], [":/usr/bin/sh", "-c"])
+        self.assertIn("Before=sleep.target", unit)
+        self.assertIn("RemainAfterExit=yes", unit)
+        self.assertIn("StopWhenUnneeded=yes", unit)
+        self.assertNotIn("LoadCredential", unit)
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "calls.jsonl"
+            systemctl = Path(temp) / "fixture-systemctl"
+            systemctl.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['CALL_LOG'], 'a') as out:\n"
+                "    print(json.dumps(sys.argv[1:]), file=out)\n"
+                "if sys.argv[1:] == ['--system', 'is-system-running']:\n"
+                "    print(os.environ['SYSTEM_STATE'])\n"
+                "    sys.exit(os.environ['SYSTEM_STATE'] != 'running')\n"
+            )
+            systemctl.chmod(0o700)
+            action = argv[2].replace("/usr/bin/systemctl", shlex.quote(str(systemctl)))
+            self.assertNotIn("/usr/bin/systemctl", action)
+            for state in ("running", "degraded", "stopping", "offline", "unknown"):
+                with self.subTest(state=state):
+                    log.write_text("")
+                    subprocess.run(
+                        ["/usr/bin/sh", "-c", action], timeout=5, check=True,
+                        env={"CALL_LOG": str(log), "SYSTEM_STATE": state},
+                    )
+                    calls = [json.loads(l) for l in log.read_text().splitlines()]
+                    expected = [["--system", "is-system-running"]]
+                    if state in ("running", "degraded"):
+                        expected.append(["--system", "--no-block", "--job-mode=fail",
+                                         "try-restart", "yesko-secure-tunnel.service"])
+                    self.assertEqual(calls, expected)
 
     def test_transport_manifest_pins_independent_uid_and_gid(self):
         files = self.make(desktop_gid=1001, supervisor_gid=624)

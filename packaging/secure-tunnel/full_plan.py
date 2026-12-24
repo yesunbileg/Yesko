@@ -24,6 +24,7 @@ SOCKET = OWNER_RUNTIME + "/mcp.sock"
 KEY_SOURCE = CONFIG + "/runtime-api-key"
 HEALTH_DIR = "yesko-secure-supervisor"
 FD_NAME = "yesko-secure-mcp"
+RESUME_UNIT = "yesko-secure-resume.service"
 PRIVATE_WEB_STATE = ".yesko-web-private"
 # Existing grants remain explicit; the expanded catalog adds only named tools.
 LEGACY_WEB_TOOL_IDS = frozenset((
@@ -244,6 +245,30 @@ LimitCORE=0
 KillMode=control-group
 TimeoutStopSec=15s
 """,
+        # systemd holds this oneshot through the sleep transaction. Its stop
+        # action only queues a restart of the already active system supervisor;
+        # it never waits on the desktop worker or changes its credentials.
+        RESUME_UNIT: """[Unit]
+Description=Reconnect the Yesko private ChatGPT tunnel after system sleep
+Before=sleep.target
+StopWhenUnneeded=yes
+RefuseManualStart=yes
+RefuseManualStop=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=:/usr/bin/sh -c 'case "$(/usr/bin/systemctl --system is-system-running)" in running|degraded) exec /usr/bin/systemctl --system --no-block --job-mode=fail try-restart yesko-secure-tunnel.service ;; esac'
+TimeoutStartSec=5s
+TimeoutStopSec=5s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=sleep.target
+""",
         "yesko-secure-tunnel.service": f"""[Unit]
 Description=Yesko ChatGPT Secure MCP Tunnel supervisor
 
@@ -322,7 +347,7 @@ def main(argv=None):
         parser.error(str(error))
     except OSError:
         parser.error("could not verify the selected Web config or stage a fresh directory")
-    print(f"Staged eight files for operator review at {staged}. Nothing was installed or started.")
+    print(f"Staged {len(plan)} files for operator review at {staged}. Nothing was installed or started.")
     return 0
 
 

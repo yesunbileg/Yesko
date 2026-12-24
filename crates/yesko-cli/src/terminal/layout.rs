@@ -57,11 +57,12 @@ fn tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
 }
 
 fn secure_tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
+    // Unit state is local evidence, not proof that ChatGPT can reach the tunnel.
     if snapshot["secureTunnelServiceActive"] == true {
         if snapshot["secureTunnelMode"] == "isolated" {
-            ("SECURE SVCS ACTIVE", Tone::Good)
+            ("SECURE SVCS LOCAL", Tone::Notice)
         } else {
-            ("SECURE SVC ACTIVE", Tone::Good)
+            ("SECURE SVC LOCAL", Tone::Notice)
         }
     } else {
         ("SECURE UNVERIFIED", Tone::Muted)
@@ -1908,6 +1909,39 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
 mod donor_render_fixture {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dashboard_does_not_present_local_secure_service_as_verified_connection() {
+        for (mode, label) in [
+            ("isolated", "SECURE SVCS LOCAL"),
+            ("canary", "SECURE SVC LOCAL"),
+        ] {
+            let snapshot = json!({
+                "daemonStatus": "connected", "tunnelStatus": "ready",
+                "secureTunnelServiceActive": true, "secureTunnelMode": mode,
+                "secureTunnelWorkerActive": mode == "isolated",
+            });
+            for (width, height) in [(132, 30), (80, 24), (54, 15)] {
+                let frame = render(&State::default(), &snapshot, width, height);
+                let spans = frame.rows.iter().zip(&frame.styles);
+                assert!(
+                    spans.clone().any(|(line, spans)| spans.iter().any(|span| {
+                        &line[span.start..span.end] == label && span.tone == Tone::Notice
+                    })),
+                    "{mode} Secure service at {width}x{height} must not look like a verified live link",
+                );
+                assert!(
+                    spans
+                        .into_iter()
+                        .any(|(line, spans)| spans.iter().any(|span| {
+                            line[span.start..span.end].contains("FUNNEL LOCAL OK")
+                                && span.tone == Tone::Good
+                        })),
+                    "{width}x{height}: independent local Funnel verification must remain green",
+                );
+            }
+        }
+    }
 
     #[test]
     fn desktop_input_labels_describe_effectful_actions() {

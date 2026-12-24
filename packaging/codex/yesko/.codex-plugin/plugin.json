@@ -6,7 +6,7 @@
   "interface": {
     "displayName": "Yesko",
     "shortDescription": "Yesko Rust MCP tools",
-    "longDescription": "Capture the Wayland desktop and inspect or operate Hyprland windows.",
+    "longDescription": "Capture the Wayland desktop, inspect or operate Hyprland windows, and use typed application and accessibility controls.",
     "category": "Developer Tools",
     "capabilities": [
       "Read",
