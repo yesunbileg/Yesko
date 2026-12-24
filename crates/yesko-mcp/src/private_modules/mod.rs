@@ -186,22 +186,28 @@ fn discovery(body: Value) -> Value {
 }
 fn policy_reason(module: Module, name: &str) -> &'static str {
     match (module, name) {
-        (Module::Messenger,"send_message"|"reply_message"|"react_message") =>
-            "Outbound effects require a trusted approval for the exact action and recipient.",
-        (Module::Messenger,"start_listener"|"stop_listener"|"recover_listener") =>
-            "Persistent listener control is outside the private read-action policy.",
-        (Module::Messenger,"download_captured_media") =>
-            "Writing private media artifacts is not enabled by this module.",
-        (Module::Messenger,_) =>
-            "Broad archive, unscoped update, or online diagnostic action is not enabled.",
-        (Module::Blender,"exec"|"batch") =>
-            "Arbitrary code or composite dispatch is not exposed.",
-        (Module::Blender,"session") =>
-            "The owner selects the Blender resource; callers cannot switch, launch, or close it.",
-        (Module::Blender,"assets"|"file"|"render"|"bake") =>
-            "Unrestricted external assets, file I/O, exports and render jobs are not exposed.",
-        (Module::Blender,_) =>
-            "This native operation has no approved bounded action contract.",
+        (Module::Messenger, "send_message" | "reply_message" | "react_message") => {
+            "Outbound effects require a trusted approval for the exact action and recipient."
+        }
+        (Module::Messenger, "start_listener" | "stop_listener" | "recover_listener") => {
+            "Persistent listener control is outside the private read-action policy."
+        }
+        (Module::Messenger, "download_captured_media") => {
+            "Writing private media artifacts is not enabled by this module."
+        }
+        (Module::Messenger, _) => {
+            "Broad archive, unscoped update, or online diagnostic action is not enabled."
+        }
+        (Module::Blender, "exec" | "batch") => {
+            "Arbitrary code or composite dispatch is not exposed."
+        }
+        (Module::Blender, "session") => {
+            "The owner selects the Blender resource; callers cannot switch, launch, or close it."
+        }
+        (Module::Blender, "assets" | "file" | "render" | "bake") => {
+            "Unrestricted external assets, file I/O, exports and render jobs are not exposed."
+        }
+        (Module::Blender, _) => "This native operation has no approved bounded action contract.",
     }
 }
 

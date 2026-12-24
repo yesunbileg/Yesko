@@ -195,7 +195,9 @@ pub(crate) fn build_isolated_web_registry(
     let unique: std::collections::HashSet<_> = allowed.iter().copied().collect();
     if allowed.is_empty()
         || unique.len() != allowed.len()
-        || allowed.iter().any(|id| !isolated_web_tool_ids().contains(id))
+        || allowed
+            .iter()
+            .any(|id| !isolated_web_tool_ids().contains(id))
     {
         return Err("invalid isolated Web capability");
     }
@@ -578,7 +580,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let sorted = |values: &[&str]| {
-            let mut names = values.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>();
+            let mut names = values
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>();
             names.sort();
             names
         };
@@ -616,8 +621,7 @@ mod tests {
         let legacy_selection =
             build_isolated_web_registry(isolated_cfg.clone(), web_tool_ids()).unwrap();
         assert_eq!(names(&legacy_selection), sorted(web_tool_ids()));
-        let blender_only =
-            build_isolated_web_registry(isolated_cfg.clone(), &["Blender"]).unwrap();
+        let blender_only = build_isolated_web_registry(isolated_cfg.clone(), &["Blender"]).unwrap();
         assert_eq!(names(&blender_only), sorted(&["Blender"]));
         let mut full = web_tool_ids().to_vec();
         full.extend(groups);

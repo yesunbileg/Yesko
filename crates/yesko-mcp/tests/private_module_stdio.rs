@@ -1,11 +1,11 @@
 //! Private module capabilities must not appear in the public Web contract.
 #![cfg(target_os = "linux")]
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{io::Cursor, path::Path};
 use yesko_mcp::{
     dispatch::serve,
-    server::{ServerConfig, build_web_registry, web_capability, web_tool_ids},
+    server::{build_web_registry, web_capability, web_tool_ids, ServerConfig},
 };
 
 fn reply(rows: &[Value], id: u64) -> &Value {

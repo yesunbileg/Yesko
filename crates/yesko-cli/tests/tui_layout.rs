@@ -804,7 +804,10 @@ fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access(
         .expect(&screen);
     let web = screen.find("Web MCP tool catalog (34)").expect(&screen);
     assert!(local < secure && secure < web, "{screen}");
-    assert!(screen[secure..web].contains("App groups: Blender, Messenger"), "{screen}");
+    assert!(
+        screen[secure..web].contains("App groups: Blender, Messenger"),
+        "{screen}"
+    );
     for id in [
         "Blender",
         "Messenger",
