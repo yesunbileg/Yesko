@@ -331,10 +331,12 @@ UD, Local or Tailscale units or keys.
    Tailscale Funnel or the native Local/HTTP Yesko service. One active
    tunnel client only per tunnel ID.
 3. Start `yesko-secure-tunnel.service` on the system manager. Check the
-   supervisor's loopback `/readyz` and successful control-plane polling
-   using the root-only local health URL file
-   `/run/yesko-secure-supervisor/health-url` (directory 0700, dedicated
-   supervisor-owned). Do not expose or proxy the health service publicly.
+   supervisor's loopback `/readyz` locally using the administrator-only
+   health URL file `/run/yesko-secure-supervisor/health-url` (directory
+   0700, dedicated supervisor-owned). Do not expose or proxy the health
+   service. Readiness and successful control-plane polling are separate
+   checks; neither verifies the ChatGPT tool path end to end. See
+   [the recovery checks below](#diagnose-and-recover-an-unavailable-secure-route).
    Run `full_preflight.py --check-runtime` as the desktop user to confirm
    both live process identities, independent manager placements, logind
    owner-UID association, desktop-owner peer denial and metadata-level
@@ -376,6 +378,60 @@ UD, Local or Tailscale units or keys.
    authorization was implicit, appeared cached, or was not observed.
    Never inspect a real credential or attempt a privileged write as a
    smoke check.
+
+## Diagnose and recover an unavailable Secure route
+
+- **Local process state:** The Secure dashboard's supervisor and socket
+  observations come from systemd. A running supervisor and listening owner
+  socket do not establish a remote connection. The owner worker starts on
+  demand, so an inactive worker can be normal when the socket is listening.
+- **Loopback readiness:** Check the documented `/readyz` only from the owner
+  machine with appropriate administrative access. It is the local runtime's
+  readiness report, not a ChatGPT tool call. Do not publish its URL or
+  response body.
+- **Recent poll timeout:** A timeout attributed to the current supervisor
+  invocation reports that one poll timed out at that time. It is not proof
+  that the route is currently offline. This diagnostic has no matching
+  success marker: no warning, an expired warning, or a new invocation
+  leaves remote connectivity unverified.
+
+From an independent local terminal, inspect only the status fields needed
+to distinguish the supervisor from the user socket and worker:
+
+```sh
+systemctl --system show yesko-secure-tunnel.service \
+  --property=ActiveState,SubState,MainPID,InvocationID,Result,NRestarts
+systemctl --user show yesko-secure-tunnel.socket yesko-secure-worker.service \
+  --property=Id,ActiveState,SubState
+```
+
+The dashboard's **R** restarts **Local**; it does not reconnect Secure.
+If the system supervisor is already active, the route remains unavailable,
+and the administrator accepts interrupting in-flight Secure requests, make
+one explicit recovery attempt from that terminal:
+
+```sh
+sudo systemctl try-restart yesko-secure-tunnel.service
+```
+
+An inactive supervisor is deliberately left stopped. Do not repeat the
+command automatically if its result is uncertain. A request interrupted
+during restart may already have taken effect; do not replay it. Recheck
+the selected systemd fields for a running supervisor with a fresh
+`InvocationID`, then check local readiness. When authorized, verify the
+same private ChatGPT connector by listing its canary tools and making a
+single already-allowed read of its dedicated harmless marker. Do not use
+real user files or an app action as a test. Do not print or share keys,
+the health URL, or raw journals. Leave Local, Public/Tailscale and UD
+unchanged.
+
+The generated unit has `Restart=on-failure` with a five-second delay:
+it can recover from a failed process exit, not from a clean exit or a live
+runtime that stops making progress. The official tunnel client's internal
+retry behavior is outside this repository. Do not add automatic restarts
+based on one timeout, a stale activity timestamp, or an idle stream.
+Automatic recovery would need a trustworthy current failure signal and
+independent confirmation that it is safe to interrupt the route.
 
 ## Desktop capability expansion
 

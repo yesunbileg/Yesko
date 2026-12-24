@@ -42,7 +42,7 @@ fn control_room_keeps_donor_panels_and_shortcuts_at_each_width() {
         assert!(screen.contains("╭"));
     }
     let wide = render(&state, &stats, 132, 30).rows.join("\n");
-    assert!(wide.contains("TOOL REQUESTS") && wide.contains("CONNECTED DEVICE"));
+    assert!(wide.contains("TOOL REQUESTS") && wide.contains("LOCAL DEVICE"));
     assert!(wide.contains("COMMAND TIMEOUT") && wide.contains("1.5s"));
 }
 
@@ -194,13 +194,13 @@ fn local_and_tunnel_states_are_independent_and_actions_require_support() {
     let screen = render(&state, &managed, 80, 24).rows.join("\n");
     assert!(screen.contains("LOCAL OFFLINE") && screen.contains("FUNNEL LOCAL OK"));
     assert!(!screen.contains("TUNNEL ONLINE"));
-    assert!(screen.contains("R restart engine"));
+    assert!(screen.contains("R restart Local"));
     assert!(!screen.contains("S stop tunnel") && !screen.contains("R refresh"));
 
     let unmanaged = json!({"daemonStatus":"unmanaged", "tunnelStatus":"unmanaged"});
     let screen = render(&state, &unmanaged, 80, 24).rows.join("\n");
     assert!(screen.contains("LOCAL UNMANAGED") && screen.contains("TUNNEL NOT MANAGED"));
-    assert!(screen.contains("R unavailable") && !screen.contains("R restart engine"));
+    assert!(screen.contains("R unavailable") && !screen.contains("R restart Local"));
     assert!(!screen.contains("S stop tunnel") && !screen.contains("FUNNEL LOCAL OK"));
 
     let unknown = render(&state, &json!({}), 80, 24).rows.join("\n");
@@ -249,7 +249,7 @@ fn user_donor_main_grid_matches_panel_origins_height_and_blank_rows() {
         );
         assert!(frame.rows[h - 5].trim_end().ends_with("01:47:30│"));
         assert!(!frame.rows[h - 5].contains("UPTIME"));
-        assert!(frame.rows[h - 3].contains("dashboard · engine stays on   R restart engine"));
+        assert!(frame.rows[h - 3].contains("dashboard · engine stays on   R restart Local"));
         assert!(frame.rows[h - 2].contains("Space modules   C Web connection   ? keyboard help"));
         assert!(!frame.rows[h - 3].contains("stop tunnel"));
         assert_eq!(frame.rows.len(), h);
@@ -591,6 +591,97 @@ fn unverified_connection_does_not_suggest_an_unavailable_url_or_approval() {
     );
     assert!(!screen.contains("[A] Allow"), "{screen}");
     assert!(!screen.contains("[D] Deny"), "{screen}");
+}
+
+#[test]
+fn secure_route_recent_poll_timeout_is_visible_without_declaring_remote_down() {
+    let state = State::default();
+    for (width, height) in [(132, 30), (80, 18), (54, 15)] {
+        for (age, show_timeout) in [
+            (json!(0), true),
+            (json!(300), true),
+            (json!(301), false),
+            (json!(-1), false),
+            (json!(0.5), false),
+            (json!("5"), false),
+            (json!(null), false),
+        ] {
+            let snapshot = json!({
+                "daemonStatus": "connected",
+                "tunnelStatus": "ready",
+                "secureTunnelServiceActive": true,
+                "securePollTimeoutAgeSeconds": age,
+            });
+            let screen = render(&state, &snapshot, width, height).rows.join("\n");
+            assert_eq!(
+                screen.contains("SEC POLL TIMEOUT"),
+                show_timeout,
+                "{width}x{height}, age={age}:\n{screen}"
+            );
+            assert!(screen.contains("LOCAL CONNECTED"), "{screen}");
+            assert!(screen.contains("FUNNEL LOCAL OK"), "{screen}");
+            assert!(!screen.contains("SECURE DOWN"), "{screen}");
+            assert!(!screen.contains("CHATGPT CONNECTED"), "{screen}");
+        }
+    }
+}
+
+#[test]
+fn secure_route_poll_timeout_cannot_override_stale_or_nonisolated_state() {
+    for (stale, active, mode, label) in [
+        (true, true, "isolated", "SEC PROBE STALE"),
+        (false, false, "isolated", "SECURE UNVERIFIED"),
+        (false, true, "canary", "SECURE SVC LOCAL"),
+    ] {
+        let snapshot = json!({
+            "engineProbeStale": stale,
+            "secureTunnelServiceActive": active,
+            "secureTunnelMode": mode,
+            "securePollTimeoutAgeSeconds": 6,
+        });
+        let text = render(&State::default(), &snapshot, 132, 30)
+            .rows
+            .join("\n");
+        assert!(text.contains(label), "{label}\n{text}");
+        assert!(!text.contains("SEC POLL TIMEOUT"), "{text}");
+    }
+}
+
+#[test]
+fn secure_route_remote_guide_keeps_admin_recovery_complete() {
+    let mut state = State::default();
+    state.key(' ');
+    state.key('1');
+    let snapshot = json!({
+        "secureTunnelServiceActive": true,
+        "secureTunnelMode": "isolated",
+        "securePollTimeoutAgeSeconds": 3,
+    });
+    let screen = render(&state, &snapshot, 132, 32).rows.join("\n");
+    for statement in [
+        "sudo systemctl try-restart yesko-secure-tunnel.service",
+        "can interrupt active SEC sessions",
+        "ChatGPT access not tested.",
+        "R: Local engine only",
+    ] {
+        assert!(screen.contains(statement), "{statement}\n{screen}");
+    }
+    assert!(!screen.contains("SECURE DOWN"), "{screen}");
+}
+
+#[test]
+fn secure_route_web_diagnostics_do_not_mean_unmanaged_or_ready() {
+    let state = State::default();
+    for (status, label) in [
+        ("unverified", "FUNNEL NOT VERIFIED"),
+        ("unavailable", "FUNNEL UNAVAILABLE"),
+    ] {
+        let snapshot = json!({"daemonStatus": "connected", "tunnelStatus": status});
+        let screen = render(&state, &snapshot, 132, 30).rows.join("\n");
+        assert!(screen.contains(label), "{status}\n{screen}");
+        assert!(!screen.contains("FUNNEL LOCAL OK"), "{screen}");
+        assert!(!screen.contains("TUNNEL NOT MANAGED"), "{screen}");
+    }
 }
 
 #[test]
@@ -982,7 +1073,7 @@ fn native_only_activity_routes_are_explicit_and_legacy_is_unknown() {
     let wide = render(&State::default(), &snapshot, 132, 30)
         .rows
         .join("\n");
-    for route in ["LOCAL", "TS", "UNKNOWN"] {
+    for route in ["LOCAL", "WEB/TS", "UNKNOWN"] {
         assert!(
             wide.contains(&format!("{route} List apps")),
             "{route}\n{wide}"
@@ -992,7 +1083,7 @@ fn native_only_activity_routes_are_explicit_and_legacy_is_unknown() {
         !wide.contains("L/T") && !wide.contains("SEC List apps"),
         "{wide}"
     );
-    for (index, route) in [(0, "LOCAL"), (1, "TS"), (2, "UNKNOWN")] {
+    for (index, route) in [(0, "LOCAL"), (1, "WEB/TS"), (2, "UNKNOWN")] {
         let mut one = snapshot.clone();
         one["events"] = json!([snapshot["events"][index].clone()]);
         let compact = render(&State::default(), &one, 54, 15).rows.join("\n");
@@ -1020,7 +1111,7 @@ fn verified_worker_merge_preserves_three_routes_without_trusting_native_markers(
     let wide = render(&State::default(), &snapshot, 132, 30)
         .rows
         .join("\n");
-    for wanted in ["LOCAL List apps", "TS List apps", "SEC List files"] {
+    for wanted in ["LOCAL List apps", "WEB/TS List apps", "SEC List files"] {
         assert!(wide.contains(wanted), "{wanted}\n{wide}");
     }
     assert_eq!(wide.matches("UNKNOWN List apps").count(), 2, "{wide}");

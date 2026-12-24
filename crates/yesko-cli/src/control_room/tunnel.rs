@@ -145,19 +145,43 @@ fn matches_oauth_challenge(headers: &[u8], metadata: &str) -> bool {
     values.next() == Some(challenge.as_str()) && values.next().is_none()
 }
 
-/// True checks only the configured local Funnel mapping and the expected
-/// origin's OAuth discovery response. Public reachability, login and tool
-/// access still require separate checks.
-pub(super) fn funnel_matches(resource: &str, listen: &str) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FunnelObservation {
+    Ready,
+    NotVerified,
+    DiagnosticsUnavailable,
+}
+
+/// Read-only local observation. Ready verifies exact Funnel configuration
+/// and the loopback origin's OAuth challenge, not public reachability, login,
+/// tool access, or whether an administrator enabled or disabled anything.
+pub(super) fn funnel_observation(resource: &str, listen: &str) -> FunnelObservation {
     let Some(wanted) = expected(resource, listen) else {
-        return false;
+        return FunnelObservation::NotVerified;
     };
     let deadline = Instant::now() + BUDGET;
-    let Ok(output) = read_status(deadline) else {
-        return false;
+    observe_status(read_status(deadline), &wanted, || {
+        loopback_ready(&wanted, deadline)
+    })
+}
+
+fn observe_status(
+    output: io::Result<Vec<u8>>,
+    wanted: &Expected,
+    probe_origin: impl FnOnce() -> bool,
+) -> FunnelObservation {
+    let Some(status) = output
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+    else {
+        return FunnelObservation::DiagnosticsUnavailable;
     };
-    serde_json::from_slice::<Value>(&output)
-        .is_ok_and(|status| configured(&status, &wanted) && loopback_ready(&wanted, deadline))
+    if configured(&status, wanted) && probe_origin() {
+        FunnelObservation::Ready
+    } else {
+        FunnelObservation::NotVerified
+    }
 }
 
 struct ChildGuard(Option<Child>);
@@ -371,6 +395,55 @@ mod tests {
             "expected a credential-free loopback HEAD probe"
         );
         ready
+    }
+
+    #[test]
+    fn unavailable_funnel_diagnostics_are_not_a_negative_mapping_verdict() {
+        let wanted = expected(RESOURCE, "127.0.0.1:18790").unwrap();
+        for status in [
+            Err(io::ErrorKind::PermissionDenied.into()),
+            Err(io::ErrorKind::NotFound.into()),
+            Err(io::ErrorKind::TimedOut.into()),
+            Ok(b"{invalid".to_vec()),
+            Ok(b"null".to_vec()),
+        ] {
+            assert_eq!(
+                observe_status(status, &wanted, || panic!("no trusted mapping to probe")),
+                FunnelObservation::DiagnosticsUnavailable,
+            );
+        }
+    }
+
+    #[test]
+    fn exact_mapping_and_origin_are_both_required_for_local_readiness() {
+        let wanted = expected(RESOURCE, "127.0.0.1:18790").unwrap();
+        let exact = fixture(443, "http://127.0.0.1:18790");
+        let status = || Ok(serde_json::to_vec(&exact).unwrap());
+        assert_eq!(
+            observe_status(status(), &wanted, || true),
+            FunnelObservation::Ready,
+        );
+        assert_eq!(
+            observe_status(status(), &wanted, || false),
+            FunnelObservation::NotVerified,
+        );
+        let mismatch = fixture(443, "http://127.0.0.1:18791");
+        assert_eq!(
+            observe_status(
+                Ok(serde_json::to_vec(&mismatch).unwrap()),
+                &wanted,
+                || panic!("mismatched mapping must not probe"),
+            ),
+            FunnelObservation::NotVerified,
+        );
+    }
+
+    #[test]
+    fn unsupported_configuration_does_not_run_diagnostics() {
+        assert_eq!(
+            funnel_observation("http://example.owner-tail.ts.net/mcp", "127.0.0.1:18790"),
+            FunnelObservation::NotVerified,
+        );
     }
 
     #[test]

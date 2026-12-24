@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use yesko_mcp::daemon::{default_socket, probe_local};
 
@@ -26,6 +26,7 @@ const USER_SOCKET_FRAGMENT: &str = "/etc/systemd/user/yesko-secure-tunnel.socket
 const USER_WORKER_FRAGMENT: &str = "/etc/systemd/user/yesko-secure-worker.service";
 const OWNER_SOCKET_PATH: &str = "/run/yesko-secure-tunnel/owner/mcp.sock";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const JOURNALCTL: &str = "/usr/bin/journalctl";
 const COMMON: &[&str] = &["--no-pager", "--no-ask-password"];
 const SHOW: &[&str] = &[
     "show",
@@ -68,6 +69,8 @@ const SHOW_ISOLATED_SECURE_FIELDS: &[&str] = &[
 const TRY_RESTART: &[&str] = &["--job-mode=fail", "try-restart", UNIT];
 const PROBE_BUDGET: Duration = Duration::from_secs(3);
 const SECURE_TUNNEL_PROBE_BUDGET: Duration = Duration::from_secs(2);
+const SECURE_TIMEOUT_PROBE_BUDGET: Duration = Duration::from_millis(700);
+const SECURE_TIMEOUT_WINDOW_MICROS: u64 = 300_000_000;
 const RESTART_BUDGET: Duration = Duration::from_secs(20);
 const READINESS_BUDGET: Duration = Duration::from_secs(6);
 const MAX_STDOUT: usize = 8 * 1024;
@@ -190,7 +193,7 @@ fn restart_with(
         }
         match probe_with(host, deadline.min(now + PROBE_BUDGET)) {
             Ok(after) if after.pid != before.pid && after.invocation_id != before.invocation_id => {
-                return Ok(())
+                return Ok(());
             }
             Err(RestartError::IdentityMismatch) => break,
             _ => {}
@@ -492,12 +495,181 @@ fn no_loaded_system_units(units: &[&str], deadline: Instant) -> bool {
     systemctl_call(None, &args, deadline).is_ok_and(|out| out.trim().is_empty())
 }
 
+fn supervisor_timeout_command(invocation_id: &str) -> Command {
+    let mut command = Command::new(JOURNALCTL);
+    command
+        .args([
+            "--system",
+            "-q",
+            "-b",
+            "--no-pager",
+            "--since=-5min",
+            "--grep=poll timed out",
+            "-n",
+            "1",
+            "--output=json",
+            "--output-fields=__REALTIME_TIMESTAMP,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID",
+        ])
+        .arg(format!("_SYSTEMD_UNIT={SECURE_TUNNEL_UNIT}"))
+        .arg(format!("_SYSTEMD_INVOCATION_ID={invocation_id}"))
+        .env_clear()
+        .env("LC_ALL", "C");
+    command
+}
+
+fn single_json_object_field_count(line: &str) -> usize {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut fields = 0;
+    for byte in line.bytes() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if byte == b':' {
+            fields += 1;
+        }
+    }
+    fields
+}
+
+fn timeout_journal_timestamp(output: &str, invocation_id: &str) -> Option<u64> {
+    if output.len() > MAX_STDOUT {
+        return None;
+    }
+    let line = output.strip_suffix('\n').unwrap_or(output);
+    if line.contains('\n') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let fields = value.as_object()?;
+    // JSON mode adds the cursor, monotonic time and boot ID, plus optional
+    // sequence metadata on newer systemd versions. No text fields (including
+    // MESSAGE) are allowed through the observation. All permitted fields are
+    // scalar strings, so the structural colon count detects duplicate keys that
+    // serde_json would otherwise overwrite.
+    if !fields.iter().all(|(key, value)| {
+        let Some(value) = value.as_str() else {
+            return false;
+        };
+        match key.as_str() {
+            "__SEQNUM" => {
+                !value.is_empty()
+                    && value.bytes().all(|byte| byte.is_ascii_digit())
+                    && value.parse::<u64>().is_ok()
+            }
+            "__SEQNUM_ID" => {
+                value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }
+            "__REALTIME_TIMESTAMP"
+            | "_SYSTEMD_UNIT"
+            | "_SYSTEMD_INVOCATION_ID"
+            | "__CURSOR"
+            | "__MONOTONIC_TIMESTAMP"
+            | "_BOOT_ID" => true,
+            _ => false,
+        }
+    }) || single_json_object_field_count(line) != fields.len()
+        || fields.get("_SYSTEMD_UNIT")?.as_str()? != SECURE_TUNNEL_UNIT
+        || fields.get("_SYSTEMD_INVOCATION_ID")?.as_str()? != invocation_id
+    {
+        return None;
+    }
+    let timestamp = fields.get("__REALTIME_TIMESTAMP")?.as_str()?;
+    if timestamp.is_empty() || !timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    timestamp.parse().ok()
+}
+
+fn secure_timeout_evidence(
+    invocation_id: &str,
+    deadline: Instant,
+    read: impl FnOnce(Instant) -> io::Result<String>,
+    still_current: impl FnOnce(Instant) -> bool,
+    now_micros: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if invocation_id.len() != 32
+        || !invocation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || invocation_id.bytes().all(|byte| byte == b'0')
+        || Instant::now() >= deadline
+    {
+        return None;
+    }
+    let output = read(deadline).ok()?;
+    let timestamp = timeout_journal_timestamp(&output, invocation_id)?;
+    if Instant::now() >= deadline || !still_current(deadline) || Instant::now() >= deadline {
+        return None;
+    }
+    let age = now_micros()?.checked_sub(timestamp)?;
+    (age <= SECURE_TIMEOUT_WINDOW_MICROS).then_some(age / 1_000_000)
+}
+
+fn same_supervisor_generation(
+    expected: &SecureProcessReceipt,
+    uid: u32,
+    gid: u32,
+    deadline: Instant,
+) -> bool {
+    let Ok(output) = show_scoped_units(None, &[SECURE_TUNNEL_UNIT], deadline) else {
+        return false;
+    };
+    let Some(units) = parse_secure_units(&output, 1) else {
+        return false;
+    };
+    let fields = &units[0];
+    if !verified_unit(fields, SECURE_TUNNEL_UNIT, SYSTEM_SUPERVISOR_FRAGMENT)
+        || fields.get("User") != Some(&SECURE_SUPERVISOR_USER)
+        || fields.get("Group") != Some(&SECURE_SUPERVISOR_USER)
+    {
+        return false;
+    }
+    running_secure_process(fields)
+        .is_some_and(|current| &current == expected && verify_secure_pid(&current, uid, gid))
+}
+
+fn recent_supervisor_timeout(
+    receipt: &SecureProcessReceipt,
+    supervisor_uid: u32,
+    supervisor_gid: u32,
+) -> Option<u64> {
+    let invocation = &receipt.daemon.invocation_id;
+    secure_timeout_evidence(
+        invocation,
+        Instant::now() + SECURE_TIMEOUT_PROBE_BUDGET,
+        |deadline| {
+            bounded_probe_output(
+                &mut supervisor_timeout_command(invocation),
+                deadline,
+                "journalctl",
+            )
+        },
+        |deadline| same_supervisor_generation(receipt, supervisor_uid, supervisor_gid, deadline),
+        || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_micros()
+                .try_into()
+                .ok()
+        },
+    )
+}
+
 fn isolated_secure_services(
     owner: u32,
     owner_gid: u32,
     supervisor_uid: u32,
     supervisor_gid: u32,
-) -> Option<SecureServices> {
+) -> Option<(SecureServices, Option<u64>)> {
     let runtime = private_runtime(owner).ok()?;
     if runtime != PathBuf::from(format!("/run/user/{owner}")) {
         return None;
@@ -555,18 +727,22 @@ fn isolated_secure_services(
     {
         return None;
     }
-    Some(SecureServices::Isolated {
-        worker_pid: before.worker.map(|worker| worker.daemon.pid),
-    })
+    let timeout = recent_supervisor_timeout(&before.supervisor, supervisor_uid, supervisor_gid);
+    Some((
+        SecureServices::Isolated {
+            worker_pid: before.worker.map(|worker| worker.daemon.pid),
+        },
+        timeout,
+    ))
 }
 
 /// Local observation only: never infer a live ChatGPT connection or an OS
 /// authorization decision. A malformed full-route pin is not a canary.
-pub(super) fn observe_secure_services() -> SecureServices {
+pub(super) fn observe_secure_diagnostic() -> (SecureServices, Option<u64>) {
     // SAFETY: reading effective process identities has no memory effects.
     let owner = unsafe { libc::geteuid() };
     if owner == 0 {
-        return SecureServices::Unverified;
+        return (SecureServices::Unverified, None);
     }
     match yesko_mcp::secure_tunnel_socket::load_transport_identity() {
         Ok(identity) => isolated_secure_services(
@@ -584,9 +760,9 @@ pub(super) fn observe_secure_services() -> SecureServices {
                 )
                 && secure_canary_running(owner) =>
         {
-            SecureServices::Canary
+            (SecureServices::Canary, None)
         }
-        _ => SecureServices::Unverified,
+        _ => (SecureServices::Unverified, None),
     }
 }
 
@@ -732,7 +908,7 @@ impl Drop for ChildGuard {
             if matches!(child.try_wait(), Ok(None)) {
                 // A wedged helper must not make the caller's deadline unbounded.
                 let _ = thread::Builder::new()
-                    .name("yesko-systemctl-reap".into())
+                    .name("yesko-local-probe-reap".into())
                     .spawn(move || {
                         let _ = child.wait();
                     });
@@ -746,9 +922,6 @@ fn systemctl(runtime: &Path, args: &[&str], deadline: Instant) -> io::Result<Str
 }
 
 fn systemctl_call(runtime: Option<&Path>, args: &[&str], deadline: Instant) -> io::Result<String> {
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
     let mut command = Command::new(SYSTEMCTL);
     command
         .arg(if runtime.is_some() {
@@ -759,19 +932,31 @@ fn systemctl_call(runtime: Option<&Path>, args: &[&str], deadline: Instant) -> i
         .args(COMMON)
         .args(args)
         .env_clear()
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped());
+        .env("LC_ALL", "C");
     if let Some(runtime) = runtime {
         command.env("XDG_RUNTIME_DIR", runtime);
     }
+    bounded_probe_output(&mut command, deadline, "systemctl")
+}
+
+fn bounded_probe_output(
+    command: &mut Command,
+    deadline: Instant,
+    label: &'static str,
+) -> io::Result<String> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
     let mut guard = ChildGuard(Some(command.spawn()?));
     let child = guard.0.as_mut().expect("newly spawned child");
     let mut stdout = child
         .stdout
         .take()
-        .ok_or_else(|| io::Error::other("No systemctl output pipe"))?;
+        .ok_or_else(|| io::Error::other(format!("No {label} output pipe")))?;
     let fd = stdout.as_raw_fd();
     // SAFETY: the fd is owned by stdout in this scope; only status flags change.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -792,7 +977,7 @@ fn systemctl_call(runtime: Option<&Path>, args: &[&str], deadline: Instant) -> i
                 Ok(0) => closed = true,
                 Ok(len) => {
                     if len > MAX_STDOUT - output.len() {
-                        return Err(io::Error::other("Too much systemctl output"));
+                        return Err(io::Error::other(format!("Too much {label} output")));
                     }
                     output.extend_from_slice(&chunk[..len]);
                     continue;
@@ -804,10 +989,12 @@ fn systemctl_call(runtime: Option<&Path>, args: &[&str], deadline: Instant) -> i
         }
         if let (true, Some(status)) = (closed, child.try_wait()?) {
             if !status.success() {
-                return Err(io::Error::other("systemctl did not confirm the request"));
+                return Err(io::Error::other(format!(
+                    "{label} did not confirm the request"
+                )));
             }
             return String::from_utf8(output)
-                .map_err(|_| io::Error::other("Invalid systemctl output"));
+                .map_err(|_| io::Error::other(format!("Invalid {label} output")));
         }
         thread::sleep(Duration::from_millis(10).min(remaining));
     }
@@ -820,6 +1007,156 @@ mod tests {
 
     const OLD: &str = "01010101010101010101010101010101";
     const NEW: &str = "02020202020202020202020202020202";
+
+    const JOURNAL_NOW: u64 = 1_800_000_000_123_456;
+
+    fn timeout_journal_entry(stamp: u64, unit: &str, invocation: &str) -> String {
+        format!(
+            r#"{{"__CURSOR":"fixture","__MONOTONIC_TIMESTAMP":"42","_BOOT_ID":"fixture","__REALTIME_TIMESTAMP":"{stamp}","_SYSTEMD_UNIT":"{unit}","_SYSTEMD_INVOCATION_ID":"{invocation}"}}"#
+        )
+    }
+
+    fn timeout_from_fixture(journal: &str, same_supervisor: bool) -> Option<u64> {
+        secure_timeout_evidence(
+            OLD,
+            Instant::now() + Duration::from_secs(2),
+            |_| Ok(journal.to_owned()),
+            |_| same_supervisor,
+            || Some(JOURNAL_NOW),
+        )
+    }
+
+    #[test]
+    fn timed_out_notice_requires_a_recent_event_for_the_current_supervisor() {
+        let current =
+            timeout_journal_entry(JOURNAL_NOW - 12_800_000, "yesko-secure-tunnel.service", OLD);
+        assert_eq!(
+            timeout_from_fixture(&format!("{current}\n"), true),
+            Some(12)
+        );
+        assert_eq!(timeout_from_fixture(&current, false), None);
+
+        for (timestamp, unit, invocation) in [
+            (
+                JOURNAL_NOW - 300_000_001,
+                "yesko-secure-tunnel.service",
+                OLD,
+            ),
+            (JOURNAL_NOW + 1, "yesko-secure-tunnel.service", OLD),
+            (JOURNAL_NOW - 1, "yesko-secure-tunnel.service", NEW),
+            (JOURNAL_NOW - 1, "yesko-secure-worker.service", OLD),
+        ] {
+            let unrelated = timeout_journal_entry(timestamp, unit, invocation);
+            assert_eq!(timeout_from_fixture(&unrelated, true), None);
+        }
+    }
+
+    #[test]
+    fn systemd_auto_sequence_fields_preserve_timeout_evidence() {
+        let old_shape =
+            timeout_journal_entry(JOURNAL_NOW - 7_000_000, "yesko-secure-tunnel.service", OLD);
+        let actual_shape = old_shape.replacen(
+            '{',
+            r#"{"__SEQNUM":"18446744073709551615","__SEQNUM_ID":"0123456789abcdef0123456789abcdef","#,
+            1,
+        );
+        assert_eq!(timeout_from_fixture(&actual_shape, true), Some(7));
+        assert_eq!(timeout_from_fixture(&old_shape, true), Some(7));
+    }
+
+    #[test]
+    fn invalid_or_duplicate_systemd_sequence_metadata_is_unknown() {
+        let current = timeout_journal_entry(JOURNAL_NOW - 1, "yesko-secure-tunnel.service", OLD);
+        for invalid in [
+            r#"{"__SEQNUM":"18446744073709551616","#,
+            r#"{"__SEQNUM":"-1","#,
+            r#"{"__SEQNUM":"","#,
+            r#"{"__SEQNUM":17,"#,
+            r#"{"__SEQNUM_ID":"0123456789abcdef0123456789abcdeg","#,
+            r#"{"__SEQNUM_ID":"0123456789abcdef","#,
+            r#"{"__SEQNUM":"1","__SEQNUM":"2","#,
+            r#"{"__SEQNUM_ID":"0123456789abcdef0123456789abcdef","__SEQNUM_ID":"0123456789abcdef0123456789abcdef","#,
+        ] {
+            assert_eq!(
+                timeout_from_fixture(&current.replacen('{', invalid, 1), true),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn empty_malformed_and_unrequested_journal_fields_are_unknown() {
+        let current = timeout_journal_entry(JOURNAL_NOW - 1, "yesko-secure-tunnel.service", OLD);
+        let unrequested_field = current.replacen('{', r#"{"MESSAGE":"fixture excluded","#, 1);
+        let duplicated_stamp = current.replacen('{', r#"{"__REALTIME_TIMESTAMP":"0","#, 1);
+        for bad in [
+            String::new(),
+            "{}".to_owned(),
+            "not-json".to_owned(),
+            "x".repeat(8 * 1024 + 1),
+            format!("{current}\n{current}"),
+            unrequested_field,
+            duplicated_stamp,
+        ] {
+            assert_eq!(timeout_from_fixture(&bad, true), None);
+        }
+    }
+
+    #[test]
+    fn unavailable_journal_or_exhausted_budget_cannot_set_a_notice() {
+        for error in [io::ErrorKind::PermissionDenied, io::ErrorKind::TimedOut] {
+            assert_eq!(
+                secure_timeout_evidence(
+                    OLD,
+                    Instant::now() + Duration::from_secs(2),
+                    |_| Err(error.into()),
+                    |_| panic!("no generation check after a failed read"),
+                    || Some(JOURNAL_NOW),
+                ),
+                None,
+            );
+        }
+        assert_eq!(
+            secure_timeout_evidence(
+                OLD,
+                Instant::now(),
+                |_| panic!("an overdue request must not start a child"),
+                |_| panic!("an overdue request must not check the generation"),
+                || Some(JOURNAL_NOW),
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn timeout_query_requests_only_bounded_current_system_unit_metadata() {
+        let command = supervisor_timeout_command(OLD);
+        assert_eq!(command.get_program(), "/usr/bin/journalctl");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        for expected in [
+            "--system",
+            "-q",
+            "-b",
+            "--no-pager",
+            "--since=-5min",
+            "--grep=poll timed out",
+            "-n",
+            "1",
+            "--output=json",
+            "--output-fields=__REALTIME_TIMESTAMP,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID",
+            "_SYSTEMD_UNIT=yesko-secure-tunnel.service",
+            "_SYSTEMD_INVOCATION_ID=01010101010101010101010101010101",
+        ] {
+            assert!(
+                args.contains(&expected),
+                "missing fixed query filter: {expected}"
+            );
+        }
+        assert!(!args.iter().any(|arg| arg.contains("MESSAGE")));
+    }
 
     fn receipt(pid: u32, invocation_id: &str) -> ManagedDaemon {
         ManagedDaemon {
@@ -879,14 +1216,14 @@ mod tests {
 
     fn mixed_owner_receipt_fixture() -> (String, String) {
         let supervisor = format!(
-        "Id={SECURE_TUNNEL_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=101\nInvocationID={OLD}\nUser=yesko-tunnel\nGroup=yesko-tunnel\nFragmentPath=/etc/systemd/system/{SECURE_TUNNEL_UNIT}\nDropInPaths=\nNeedDaemonReload=no\nControlGroup=/system.slice/{SECURE_TUNNEL_UNIT}\n"
-    );
+            "Id={SECURE_TUNNEL_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=101\nInvocationID={OLD}\nUser=yesko-tunnel\nGroup=yesko-tunnel\nFragmentPath=/etc/systemd/system/{SECURE_TUNNEL_UNIT}\nDropInPaths=\nNeedDaemonReload=no\nControlGroup=/system.slice/{SECURE_TUNNEL_UNIT}\n"
+        );
         let socket = format!(
-        "Id={SECURE_SOCKET_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=listening\nInvocationID={NEW}\nFragmentPath=/etc/systemd/user/{SECURE_SOCKET_UNIT}\nDropInPaths=\nNeedDaemonReload=no\n",
-    );
+            "Id={SECURE_SOCKET_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=listening\nInvocationID={NEW}\nFragmentPath=/etc/systemd/user/{SECURE_SOCKET_UNIT}\nDropInPaths=\nNeedDaemonReload=no\n",
+        );
         let worker = format!(
-        "Id={SECURE_WORKER_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=102\nInvocationID={NEW}\nUser=\nGroup=\nFragmentPath=/etc/systemd/user/{SECURE_WORKER_UNIT}\nDropInPaths=\nNeedDaemonReload=no\nControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/{SECURE_WORKER_UNIT}\n"
-    );
+            "Id={SECURE_WORKER_UNIT}\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=102\nInvocationID={NEW}\nUser=\nGroup=\nFragmentPath=/etc/systemd/user/{SECURE_WORKER_UNIT}\nDropInPaths=\nNeedDaemonReload=no\nControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/{SECURE_WORKER_UNIT}\n"
+        );
         (supervisor, format!("{socket}\n{worker}"))
     }
 

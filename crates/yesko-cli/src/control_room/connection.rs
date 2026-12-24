@@ -1,10 +1,11 @@
 //! Native owner-only connection view. Never starts or changes a tunnel.
 use std::{
     env, io,
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 use yesko_mcp::{
-    daemon::{owner_web_config, OwnerWebConfig},
+    daemon::{owner_web_config, web_tunnel_route, OwnerWebConfig},
     remote_http::{
         owner_arm_pairing, owner_decide_reviewed, owner_disarm_pairing, owner_pairing_active,
         owner_pending, OwnerPairing, OwnerRequest,
@@ -20,17 +21,12 @@ const MAX_PENDING: usize = 16;
 pub(super) struct Connection {
     config_path: PathBuf,
     config: OwnerWebConfig,
-    listen: String,
     pending: Vec<OwnerRequest>,
 }
 
 impl Connection {
     pub(super) fn resource(&self) -> &str {
         &self.config.resource
-    }
-
-    pub(super) fn listen(&self) -> &str {
-        &self.listen
     }
 
     pub(super) fn same_issuer(&self, other: &Self) -> bool {
@@ -83,12 +79,28 @@ fn changed() -> io::Error {
     )
 }
 
-pub(super) fn load_installed() -> io::Result<Connection> {
-    let home = env::var_os("HOME")
+fn installed_home() -> io::Result<PathBuf> {
+    env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .ok_or_else(|| io::Error::other("The owner home is unavailable."))?;
-    load_in_home(&home)
+        .ok_or_else(|| io::Error::other("The owner home is unavailable."))
+}
+
+pub(super) fn load_installed() -> io::Result<Connection> {
+    load_in_home(&installed_home()?)
+}
+
+/// Read the configured loopback listener and resource for diagnostics only.
+/// Do not read pairing/approval state or infer reachability from this pair.
+pub(super) fn load_installed_route() -> io::Result<(SocketAddr, String)> {
+    load_route_in_home(&installed_home()?)
+}
+
+fn load_route_in_home(home: &Path) -> io::Result<(SocketAddr, String)> {
+    let (listen, origin) = web_tunnel_route(&home.join(MANAGED_CONFIG))?;
+    // The daemon helper returns a validated HTTPS *origin*. The diagnostic
+    // needs its exact MCP resource, including /mcp, not the issuer/base URL.
+    Ok((listen, format!("{origin}/mcp")))
 }
 
 fn load_in_home(home: &Path) -> io::Result<Connection> {
@@ -104,7 +116,6 @@ fn load_in_home(home: &Path) -> io::Result<Connection> {
         return Err(changed());
     }
     Ok(Connection {
-        listen: config.listen.to_string(),
         config_path,
         config,
         pending,
@@ -200,6 +211,25 @@ mod tests {
     }
 
     #[test]
+    fn local_funnel_endpoint_can_be_read_with_an_unavailable_consent_queue() {
+        let fixture = Fixture::new();
+        fixture.set_pending(&[]);
+        fs::write(fixture.state.join("web-pending.json"), b"not JSON").unwrap();
+        assert!(fixture.load().is_err());
+
+        let (listen, resource) = load_route_in_home(fixture.home.path()).unwrap();
+        assert_eq!(listen.to_string(), "127.0.0.1:18790");
+        assert_eq!(resource, RESOURCE);
+
+        let alternate_resource = "https://yesko.fixture.example:8443/mcp";
+        fixture.change_config("resource", json!(alternate_resource));
+        let (alternate_listen, actual_resource) = load_route_in_home(fixture.home.path()).unwrap();
+        assert_eq!(alternate_listen, listen);
+        assert_eq!(actual_resource, alternate_resource);
+        assert!(!fixture.state.join("web-decision.json").exists());
+    }
+
+    #[test]
     fn loads_exact_installed_url_listener_and_pending_without_secrets() {
         let fixture = Fixture::new();
         // A live credential file is not required and must not be parsed by this read-only view.
@@ -208,7 +238,7 @@ mod tests {
 
         let view = fixture.load().unwrap();
         assert_eq!(view.resource(), RESOURCE);
-        assert_eq!(view.listen(), "127.0.0.1:18790");
+        assert_eq!(view.config.listen.to_string(), "127.0.0.1:18790");
         assert_eq!(view.pending().len(), 1);
         assert_eq!(view.pending()[0].client_id, "fixture-client");
         assert!(fixture

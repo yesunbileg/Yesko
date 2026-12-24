@@ -211,11 +211,27 @@ fn actual_tui_handles_resize_modules_paste_copy_guard_and_clean_exit() {
     assert!(wide.contains("\x1b[?1049h"));
     assert!(!wide.contains("\x1b[38;"));
     assert!(wide.contains("SECURE UNVERIFIED"), "{wide}");
+    assert!(wide.contains("LOCAL NOT CHECKED"), "{wide}");
+    assert!(wide.contains("TUNNEL NOT CHECKED"), "{wide}");
     assert!(wide.contains("TAILSCALE UNVERIFIED"), "{wide}");
     tty.resize(80, 24);
     let compact = tty.see_frame("SESSION");
     assert!(compact.contains("SECURE UNVERIFIED"), "{compact}");
-    assert!(compact.contains("TAILSCALE UNVERIFIED"), "{compact}");
+    // The asynchronous probe can finish before the resize. Either phase
+    // must keep the header and device detail in agreement, not claim ready.
+    assert!(
+        [
+            ("TUNNEL NOT CHECKED", "TAILSCALE UNVERIFIED"),
+            ("FUNNEL NOT VERIFIED", "TAILSCALE NOT VERIFIED"),
+            ("FUNNEL UNAVAILABLE", "TAILSCALE UNAVAILABLE"),
+            ("FUNNEL PROBE STALE", "TAILSCALE STALE"),
+        ]
+        .into_iter()
+        .any(|(header, detail)| compact.contains(header) && compact.contains(detail)),
+        "{compact}"
+    );
+    assert!(!compact.contains("FUNNEL LOCAL OK"), "{compact}");
+    assert!(!compact.contains("TAILSCALE LOCAL OK"), "{compact}");
     tty.resize(54, 15);
     let narrow = tty.see_frame("RECENT ACTIVITY");
     assert!(narrow.contains("SECURE UNVERIFIED"), "{narrow}");

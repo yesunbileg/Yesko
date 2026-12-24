@@ -30,6 +30,8 @@ const ESCAPE_WAIT: Duration = Duration::from_millis(50);
 const REFRESH: Duration = Duration::from_secs(1);
 const ENGINE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const SECURE_SNAPSHOT_TTL: Duration = Duration::from_secs(8);
+// Limit the time an old set of route checks can justify UI claims or actions.
+const ROUTE_PROBE_DEADLINE: Duration = Duration::from_secs(15);
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h";
 const LEAVE: &[u8] = b"\x1b[0m\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
 
@@ -307,6 +309,122 @@ mod approval_input_tests {
     }
 
     #[test]
+    fn failed_native_probe_is_not_evidence_that_tailscale_is_unmanaged() {
+        let mut app = App::new(Path::new("/"), None, None);
+        let (tx, rx) = mpsc::channel();
+        app.engine_job = Some(rx);
+        tx.send(EngineEvent::Probe(
+            Err(super::RestartError::NotReady),
+            Default::default(),
+        ))
+        .unwrap();
+        assert!(app.poll_engine());
+        assert_eq!(app.snapshot["tunnelStatus"], "unverified");
+    }
+
+    #[test]
+    fn stalled_read_only_probe_invalidates_actions_and_never_replays_restart() {
+        use super::{ManagedDaemon, ROUTE_PROBE_DEADLINE};
+        use std::time::{Duration, Instant};
+        let mut app = App::new(Path::new("/"), None, None);
+        let (tx, rx) = mpsc::channel();
+        app.engine_job = Some(rx);
+        app.probe_started = Some(Instant::now() - ROUTE_PROBE_DEADLINE - Duration::from_secs(1));
+        app.engine_attached = true;
+        app.restart_queued = true;
+        app.managed_daemon = Some(ManagedDaemon {
+            pid: 123,
+            invocation_id: "test".into(),
+        });
+        app.snapshot["daemonStatus"] = json!("connected");
+        app.snapshot["tunnelStatus"] = json!("ready");
+        app.snapshot["secureTunnelServiceActive"] = json!(true);
+        app.snapshot["canResolveApprovals"] = json!(true);
+        assert!(app.poll_engine());
+        assert_eq!(app.snapshot["engineProbeStale"], true);
+        assert_eq!(app.snapshot["canResolveApprovals"], false);
+        assert_eq!(app.snapshot["canRestartEngine"], false);
+        assert_ne!(app.snapshot["tunnelStatus"], "ready");
+        assert_ne!(app.snapshot["daemonStatus"], "connected");
+        assert!(!app.engine_attached && !app.restart_queued);
+        assert!(app.engine_job.is_none() && app.retired_probe.is_some());
+        // Late jobs do not repaint old data, nor start a waiting restart.
+        tx.send(EngineEvent::Probe(
+            Err(super::RestartError::NotReady),
+            Default::default(),
+        ))
+        .unwrap();
+        assert!(!app.poll_engine());
+        assert!(app.retired_probe.is_none());
+        assert_eq!(app.snapshot["engineProbeStale"], true);
+        // A different, fresh observation replaces the stale state.
+        let (fresh, rx) = mpsc::channel();
+        app.engine_job = Some(rx);
+        app.probe_started = Some(Instant::now());
+        fresh
+            .send(EngineEvent::Probe(
+                Err(super::RestartError::NotReady),
+                Default::default(),
+            ))
+            .unwrap();
+        assert!(app.poll_engine());
+        assert_eq!(app.snapshot["engineProbeStale"], false);
+        assert!(!app.restarting);
+    }
+
+    #[test]
+    fn two_wedged_reads_do_not_spawn_more_jobs_or_cancel_a_restart() {
+        use super::ROUTE_PROBE_DEADLINE;
+        use std::time::Instant;
+        let mut app = App::new(Path::new("/"), None, None);
+        let (_old, old_rx) = mpsc::channel();
+        app.retired_probe = Some(old_rx);
+        let (current, rx) = mpsc::channel();
+        app.engine_job = Some(rx);
+        app.probe_started = Some(Instant::now() - ROUTE_PROBE_DEADLINE);
+        assert!(app.poll_engine());
+        assert!(!app.poll_engine());
+        assert!(app.engine_job.is_some() && app.retired_probe.is_some());
+        current
+            .send(EngineEvent::Probe(
+                Err(super::RestartError::NotReady),
+                Default::default(),
+            ))
+            .unwrap();
+        assert!(app.poll_engine());
+        assert!(app.engine_job.is_none() && app.retired_probe.is_some());
+        assert_eq!(app.snapshot["engineProbeStale"], true);
+        app.restarting = true;
+        let (_manager, rx) = mpsc::channel();
+        app.engine_job = Some(rx);
+        app.probe_started = Some(Instant::now() - ROUTE_PROBE_DEADLINE);
+        assert!(!app.expire_stalled_probe());
+        assert!(app.restarting && app.engine_job.is_some());
+    }
+
+    #[test]
+    fn recent_timeout_isolated_only_and_expires_without_posing_as_success() {
+        use super::{SecureObservation, SecureServices};
+        use std::time::{Duration, Instant};
+        let mut app = App::new(Path::new("/"), None, None);
+        app.apply_secure_observation(SecureObservation {
+            services: SecureServices::Isolated { worker_pid: None },
+            recent_poll_timeout: Some((23, Instant::now())),
+            activity: None,
+        });
+        assert_eq!(app.snapshot["securePollTimeoutAgeSeconds"], 23);
+        app.poll_timeout_observed = Some((299, Instant::now() - Duration::from_secs(2)));
+        app.update_poll_timeout_age();
+        assert!(app.snapshot["securePollTimeoutAgeSeconds"].is_null());
+        app.apply_secure_observation(SecureObservation {
+            services: SecureServices::Canary,
+            recent_poll_timeout: Some((0, Instant::now())),
+            activity: None,
+        });
+        assert!(app.snapshot["securePollTimeoutAgeSeconds"].is_null());
+    }
+
+    #[test]
     fn restart_clears_stale_tunnel_readiness_until_a_fresh_probe() {
         // Use a pending, in-process verification job: no service or socket
         // operation is needed to exercise dashboard state during a restart.
@@ -345,13 +463,14 @@ mod approval_input_tests {
                 Err(RestartError::NotReady),
                 SecureObservation {
                     services,
+                    recent_poll_timeout: None,
                     activity: None,
                 },
             ))
             .unwrap();
             assert!(app.poll_engine());
             assert_eq!(app.snapshot["daemonStatus"], "unverified");
-            assert_eq!(app.snapshot["tunnelStatus"], "unmanaged");
+            assert_eq!(app.snapshot["tunnelStatus"], "unverified");
             assert_eq!(
                 app.snapshot["secureTunnelServiceActive"],
                 services != SecureServices::Unverified
@@ -407,6 +526,7 @@ mod approval_input_tests {
         };
         app.apply_secure_observation(SecureObservation {
             services: active,
+            recent_poll_timeout: None,
             activity: Some((stats.clone(), Instant::now())),
         });
         assert_eq!(app.snapshot["secureActivity"]["requests"], 8);
@@ -420,11 +540,13 @@ mod approval_input_tests {
         let stale = Instant::now() - SECURE_SNAPSHOT_TTL - Duration::from_secs(1);
         app.apply_secure_observation(SecureObservation {
             services: active,
+            recent_poll_timeout: None,
             activity: Some((stats.clone(), stale)),
         });
         assert!(app.snapshot["secureActivity"].is_null());
         app.apply_secure_observation(SecureObservation {
             services: SecureServices::Isolated { worker_pid: None },
+            recent_poll_timeout: None,
             activity: Some((stats, Instant::now())),
         });
         assert!(app.snapshot["secureActivity"].is_null());
@@ -489,6 +611,7 @@ mod approval_input_tests {
 #[derive(Default)]
 struct SecureObservation {
     services: SecureServices,
+    recent_poll_timeout: Option<(u64, Instant)>,
     activity: Option<(Value, Instant)>,
 }
 
@@ -561,7 +684,7 @@ fn secure_activity_fields(input: &Value) -> Option<Value> {
 
 enum EngineEvent {
     Probe(
-        Result<(ManagedDaemon, Option<Value>, bool), RestartError>,
+        Result<(ManagedDaemon, Option<Value>, tunnel::FunnelObservation), RestartError>,
         SecureObservation,
     ),
     Restart(Result<(), RestartError>),
@@ -596,6 +719,10 @@ struct App<'a> {
     probe_epoch: u64,
     notice_until: Option<Instant>,
     engine_job: Option<Receiver<EngineEvent>>,
+    probe_started: Option<Instant>,
+    retired_probe: Option<Receiver<EngineEvent>>,
+    discard_late_probe: bool,
+    poll_timeout_observed: Option<(u64, Instant)>,
     next_probe: Instant,
     restart_queued: bool,
     restarting: bool,
@@ -612,9 +739,10 @@ impl<'a> App<'a> {
                 "host": hostname(),
                 "platform": format!("{} {}", std::env::consts::OS, if std::env::consts::ARCH == "x86_64" { "x64" } else { std::env::consts::ARCH }),
                 "workspace": root.to_string_lossy(),
-                "tunnelStatus": "unmanaged",
+                "tunnelStatus": null,
+                "engineProbeStale": false,
                 "secureTunnelServiceActive": false,
-                "daemonStatus": "unmanaged",
+                "daemonStatus": null,
                 "canRestartEngine": false,
                 "canStopTunnel": false,
                 "registeredTools": local_tool_ids(),
@@ -635,6 +763,10 @@ impl<'a> App<'a> {
             probe_epoch: 0,
             notice_until: None,
             engine_job: None,
+            probe_started: None,
+            retired_probe: None,
+            discard_late_probe: false,
+            poll_timeout_observed: None,
             next_probe: Instant::now(),
             restart_queued: false,
             restarting: false,
@@ -920,6 +1052,10 @@ impl<'a> App<'a> {
     }
 
     fn apply_secure_observation(&mut self, secure: SecureObservation) {
+        self.poll_timeout_observed = secure
+            .recent_poll_timeout
+            .filter(|_| matches!(secure.services, SecureServices::Isolated { .. }));
+        self.update_poll_timeout_age();
         self.snapshot["secureTunnelServiceActive"] =
             json!(secure.services != SecureServices::Unverified);
         self.snapshot["secureTunnelMode"] = match secure.services {
@@ -947,16 +1083,75 @@ impl<'a> App<'a> {
         }
     }
 
+    fn update_poll_timeout_age(&mut self) {
+        // The age belongs to one verified supervisor generation, not to an
+        // arbitrary process that happens to have the same unit name.
+        let age = self
+            .poll_timeout_observed
+            .map(|(age, since)| age.saturating_add(since.elapsed().as_secs()))
+            .filter(|&age| age <= 300);
+        self.snapshot["securePollTimeoutAgeSeconds"] = json!(age);
+    }
+
+    fn expire_stalled_probe(&mut self) -> bool {
+        // Only retire read-only probes. A manager restart whose outcome is
+        // uncertain is never replayed, killed, or converted into another one.
+        if self
+            .retired_probe
+            .as_ref()
+            .is_some_and(|rx| !matches!(rx.try_recv(), Err(TryRecvError::Empty)))
+        {
+            self.retired_probe = None;
+        }
+        if self.restarting
+            || !self
+                .probe_started
+                .is_some_and(|started| started.elapsed() >= ROUTE_PROBE_DEADLINE)
+        {
+            return false;
+        }
+        let first_timeout = !self.discard_late_probe;
+        self.discard_late_probe = true;
+        if first_timeout {
+            self.clear_pairing_context();
+            self.painted_approval = None;
+            self.managed_daemon = None;
+            self.restart_selected = None;
+            self.restart_queued = false;
+            self.engine_attached = false;
+            self.clear_activity();
+            self.apply_secure_observation(SecureObservation::default());
+            self.snapshot["engineProbeStale"] = json!(true);
+            self.snapshot["daemonStatus"] = json!("unverified");
+            self.snapshot["tunnelStatus"] = json!("unverified");
+            self.snapshot["canRestartEngine"] = json!(false);
+            self.snapshot["canResolveApprovals"] = json!(false);
+            self.notice("Route checks timed out; old status and queued restart discarded.");
+        }
+        // Admit at most one replacement while an old read is winding down.
+        // Two stuck jobs cannot create an unbounded sequence of OS threads.
+        if self.retired_probe.is_none() {
+            self.retired_probe = self.engine_job.take();
+            self.probe_started = None;
+            self.discard_late_probe = false;
+            self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
+        }
+        first_timeout
+    }
+
     fn start_probe(&mut self) {
         if self.engine_job.is_some() {
             return;
         }
+        self.probe_started = Some(Instant::now());
+        self.discard_late_probe = false;
         self.probe_epoch = self.probe_epoch.saturating_add(1);
         let (tx, rx) = mpsc::channel();
         self.engine_job = Some(rx);
         let secure_state = self.secure_state.map(Path::to_path_buf);
         std::thread::spawn(move || {
-            let services = lifecycle::observe_secure_services();
+            let (services, poll_timeout_age) = lifecycle::observe_secure_diagnostic();
+            let recent_poll_timeout = poll_timeout_age.map(|age| (age, Instant::now()));
             let activity = secure_activity_source(
                 services,
                 secure_state.as_deref(),
@@ -971,15 +1166,25 @@ impl<'a> App<'a> {
                 let activity = yesko_mcp::daemon::default_socket()
                     .and_then(|socket| yesko_mcp::daemon::activity_snapshot(&socket, daemon.pid))
                     .ok();
-                let tunnel_ready = activity.as_ref().is_some_and(|v| v["webListening"] == true)
-                    && connection::load_installed()
+                let tunnel = if activity.as_ref().is_some_and(|v| v["webListening"] == true) {
+                    connection::load_installed_route()
                         .ok()
-                        .is_some_and(|view| tunnel::funnel_matches(view.resource(), view.listen()));
-                (daemon, activity, tunnel_ready)
+                        .map(|(listen, resource)| {
+                            tunnel::funnel_observation(&resource, &listen.to_string())
+                        })
+                        .unwrap_or(tunnel::FunnelObservation::DiagnosticsUnavailable)
+                } else {
+                    tunnel::FunnelObservation::NotVerified
+                };
+                (daemon, activity, tunnel)
             });
             let _ = tx.send(EngineEvent::Probe(
                 probe,
-                SecureObservation { services, activity },
+                SecureObservation {
+                    services,
+                    recent_poll_timeout,
+                    activity,
+                },
             ));
         });
     }
@@ -1017,10 +1222,19 @@ impl<'a> App<'a> {
     }
 
     fn poll_engine(&mut self) -> bool {
+        let newly_stale = self.expire_stalled_probe();
         let pending = self.engine_job.as_ref().map(Receiver::try_recv);
         match pending {
             Some(Ok(event)) => {
                 self.engine_job = None;
+                self.probe_started = None;
+                if std::mem::take(&mut self.discard_late_probe) {
+                    self.next_probe = Instant::now();
+                    return true;
+                }
+                if matches!(&event, EngineEvent::Probe(..)) {
+                    self.snapshot["engineProbeStale"] = json!(false);
+                }
                 self.next_probe = Instant::now() + ENGINE_PROBE_INTERVAL;
                 if self
                     .pairing_intent
@@ -1030,7 +1244,7 @@ impl<'a> App<'a> {
                     self.next_probe = Instant::now();
                 }
                 match event {
-                    EngineEvent::Probe(Ok((daemon, activity, tunnel_ready)), secure) => {
+                    EngineEvent::Probe(Ok((daemon, activity, observed_tunnel)), secure) => {
                         self.apply_secure_observation(secure);
                         if self
                             .managed_daemon
@@ -1063,8 +1277,11 @@ impl<'a> App<'a> {
                             self.snapshot["engineUptimeSeconds"] =
                                 activity["uptimeSeconds"].clone();
                         }
-                        self.snapshot["tunnelStatus"] =
-                            json!(if tunnel_ready { "ready" } else { "unmanaged" });
+                        self.snapshot["tunnelStatus"] = json!(match observed_tunnel {
+                            tunnel::FunnelObservation::Ready => "ready",
+                            tunnel::FunnelObservation::NotVerified => "unverified",
+                            tunnel::FunnelObservation::DiagnosticsUnavailable => "unavailable",
+                        });
                         if self.state.page() == Page::Connection {
                             self.render_connection_fields();
                         }
@@ -1086,7 +1303,7 @@ impl<'a> App<'a> {
                         self.snapshot["canResolveApprovals"] = json!(false);
                         self.snapshot["canRestartEngine"] = json!(false);
                         self.clear_activity();
-                        self.snapshot["tunnelStatus"] = json!("unmanaged");
+                        self.snapshot["tunnelStatus"] = json!("unverified");
                     }
                     EngineEvent::Restart(result) => {
                         self.clear_pairing_context();
@@ -1116,6 +1333,8 @@ impl<'a> App<'a> {
                 true
             }
             Some(Err(TryRecvError::Disconnected)) => {
+                self.probe_started = None;
+                self.discard_late_probe = false;
                 self.clear_pairing_context();
                 self.engine_job = None;
                 self.managed_daemon = None;
@@ -1133,12 +1352,12 @@ impl<'a> App<'a> {
                 self.notice("Managed engine status unavailable.");
                 true
             }
-            Some(Err(TryRecvError::Empty)) => false,
+            Some(Err(TryRecvError::Empty)) => newly_stale,
             None => {
                 if Instant::now() >= self.next_probe {
                     self.start_probe();
                 }
-                false
+                newly_stale
             }
         }
     }
@@ -1267,6 +1486,7 @@ impl<'a> App<'a> {
             self.snapshot["notice"] = Value::Null;
         }
         self.snapshot["uptimeSeconds"] = json!(self.dashboard_started.elapsed().as_secs());
+        self.update_poll_timeout_age();
         if self
             .secure_activity_observed
             .is_some_and(|observed| observed.elapsed() > SECURE_SNAPSHOT_TTL)

@@ -43,20 +43,49 @@ fn metric(snapshot: &Value, key: &str) -> String {
         .map_or_else(|| "--".into(), |v| v.to_string())
 }
 
+const SEC_POLL_TIMEOUT: &str = "SEC POLL TIMEOUT";
+
+fn engine_probe_stale(snapshot: &Value) -> bool {
+    snapshot["engineProbeStale"] == true
+}
+
+fn secure_poll_timed_out(snapshot: &Value) -> bool {
+    !engine_probe_stale(snapshot)
+        && snapshot["secureTunnelServiceActive"].as_bool() != Some(false)
+        && snapshot["secureTunnelMode"].as_str() != Some("canary")
+        && snapshot["securePollTimeoutAgeSeconds"]
+            .as_u64()
+            .is_some_and(|age| age <= 300)
+}
+
+fn local_connection_verified(snapshot: &Value) -> bool {
+    !engine_probe_stale(snapshot) && snapshot["daemonStatus"] == "connected"
+}
+
 fn tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
+    if engine_probe_stale(snapshot) {
+        return ("FUNNEL PROBE STALE", Tone::Notice);
+    }
     match snapshot["tunnelStatus"].as_str() {
         // The probe verifies the local Funnel mapping and origin, not the
         // public route from a third-party client.
         Some("ready") => ("FUNNEL LOCAL OK", Tone::Good),
         Some("starting") => ("TUNNEL STARTING", Tone::Notice),
         Some("offline" | "stopped") => ("TUNNEL OFFLINE", Tone::Failure),
-        Some("unavailable") => ("TUNNEL UNAVAILABLE", Tone::Notice),
+        Some("unverified" | "failed") => ("FUNNEL NOT VERIFIED", Tone::Notice),
+        Some("unavailable") => ("FUNNEL UNAVAILABLE", Tone::Notice),
         Some("unmanaged") => ("TUNNEL NOT MANAGED", Tone::Muted),
         _ => ("TUNNEL NOT CHECKED", Tone::Muted),
     }
 }
 
 fn secure_tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
+    if secure_poll_timed_out(snapshot) {
+        return (SEC_POLL_TIMEOUT, Tone::Notice);
+    }
+    if engine_probe_stale(snapshot) {
+        return ("SEC PROBE STALE", Tone::Notice);
+    }
     // Unit state is local evidence, not proof that ChatGPT can reach the tunnel.
     if snapshot["secureTunnelServiceActive"] == true {
         if snapshot["secureTunnelMode"] == "isolated" {
@@ -70,7 +99,8 @@ fn secure_tunnel_status(snapshot: &Value) -> (&'static str, Tone) {
 }
 
 fn secure_worker_activity(snapshot: &Value) -> Option<&Value> {
-    (snapshot["secureTunnelServiceActive"] == true
+    (!engine_probe_stale(snapshot)
+        && snapshot["secureTunnelServiceActive"] == true
         && snapshot["secureTunnelMode"] == "isolated"
         && snapshot["secureTunnelWorkerActive"] == true
         && snapshot["secureActivity"]["requests"].as_u64().is_some())
@@ -224,14 +254,21 @@ fn dashboard_activity(snapshot: &Value) -> Cow<'_, Value> {
 }
 
 fn tailscale_status(snapshot: &Value) -> (&'static str, Tone) {
-    if snapshot["tunnelStatus"] == "ready" {
-        ("TAILSCALE LOCAL OK", Tone::Good)
-    } else {
-        ("TAILSCALE UNVERIFIED", Tone::Muted)
+    if engine_probe_stale(snapshot) {
+        return ("TAILSCALE STALE", Tone::Notice);
+    }
+    match snapshot["tunnelStatus"].as_str() {
+        Some("ready") => ("TAILSCALE LOCAL OK", Tone::Good),
+        Some("unverified" | "failed") => ("TAILSCALE NOT VERIFIED", Tone::Notice),
+        Some("unavailable") => ("TAILSCALE UNAVAILABLE", Tone::Notice),
+        _ => ("TAILSCALE UNVERIFIED", Tone::Muted),
     }
 }
 
 fn daemon_status(snapshot: &Value) -> (&'static str, Tone) {
+    if engine_probe_stale(snapshot) {
+        return ("LOCAL PROBE STALE", Tone::Notice);
+    }
     match snapshot["daemonStatus"].as_str() {
         Some("connected") => ("LOCAL CONNECTED", Tone::Good),
         Some("offline" | "disconnected") => ("LOCAL OFFLINE", Tone::Failure),
@@ -243,7 +280,7 @@ fn daemon_status(snapshot: &Value) -> (&'static str, Tone) {
 }
 
 fn can_restart_engine(snapshot: &Value) -> bool {
-    snapshot["canRestartEngine"] == true
+    !engine_probe_stale(snapshot) && snapshot["canRestartEngine"] == true
 }
 
 fn can_stop_tunnel(snapshot: &Value) -> bool {
@@ -252,7 +289,7 @@ fn can_stop_tunnel(snapshot: &Value) -> bool {
 
 fn footer_actions(back: &str, snapshot: &Value, width: usize) -> String {
     let restart = if can_restart_engine(snapshot) {
-        "R restart engine"
+        "R restart Local"
     } else {
         "R unavailable"
     };
@@ -551,7 +588,7 @@ fn recent_rows(snapshot: &Value, width: usize, limit: usize, verified_secure: bo
         } else {
             match event["route"].as_str() {
                 Some("local") => "LOCAL",
-                Some("tailscale") => "TS",
+                Some("tailscale") => "WEB/TS",
                 _ => "UNKNOWN",
             }
         };
@@ -630,7 +667,11 @@ fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines
     let (secure, secure_tone) = secure_tunnel_status(snapshot);
     let (tailscale, tailscale_tone) = tailscale_status(snapshot);
     let tailscale = if tailscale.len() > width {
-        "TAILSCALE UNKNOWN"
+        match tailscale {
+            "TAILSCALE NOT VERIFIED" => "TS NOT VERIFIED",
+            "TAILSCALE UNAVAILABLE" => "TS UNAVAILABLE",
+            _ => "TAILSCALE UNKNOWN",
+        }
     } else {
         tailscale
     };
@@ -662,7 +703,7 @@ fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines
             if secure_worker_activity(snapshot).is_some() {
                 "OBSERVED ACTIVITY"
             } else if wide {
-                "LOCAL + TAILSCALE ACTIVITY"
+                "LOCAL + WEB/TS ACTIVITY"
             } else {
                 "DAEMON ACTIVITY"
             },
@@ -707,7 +748,7 @@ fn compact_sessions(device: &Value, snapshot: &Value, width: usize, rows: usize)
     };
     let mut lines = vec![
         single(
-            if device["daemonStatus"] == "connected" {
+            if local_connection_verified(device) {
                 "CONNECTED MACHINE"
             } else {
                 "LOCAL MACHINE"
@@ -900,11 +941,6 @@ fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
     } else {
         compact_sessions(snapshot, &activity, left - 2, panel_height - 2)
     };
-    let device_title = if snapshot["daemonStatus"] == "connected" {
-        "CONNECTED DEVICE"
-    } else {
-        "LOCAL DEVICE"
-    };
     let left = donor_panel(
         if is_wide { "TOOL REQUESTS" } else { "SESSION" },
         left,
@@ -913,7 +949,7 @@ fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
         "",
     );
     let center = donor_panel(
-        device_title,
+        "LOCAL DEVICE",
         center,
         panel_height,
         device_body(snapshot, is_wide, center - 2, panel_height - 2),
@@ -1020,7 +1056,15 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                     secure_web_tool_ids().len()
                 ),
             ];
-            if snapshot["secureTunnelServiceActive"] == true
+            if secure_poll_timed_out(snapshot) || engine_probe_stale(snapshot) {
+                options.extend([
+                    format!(
+                        "{}; local state needs a fresh check.",
+                        secure_tunnel_status(snapshot).0
+                    ),
+                    "ChatGPT access not tested.".into(),
+                ]);
+            } else if snapshot["secureTunnelServiceActive"] == true
                 && snapshot["secureTunnelMode"] == "isolated"
             {
                 let worker_active = snapshot["secureTunnelWorkerActive"] == true;
@@ -1047,18 +1091,33 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
             } else if snapshot["secureTunnelServiceActive"] == true {
                 options.push("Local service running; ChatGPT access not tested.".into());
             } else {
-                options.push("Local Secure Tunnel service not verified.".into());
-            }
-            options.push("Admin approval: local desktop only.".into());
-            options.push("Web / Claude: Tailscale HTTPS with OAuth.".into());
-            if snapshot["tunnelStatus"] == "ready" {
                 options.push(
-                    "Funnel local route and OAuth challenge checked. Public reachability not tested."
-                        .into(),
+                    "Local Secure Tunnel service not verified. ChatGPT access not tested.".into(),
                 );
-            } else {
-                options.push("Tailscale local route not verified.".into());
             }
+            options.extend([
+                "R: Local engine only (cohosted Web sessions may end).".into(),
+                "Isolated SEC recovery, from a local admin terminal:".into(),
+                "sudo systemctl try-restart yesko-secure-tunnel.service".into(),
+                "This can interrupt active SEC sessions; it does not restart Local or TS.".into(),
+            ]);
+            options.push("Admin approval: local desktop only.".into());
+            options.push(
+                "Web / Claude: Tailscale HTTPS with OAuth. WEB/TS is Web ingress, not network proof."
+                    .into(),
+            );
+            let web_status = if engine_probe_stale(snapshot) {
+                "Tailscale local probe is stale. Public reachability not tested."
+            } else {
+                match snapshot["tunnelStatus"].as_str() {
+                    Some("ready") => {
+                        "Funnel local route and OAuth challenge checked. Public reachability not tested."
+                    }
+                    Some("unavailable") => "Tailscale local diagnostics unavailable.",
+                    _ => "Tailscale local route not verified.",
+                }
+            };
+            options.push(web_status.into());
             options.extend([
                 "Tailscale Web: use yeskod with --web-config.".into(),
                 "Press C for native Web Tailscale URL and OAuth pairing.".into(),
@@ -1071,9 +1130,9 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
             vec![
                 "Q or Ctrl+C closes the control room, not the tunnel.".into(),
                 if can_restart_engine(snapshot) {
-                    "R restarts the managed Yesko engine.".into()
+                    "R: Local engine only. It does not restart Secure or Tailscale.".into()
                 } else {
-                    "R is unavailable: this view does not manage the engine.".into()
+                    "R is unavailable without a verified Local engine.".into()
                 },
                 if can_stop_tunnel(snapshot) {
                     "S stops the managed Web tunnel.".into()
@@ -1741,11 +1800,12 @@ fn small(state: &State, snapshot: &Value, width: usize, height: usize) -> Frame 
     };
     let (local, local_tone) = daemon_status(snapshot);
     let (tunnel, tunnel_tone) = tunnel_status(snapshot);
-    let header = [
-        row("YESKO  LOCAL CONTROL ROOM", Tone::Gold),
-        row(local, local_tone),
-        row(tunnel, tunnel_tone),
-    ];
+    let banner = if secure_poll_timed_out(snapshot) {
+        row(SEC_POLL_TIMEOUT, Tone::Notice)
+    } else {
+        row("YESKO  LOCAL CONTROL ROOM", Tone::Gold)
+    };
+    let header = [banner, row(local, local_tone), row(tunnel, tunnel_tone)];
     for (s, tone) in header.into_iter().take(height - 1) {
         frame.push(pad(&s, width), tone);
     }
@@ -1809,7 +1869,11 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
     let inner = w - 4;
     let body = h - 10;
     let (status, tone) = tunnel_status(snapshot);
-    let mut status_line = single("LOCAL CONTROL ROOM", Tone::Muted);
+    let mut status_line = if secure_poll_timed_out(snapshot) {
+        single(SEC_POLL_TIMEOUT, Tone::Notice)
+    } else {
+        single("LOCAL CONTROL ROOM", Tone::Muted)
+    };
     status_line.push(spaces(3));
     status_line.extend(tag((status, tone)));
     status_line.push(spaces(3));
@@ -1853,7 +1917,11 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
     }
     frame.push(border(w, '├', '┤'), Tone::Border);
     let notice = field(snapshot, "notice", "");
-    let seconds = snapshot["engineUptimeSeconds"].as_u64();
+    let seconds = if engine_probe_stale(snapshot) {
+        None
+    } else {
+        snapshot["engineUptimeSeconds"].as_u64()
+    };
     let clock = seconds.map_or("--:--:--".into(), |s| {
         format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     });
@@ -1894,7 +1962,7 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
         &mut actions,
         "R",
         if can_restart_engine(snapshot) {
-            "restart engine"
+            "restart Local"
         } else {
             "unavailable"
         },
