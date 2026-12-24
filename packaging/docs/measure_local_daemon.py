@@ -31,7 +31,8 @@ PRE_DESKTOP_INPUT_PROFILE = frozenset((
     "app_launch", "app_list", "capture_screenshot", "desktop_snapshot",
     "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
 ))
-LOCAL_PROFILE = PRE_DESKTOP_INPUT_PROFILE | frozenset(("desktop_click", "desktop_drag", "desktop_keyboard"))
+PRE_PRIVATE_APP_PROFILE = PRE_DESKTOP_INPUT_PROFILE | frozenset(("desktop_click", "desktop_drag", "desktop_keyboard"))
+LOCAL_PROFILE = PRE_PRIVATE_APP_PROFILE | frozenset(("Blender", "Messenger"))
 PRE_DESKTOP_CONTROLS_PROFILE = frozenset(
     ("capture_screenshot", "desktop_snapshot", "desktop_zoom", "window_action")
 )
@@ -320,7 +321,8 @@ def measure(args):
                 launch([args.inline_baseline, "mcp", "--root", root], root, runtime, stdio=True)
             ))
             profiles = (LOCAL_PROFILE,) if kind == "same_build_inline" else (
-                LOCAL_PROFILE, PRE_DESKTOP_INPUT_PROFILE, PRE_DESKTOP_CONTROLS_PROFILE, PRE_ZOOM_PROFILE
+                LOCAL_PROFILE, PRE_PRIVATE_APP_PROFILE, PRE_DESKTOP_INPUT_PROFILE,
+                PRE_DESKTOP_CONTROLS_PROFILE, PRE_ZOOM_PROFILE
             )
             baseline_profile = baseline.setup(profiles)
             baseline_cold_ms = round(elapsed_ms(started), 4)

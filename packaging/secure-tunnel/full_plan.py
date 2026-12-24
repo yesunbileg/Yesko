@@ -43,6 +43,8 @@ DESKTOP_WEB_ADDITIONS = frozenset((
 EXPANDED_DESKTOP_WEB_TOOL_IDS = LEGACY_WEB_TOOL_IDS | DESKTOP_WEB_ADDITIONS
 DESKTOP_INPUT_ADDITIONS = frozenset(("desktop_click", "desktop_drag", "desktop_keyboard"))
 FULL_WEB_TOOL_IDS = EXPANDED_DESKTOP_WEB_TOOL_IDS | DESKTOP_INPUT_ADDITIONS
+PRIVATE_APP_TOOL_IDS = frozenset(("Blender", "Messenger"))
+ISOLATED_WEB_TOOL_IDS = FULL_WEB_TOOL_IDS | PRIVATE_APP_TOOL_IDS
 
 MAX_PROFILE_BYTES = 64 * 1024
 MAX_POLICY_BYTES = 256 * 1024
@@ -117,8 +119,8 @@ def validate_documents(worker, policy, desktop_home):
     elif root.is_relative_to(state) or state.is_relative_to(root):
         raise ValueError("workspace and state must be separate")
     caps = worker["capabilities"]
-    if (not isinstance(caps, list) or not 1 <= len(caps) <= len(FULL_WEB_TOOL_IDS)
-            or any(not isinstance(item, str) or item not in FULL_WEB_TOOL_IDS for item in caps)
+    if (not isinstance(caps, list) or not 1 <= len(caps) <= len(ISOLATED_WEB_TOOL_IDS)
+            or any(not isinstance(item, str) or item not in ISOLATED_WEB_TOOL_IDS for item in caps)
             or len(caps) != len(set(caps))):
         raise ValueError("expected unique supported, explicitly selected Web capability names")
     if not isinstance(policy, dict) or set(policy) != {"allowedDirectories", "blockedCommands"}:

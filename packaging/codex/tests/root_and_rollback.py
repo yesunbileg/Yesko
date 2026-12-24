@@ -75,6 +75,7 @@ class RootAndRollback(unittest.TestCase):
             self.assertEqual(
                 sorted(tool["name"] for tool in message["result"]["tools"]),
                 [
+                    "Blender", "Messenger",
                     "app_launch", "app_list", "capture_screenshot",
                     "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
                     "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",

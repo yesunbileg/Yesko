@@ -67,6 +67,8 @@ const NEW_WEB: &[&str] = &[
     "desktop_keyboard",
 ];
 const LOCAL: &[&str] = &[
+    "Blender",
+    "Messenger",
     "capture_screenshot",
     "desktop_zoom",
     "desktop_snapshot",

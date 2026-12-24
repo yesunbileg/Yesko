@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc, Mutex};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, OnceLock};
 
 use crate::{
     activity::{Ledger, Route},
@@ -13,7 +13,7 @@ use crate::{
     desktop_tools::{self, LOCAL_TOOL_IDS},
     dispatch::{serve, serve_until_shutdown, Gate, Registry},
     file_backups::BackupStore,
-    file_mutations,
+    file_mutations, private_modules,
     read_capabilities::{self, WEB_TOOL_IDS},
     session_core::{RootIdentity, SessionBinding},
 };
@@ -21,14 +21,32 @@ use yesko_auth::session::Capability;
 use yesko_exec::jobs::native_runtime::Runtime;
 use yesko_exec::workspace_policy::WorkspacePolicy;
 
-/// Default Local desktop inventory; an opted-in daemon may advertise more.
+/// Default Local MCP inventory; opted-in daemon clipboard is separate.
 pub fn local_tool_ids() -> &'static [&'static str] {
-    &LOCAL_TOOL_IDS
+    static CATALOG: OnceLock<Vec<&'static str>> = OnceLock::new();
+    CATALOG.get_or_init(|| with_private_modules(&LOCAL_TOOL_IDS))
 }
 
 /// Compiled Web catalog, not a user's configured or authorized tool set.
 pub fn web_tool_ids() -> &'static [&'static str] {
     &WEB_TOOL_IDS
+}
+
+/// Eligible names for the root-provisioned, peer-verified Secure socket only.
+/// This is not an enabled profile and cannot widen a stored Public OAuth grant.
+pub fn isolated_web_tool_ids() -> &'static [&'static str] {
+    static CATALOG: OnceLock<Vec<&'static str>> = OnceLock::new();
+    CATALOG.get_or_init(|| with_private_modules(&WEB_TOOL_IDS))
+}
+
+fn with_private_modules(base: &[&'static str]) -> Vec<&'static str> {
+    let mut ids = base
+        .iter()
+        .copied()
+        .chain(private_modules::IDS)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids
 }
 
 /// Fixed typed-workspace subset for the separate private Web stdio transport.
@@ -154,7 +172,7 @@ pub(crate) fn build_private_web_registry(
     build_web_registry_for(cfg, WebIngress::PrivateStdio(allowed))
 }
 
-/// The full catalog is reserved for the verified cross-UID socket worker.
+/// The isolated catalog is reserved for the verified cross-UID socket worker.
 /// The caller verifies systemd activation and peer credentials before serving.
 pub(crate) fn build_isolated_web_registry(
     cfg: ServerConfig,
@@ -177,7 +195,7 @@ pub(crate) fn build_isolated_web_registry(
     let unique: std::collections::HashSet<_> = allowed.iter().copied().collect();
     if allowed.is_empty()
         || unique.len() != allowed.len()
-        || allowed.iter().any(|id| !web_tool_ids().contains(id))
+        || allowed.iter().any(|id| !isolated_web_tool_ids().contains(id))
     {
         return Err("invalid isolated Web capability");
     }
@@ -244,6 +262,9 @@ fn build_web_registry_for(
         isolated_owner_root,
         || Ok(()),
     )?;
+    if confined_search {
+        private_modules::register(&mut reg, true)?;
+    }
     if let Some(allowed) = private {
         reg.retain_tools(allowed);
         reg = reg.with_instructions(
@@ -257,10 +278,10 @@ fn build_web_registry_for(
 pub fn build_local_registry(cfg: ServerConfig) -> Result<Registry, &'static str> {
     let root = admit_mcp_root(&cfg.root)?;
     #[cfg(not(feature = "native-clipboard"))]
-    let tools = LOCAL_TOOL_IDS;
+    let tools = local_tool_ids();
     #[cfg(feature = "native-clipboard")]
     let tools = {
-        let mut tools = LOCAL_TOOL_IDS.to_vec();
+        let mut tools = local_tool_ids().to_vec();
         if cfg.local_clipboard.is_some() {
             if cfg.shared_gate.is_none() {
                 return Err("Local clipboard requires the daemon effect gate");
@@ -269,10 +290,13 @@ pub fn build_local_registry(cfg: ServerConfig) -> Result<Registry, &'static str>
         }
         tools
     };
-    let session = SessionBinding::local_with_root(&root, &tools, cfg.local_root)?;
+    #[cfg(feature = "native-clipboard")]
+    let tools = tools.as_slice();
+    let session = SessionBinding::local_with_root(&root, tools, cfg.local_root)?;
     let mut reg =
         Registry::with_shared_gate(cfg.shared_gate).with_activity(cfg.activity, Route::Local);
     desktop_tools::register_local(&mut reg, cfg.image_worker)?;
+    private_modules::register(&mut reg, false)?;
     #[cfg(feature = "native-clipboard")]
     if let Some(clipboard) = cfg.local_clipboard {
         crate::desktop_clipboard::register(&mut reg, clipboard)?;
@@ -542,6 +566,66 @@ mod tests {
     }
 
     #[test]
+    fn app_groups_are_local_and_explicit_isolated_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cfg = ServerConfig::new(&root, root.join("search"));
+        let names = |registry: &Registry| {
+            registry
+                .descriptors()
+                .into_iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let sorted = |values: &[&str]| {
+            let mut names = values.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let groups = ["Blender", "Messenger"];
+
+        let public = build_web_registry(cfg.clone()).unwrap();
+        assert_eq!(web_tool_ids().len(), 34);
+        assert_eq!(names(&public), sorted(web_tool_ids()));
+        let legacy_ids = secure_web_tool_ids();
+        assert_eq!(legacy_ids.len(), 13);
+        let legacy = build_private_web_registry(cfg.clone(), legacy_ids).unwrap();
+        assert_eq!(names(&legacy), sorted(legacy_ids));
+        for id in groups {
+            assert!(web_capability(id).is_none());
+            assert!(build_private_web_registry(cfg.clone(), &[id]).is_err());
+            assert!(build_isolated_web_registry(cfg.clone(), &[id]).is_err());
+        }
+
+        // Assert exact registered names, not just a count or a constant.
+        let local = build_local_registry(cfg.clone()).unwrap();
+        let mut expected_local = LOCAL_TOOL_IDS.to_vec();
+        expected_local.extend(groups);
+        assert_eq!(names(&local), sorted(&expected_local));
+        assert!(local
+            .descriptors()
+            .iter()
+            .filter(|tool| groups.iter().any(|id| tool["name"] == *id))
+            .all(|tool| tool["annotations"]["readOnlyHint"] != true));
+
+        let mut isolated_cfg = cfg;
+        isolated_cfg.isolated_policy = Some(Arc::new(WorkspacePolicy {
+            allowed_directories: vec![root],
+            blocked_commands: Vec::new(),
+        }));
+        let legacy_selection =
+            build_isolated_web_registry(isolated_cfg.clone(), web_tool_ids()).unwrap();
+        assert_eq!(names(&legacy_selection), sorted(web_tool_ids()));
+        let blender_only =
+            build_isolated_web_registry(isolated_cfg.clone(), &["Blender"]).unwrap();
+        assert_eq!(names(&blender_only), sorted(&["Blender"]));
+        let mut full = web_tool_ids().to_vec();
+        full.extend(groups);
+        let opted_in = build_isolated_web_registry(isolated_cfg, &full).unwrap();
+        assert_eq!(names(&opted_in), sorted(&full));
+    }
+
+    #[test]
     fn isolated_registry_full_wire_parity_requires_an_explicit_pinned_policy() {
         use serde_json::json;
         let tmp = tempfile::tempdir().unwrap();
@@ -633,7 +717,7 @@ mod tests {
             .iter()
             .filter_map(|v| v["name"].as_str())
             .collect();
-        assert_eq!(names, LOCAL_TOOL_IDS);
+        assert_eq!(names, local_tool_ids());
         let web = build_web_registry(ServerConfig::new(&root, &root)).unwrap();
         let web_screenshot = web
             .descriptors()

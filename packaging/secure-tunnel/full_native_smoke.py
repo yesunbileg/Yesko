@@ -21,7 +21,8 @@ import subprocess
 import sys
 import time
 
-from full_plan import LEGACY_WEB_TOOL_IDS, EXPANDED_DESKTOP_WEB_TOOL_IDS, FULL_WEB_TOOL_IDS
+from full_plan import (LEGACY_WEB_TOOL_IDS, EXPANDED_DESKTOP_WEB_TOOL_IDS,
+                       FULL_WEB_TOOL_IDS, ISOLATED_WEB_TOOL_IDS)
 from full_preflight import (SOCKET, exact_socket, owner_cgroup, read_owner_manager_inheritable,
                             read_transport, validate_proc_identity)
 
@@ -142,6 +143,7 @@ def check_allowed(args):
             "legacy": LEGACY_WEB_TOOL_IDS,
             "desktop": EXPANDED_DESKTOP_WEB_TOOL_IDS,
             "desktop-input": FULL_WEB_TOOL_IDS,
+            "private-apps": ISOLATED_WEB_TOOL_IDS,
         }[args.catalog]
         require(
             len(tools) == len(expected)
@@ -300,6 +302,9 @@ def main():
     catalogs.add_argument("--desktop-input-catalog", dest="catalog", action="store_const",
                           const="desktop-input",
                           help="expect the explicitly configured 34-name disposable fixture")
+    catalogs.add_argument("--private-app-catalog", dest="catalog", action="store_const",
+                          const="private-apps",
+                          help="expect the explicitly configured 36-name disposable fixture")
     parser.add_argument("--desktop-uid", type=int, help="expected non-root owner fixture UID")
     parser.add_argument("--desktop-gid", type=int, help="expected non-root owner fixture GID")
     parser.add_argument("--synthetic-boundary", help="empty 0600 synthetic placeholder, never a key")

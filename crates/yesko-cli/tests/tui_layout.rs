@@ -798,13 +798,16 @@ fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access(
     let mut state = State::default();
     state.key('d');
     let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
-    let local = screen.find("Local MCP tools (12)").expect(&screen);
+    let local = screen.find("Local MCP tools (14)").expect(&screen);
     let secure = screen
-        .find("Secure Tunnel tool catalog (max 34)")
+        .find("Secure Tunnel tool catalog (max 36)")
         .expect(&screen);
     let web = screen.find("Web MCP tool catalog (34)").expect(&screen);
     assert!(local < secure && secure < web, "{screen}");
+    assert!(screen[secure..web].contains("App groups: Blender, Messenger"), "{screen}");
     for id in [
+        "Blender",
+        "Messenger",
         "window_action",
         "desktop_click",
         "desktop_drag",

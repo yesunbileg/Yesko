@@ -119,7 +119,7 @@ two desktop tools. Seven command/process tools and four asynchronous
 search tools are deliberately not admitted. More tools cannot be enabled
 by adding them to the canary config.
 
-For the separately provisioned Linux deployment supporting up to 34 explicitly selected tools,
+For the separately provisioned Linux deployment supporting up to 36 explicitly selected tools,
 see [Full Web tools over a private Secure MCP Tunnel](full-access.md). It
 uses a dedicated non-login tunnel UID and a provisioned Unix socket
 directory for a socket owned by the desktop UID and supervisor group.

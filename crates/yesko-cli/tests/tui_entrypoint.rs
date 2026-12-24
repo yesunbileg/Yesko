@@ -337,6 +337,8 @@ fn mcp_runtime_is_still_raw_stdio_with_the_same_local_inventory() {
     assert_eq!(
         names,
         [
+            "Blender",
+            "Messenger",
             "app_launch",
             "app_list",
             "capture_screenshot",

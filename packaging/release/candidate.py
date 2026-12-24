@@ -326,6 +326,7 @@ def warm_catalog(binary, base, env):
             result = call({"jsonrpc":"2.0","id":i+2,"method":"tools/list","params":{}})
             elapsed = (time.perf_counter_ns() - start) / 1e6
             if sorted(tool["name"] for tool in result["tools"]) != [
+                "Blender", "Messenger",
                 "app_launch", "app_list", "capture_screenshot",
                 "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
                 "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",

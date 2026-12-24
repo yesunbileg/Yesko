@@ -48,13 +48,13 @@ fn local_clipboard_is_opt_in_and_web_cannot_discover_or_grant_it() {
     default.local_clipboard = None;
     let local = build_local_registry(default).unwrap();
     let tools = local.descriptors();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     assert!(!tools.iter().any(|d| d["name"] == ID));
     assert!(web_capability(ID).is_none());
 
     let local = build_local_registry(cfg.clone()).unwrap();
     let tools = local.descriptors();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 15);
     let clipboard = tools.iter().find(|d| d["name"] == ID).unwrap();
     assert_eq!(clipboard["annotations"]["readOnlyHint"], false);
     assert_eq!(clipboard["annotations"]["destructiveHint"], true);

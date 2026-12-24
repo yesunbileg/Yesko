@@ -215,9 +215,13 @@ class FullSecurePlanTests(unittest.TestCase):
         self.assertEqual(plan.FULL_WEB_TOOL_IDS, set(legacy + desktop + raw_input))
         schema = json.loads((ROOT.parents[1] / "crates/yesko-contract/schemas/web.json").read_text())
         self.assertEqual(set(schema), plan.FULL_WEB_TOOL_IDS)
+        private_apps = ["Blender", "Messenger"]
+        self.assertEqual(set(private_apps), plan.PRIVATE_APP_TOOL_IDS)
+        self.assertEqual(plan.ISOLATED_WEB_TOOL_IDS, set(schema) | set(private_apps))
         baseline = self.make(worker=PROFILE | {"capabilities": legacy})
         for selected in (legacy, legacy + desktop, legacy + desktop + raw_input,
-                         ["desktop_keyboard"], ["desktop_drag", "desktop_click"]):
+                         ["desktop_keyboard"], ["desktop_drag", "desktop_click"],
+                         ["Blender"], ["Messenger"], legacy + desktop + raw_input + private_apps):
             with self.subTest(selected=selected):
                 files = self.make(worker=PROFILE | {"capabilities": selected})
                 self.assertEqual(json.loads(files["profile.json"])["capabilities"], selected)

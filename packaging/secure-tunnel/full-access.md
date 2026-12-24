@@ -1,7 +1,7 @@
 # Full Web tools over a private Secure MCP Tunnel
 
-This Linux/systemd option exposes an explicitly selected set of up to 34
-Yesko Web tools to the owner's private ChatGPT workspace. It is different
+This Linux/systemd option exposes an explicitly selected set of up to 36
+Yesko tools to the owner's private ChatGPT workspace. It is different
 from the [restricted user-service stdio profile](README.md). It needs
 root-reviewed provisioning and a dedicated non-login OS account. Start
 with a separate, narrow, owner-controlled workspace. Do not use this
@@ -386,7 +386,12 @@ before adding any of `desktop_click`, `desktop_drag` or `desktop_keyboard`.
 The native smoke driver defaults to the exact legacy 24-tool catalog. Its
 fixture-only `--expanded-desktop-catalog` expects 31 names as before;
 `--desktop-input-catalog` expects a disposable profile explicitly configured
-with all 34 names. Catalog discovery does not send input or prove GUI effects.
+with all 34 existing names. `--private-app-catalog` expects all 36 names,
+including the explicitly enabled `Blender` and `Messenger` groups. Adding
+one requires a separately root-provisioned adapter configuration. Existing
+worker selections, legacy same-owner stdio and Public OAuth grants do not
+expand. Catalog discovery does not start app providers, send input or prove
+GUI effects.
 
 ## Updating only sleep recovery
 

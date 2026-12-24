@@ -21,7 +21,7 @@ use std::{
 };
 use yesko_mcp::{
     remote_http::{owner_pending, OwnerPairing},
-    server::{local_tool_ids, web_tool_ids},
+    server::{isolated_web_tool_ids, local_tool_ids},
 };
 
 const INPUT: libc::c_int = libc::STDIN_FILENO;
@@ -524,9 +524,9 @@ fn secure_activity_fields(input: &Value) -> Option<Value> {
         json!(input["averageDurationMs"].as_u64()),
     );
     if let Some(calls) = input["toolCalls"].as_object().filter(|calls| {
-        calls.len() <= web_tool_ids().len()
+        calls.len() <= isolated_web_tool_ids().len()
             && calls.iter().all(|(tool, count)| {
-                web_tool_ids().contains(&tool.as_str()) && count.as_u64().is_some()
+                isolated_web_tool_ids().contains(&tool.as_str()) && count.as_u64().is_some()
             })
     }) {
         fields.insert("toolCalls".into(), Value::Object(calls.clone()));
@@ -541,7 +541,7 @@ fn secure_activity_fields(input: &Value) -> Option<Value> {
                 let tool = event["tool"].as_str()?;
                 let status = event["status"].as_str()?;
                 if event.as_object()?.len() != 4
-                    || !web_tool_ids().contains(&tool)
+                    || !isolated_web_tool_ids().contains(&tool)
                     || !matches!(status, "succeeded" | "blocked" | "failed" | "interrupted")
                 {
                     return None;

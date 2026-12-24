@@ -26,13 +26,16 @@ dependency. OmniMCP is a contract reference, not a second service.
 
 ## Connections and tools
 
-- Local stdio must advertise exactly twelve desktop/app tools:
+- Local stdio must advertise exactly fourteen tools: the `Blender` and
+  `Messenger` groups and these twelve desktop/app tools:
   `capture_screenshot`, `desktop_snapshot`, `desktop_zoom`, `window_action`,
   `app_list`, `app_launch`, `desktop_wait`, `desktop_ui`, `desktop_ui_action`,
   `desktop_click`, `desktop_drag`, `desktop_keyboard`.
   Confirm exact owner-socket identity independently of standalone registration.
-- Full private Secure Tunnel can select up to 34 tools: 10 file, 7 process,
-  5 search and 12 desktop/app. Existing 24- and 31-name selections must remain unchanged.
+  An explicitly opted-in native daemon adds `clipboard_write` only.
+- Full private Secure Tunnel can select up to 36 tools: 10 file, 7 process,
+  5 search, 12 desktop/app and two app groups. Existing selections, the
+  13-name legacy private stdio catalog and 34-name Public catalog must remain unchanged.
   The running registry must expose only the explicitly authorized subset. Check exact source paths, bounded byte/line reads, continuation
   cursors, job results, and explicit errors. Missing programs must not
   produce a successful-looking empty job. Never widen a file root or scope

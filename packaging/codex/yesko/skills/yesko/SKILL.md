@@ -25,4 +25,8 @@ refocus. Do not type credentials or replay an uncertain result. Verify the
 app's changed state independently; compositor delivery is not atomic with the
 focus check.
 
+`Blender` and `Messenger` expose only their configured action groups. Discover
+an exact action's schema on demand, rather than assuming backend availability
+or a catalog. Do not call a mutating action unless the user authorized it.
+
 Use Codex's built-in file, search and terminal tools for coding tasks.

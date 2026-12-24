@@ -9,6 +9,7 @@ mod file_backups;
 mod file_mutations;
 pub mod http_policy;
 pub(crate) mod modern_mcp;
+mod private_modules;
 mod private_web_stdio;
 pub mod remote_http;
 mod secure_activity;

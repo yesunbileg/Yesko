@@ -462,6 +462,8 @@ fn private_stdio_rejects_implicit_or_unsafe_owner_configuration() {
         ("unisolated-click", &["desktop_click"][..]),
         ("unisolated-drag", &["desktop_drag"][..]),
         ("unisolated-keyboard", &["desktop_keyboard"][..]),
+        ("unisolated-blender", &["Blender"][..]),
+        ("unisolated-messenger", &["Messenger"][..]),
         ("unisolated-process", &["list_files", "run_command"][..]),
         ("isolated-search-not-supported", &["search_start"][..]),
     ] {
@@ -472,7 +474,7 @@ fn private_stdio_rejects_implicit_or_unsafe_owner_configuration() {
 }
 
 #[test]
-fn local_stdio_has_exactly_twelve_desktop_tools() {
+fn local_stdio_exposes_twelve_desktop_tools_and_two_private_app_groups() {
     let fixture = Fixture::new();
     let mut command = fixture.command();
     command.args(["mcp", "--root"]).arg(&fixture.root);
@@ -482,6 +484,8 @@ fn local_stdio_has_exactly_twelve_desktop_tools() {
     assert_eq!(
         tools.keys().map(String::as_str).collect::<BTreeSet<_>>(),
         BTreeSet::from([
+            "Blender",
+            "Messenger",
             "app_launch",
             "app_list",
             "capture_screenshot",

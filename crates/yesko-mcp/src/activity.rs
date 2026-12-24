@@ -22,6 +22,7 @@ fn tool_name(name: &str) -> Option<&'static str> {
     crate::desktop_tools::LOCAL_TOOL_IDS
         .into_iter()
         .chain(crate::read_capabilities::WEB_TOOL_IDS)
+        .chain(crate::private_modules::IDS)
         .find(|id| *id == name)
 }
 

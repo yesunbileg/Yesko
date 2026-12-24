@@ -4,7 +4,7 @@ use super::{Frame, Hit, PairingSlot, Tone, PAIRING_CODE_LEN};
 use crate::tui::{Page, State};
 use serde_json::Value;
 use std::borrow::Cow;
-use yesko_mcp::server::{local_tool_ids, secure_web_tool_ids, web_tool_ids};
+use yesko_mcp::server::{isolated_web_tool_ids, local_tool_ids, secure_web_tool_ids, web_tool_ids};
 
 type Row = (String, Tone);
 type Rows = Vec<Row>;
@@ -158,7 +158,7 @@ fn dashboard_activity(snapshot: &Value) -> Cow<'_, Value> {
             let private = if *tool == "desktop_snapshot" {
                 secure["toolCalls"].get(tool).and_then(Value::as_u64)
             } else {
-                web_tool_ids()
+                isolated_web_tool_ids()
                     .contains(tool)
                     .then(|| count(secure, tool))
                     .flatten()
@@ -184,7 +184,7 @@ fn dashboard_activity(snapshot: &Value) -> Cow<'_, Value> {
         .filter_map(|event| {
             let tool = event["tool"].as_str()?;
             let status = event["status"].as_str()?;
-            if !web_tool_ids().contains(&tool)
+            if !isolated_web_tool_ids().contains(&tool)
                 || !matches!(status, "succeeded" | "blocked" | "failed" | "interrupted")
             {
                 return None;
@@ -974,9 +974,9 @@ fn developer_tool_inventory() -> Vec<String> {
     let mut rows = vec![
         format!("Local MCP tools ({})", local.len()),
         local.join(" · "),
-        format!("Secure Tunnel tool catalog (max {})", web.len()),
+        format!("Secure Tunnel tool catalog (max {})", isolated_web_tool_ids().len()),
         format!(
-            "ChatGPT: isolated worker, owner-configured subset. Same-owner canary max {}.",
+            "ChatGPT: isolated worker, owner-configured subset. Same-owner canary max {}. App groups: Blender, Messenger.",
             secure_web_tool_ids().len()
         ),
         format!("Web MCP tool catalog ({})", web.len()),
@@ -1016,7 +1016,7 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
                 "Web / ChatGPT: Secure MCP Tunnel (private stdio).".into(),
                 format!(
                     "Isolated: up to {} tools. Canary: up to {}. Only owner-enabled tools.",
-                    web_tool_ids().len(),
+                    isolated_web_tool_ids().len(),
                     secure_web_tool_ids().len()
                 ),
             ];

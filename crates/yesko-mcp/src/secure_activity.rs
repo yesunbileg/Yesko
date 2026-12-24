@@ -2,7 +2,7 @@
 //! Never a tool, wire route, command log, or observation of provider health.
 use crate::{
     activity::{Ledger, Outcome},
-    server::web_tool_ids,
+    server::isolated_web_tool_ids,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -92,11 +92,11 @@ fn valid_counts(value: &Aggregate) -> bool {
         .iter()
         .try_fold(value.active, |total, count| total.checked_add(*count))
         != Some(value.requests)
-        || value.tool_calls.len() > web_tool_ids().len()
+        || value.tool_calls.len() > isolated_web_tool_ids().len()
         || value
             .tool_calls
             .iter()
-            .any(|(key, count)| *count == 0 || !web_tool_ids().contains(&key.as_str()))
+            .any(|(key, count)| *count == 0 || !isolated_web_tool_ids().contains(&key.as_str()))
         || value
             .tool_calls
             .values()

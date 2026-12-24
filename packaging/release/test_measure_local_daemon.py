@@ -15,7 +15,8 @@ PRE_DESKTOP_INPUT = (
     "app_launch", "app_list", "capture_screenshot", "desktop_snapshot",
     "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
 )
-CURRENT = tuple(sorted((*PRE_DESKTOP_INPUT, "desktop_click", "desktop_drag", "desktop_keyboard")))
+PRE_PRIVATE_APP = tuple(sorted((*PRE_DESKTOP_INPUT, "desktop_click", "desktop_drag", "desktop_keyboard")))
+CURRENT = tuple(sorted((*PRE_PRIVATE_APP, "Blender", "Messenger")))
 PRE_DESKTOP_CONTROLS = ("capture_screenshot", "desktop_snapshot", "desktop_zoom", "window_action")
 PRE_ZOOM = ("capture_screenshot", "desktop_snapshot", "window_action")
 SHA_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -32,8 +33,8 @@ def client_with_catalog(names):
 
 
 class BenchmarkReceipt(unittest.TestCase):
-    def test_current_profile_requires_all_twelve_and_no_extras_or_duplicates(self):
-        for catalog in [PRE_ZOOM, PRE_DESKTOP_CONTROLS, PRE_DESKTOP_INPUT, CURRENT + ("run_command",),
+    def test_current_profile_requires_all_fourteen_and_no_extras_or_duplicates(self):
+        for catalog in [PRE_ZOOM, PRE_DESKTOP_CONTROLS, PRE_DESKTOP_INPUT, PRE_PRIVATE_APP, CURRENT + ("run_command",),
                         CURRENT + ("desktop_snapshot",)]:
             with self.subTest(catalog=catalog):
                 with self.assertRaisesRegex(RuntimeError, "profile"):
@@ -44,8 +45,9 @@ class BenchmarkReceipt(unittest.TestCase):
         self.assertTrue(hasattr(bench, "PRE_ZOOM_PROFILE"),
                         "historical pre-zoom baseline must be explicitly recognized")
         self.assertEqual(getattr(bench, "PRE_DESKTOP_INPUT_PROFILE", None), frozenset(PRE_DESKTOP_INPUT))
-        profiles = (bench.LOCAL_PROFILE, bench.PRE_DESKTOP_INPUT_PROFILE,
+        profiles = (bench.LOCAL_PROFILE, bench.PRE_PRIVATE_APP_PROFILE, bench.PRE_DESKTOP_INPUT_PROFILE,
                     bench.PRE_DESKTOP_CONTROLS_PROFILE, bench.PRE_ZOOM_PROFILE)
+        self.assertEqual(client_with_catalog(PRE_PRIVATE_APP).setup(profiles), list(PRE_PRIVATE_APP))
         self.assertEqual(client_with_catalog(PRE_DESKTOP_INPUT).setup(profiles), list(PRE_DESKTOP_INPUT))
         self.assertEqual(client_with_catalog(PRE_DESKTOP_CONTROLS).setup(profiles), list(PRE_DESKTOP_CONTROLS))
         self.assertEqual(client_with_catalog(PRE_ZOOM).setup(profiles), list(PRE_ZOOM))

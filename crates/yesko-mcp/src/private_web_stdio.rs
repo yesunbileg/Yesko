@@ -7,8 +7,8 @@ use crate::{
     dispatch::Registry,
     read_capabilities::is_secret_path,
     server::{
-        build_isolated_web_registry, build_private_web_registry, secure_web_tool_ids,
-        serve_stdio_registry, web_tool_ids, ServerConfig,
+        build_isolated_web_registry, build_private_web_registry, isolated_web_tool_ids,
+        secure_web_tool_ids, serve_stdio_registry, ServerConfig,
     },
 };
 use serde::Deserialize;
@@ -141,10 +141,10 @@ impl Profile {
     fn validate_isolated(&self, path: &Path, home: &Path) -> io::Result<()> {
         if self.filesystem_root() {
             self.validate_activity_state(path, Some(home))?;
-            return self.validate_capabilities(web_tool_ids());
+            return self.validate_capabilities(isolated_web_tool_ids());
         }
 
-        self.validate_for(path, web_tool_ids())?;
+        self.validate_for(path, isolated_web_tool_ids())?;
         if home.starts_with(&self.root) {
             return Err(bad(
                 "isolated worker workspace must not contain the desktop home",
