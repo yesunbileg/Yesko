@@ -522,7 +522,7 @@ fn styled_event(
     ]
 }
 
-fn recent_rows(snapshot: &Value, width: usize, limit: usize) -> Lines {
+fn recent_rows(snapshot: &Value, width: usize, limit: usize, verified_secure: bool) -> Lines {
     if limit == 0 {
         return Vec::new();
     }
@@ -544,11 +544,18 @@ fn recent_rows(snapshot: &Value, width: usize, limit: usize) -> Lines {
         }
         let name = field(event, "tool", "Unknown tool");
         let display = tool_label(&name);
-        let mut display_name = match event["fromSecureWorker"].as_bool() {
-            Some(true) => format!("SEC {display}"),
-            Some(false) => format!("L/T {display}"),
-            None => display.to_owned(),
+        // Only the merged, verified worker feed establishes Secure provenance.
+        // Legacy native receipts have no ingress, and must never imply Local/TS.
+        let route = if verified_secure && event["fromSecureWorker"] == true {
+            "SEC"
+        } else {
+            match event["route"].as_str() {
+                Some("local") => "LOCAL",
+                Some("tailscale") => "TS",
+                _ => "UNKNOWN",
+            }
         };
+        let mut display_name = format!("{route} {display}");
         let mut label = match event["reason"].as_str() {
             Some("command_timeout") => "COMMAND TIMEOUT".into(),
             Some("request_timeout") => "REQUEST TIMEOUT".into(),
@@ -859,6 +866,7 @@ fn narrow_dashboard(snapshot: &Value, activity: &Value, width: usize, body: usiz
         activity,
         width,
         body.saturating_sub(lines.len()),
+        secure_worker_activity(snapshot).is_some(),
     ));
     lines.truncate(body);
     lines
@@ -915,7 +923,12 @@ fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
         "RECENT ACTIVITY",
         right,
         panel_height,
-        recent_rows(&activity, right - 2, panel_height - 2),
+        recent_rows(
+            &activity,
+            right - 2,
+            panel_height - 2,
+            secure_worker_activity(snapshot).is_some(),
+        ),
         &recent_age(&activity),
     );
     rows.extend(

@@ -233,6 +233,7 @@ pub fn secure_activity_snapshot(state: &Path, expected_pid: u32) -> io::Result<s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::Route;
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
 
@@ -242,11 +243,11 @@ mod tests {
         fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let ledger = Ledger::default();
         ledger
-            .begin("list_files")
+            .begin("list_files", Route::Secure)
             .unwrap()
             .finish(Outcome::Succeeded);
         ledger
-            .begin("run_command")
+            .begin("run_command", Route::Secure)
             .unwrap()
             .finish(Outcome::Blocked);
         let pid = std::process::id();
@@ -280,13 +281,16 @@ mod tests {
         let ledger = Ledger::default();
         for _ in 0..10 {
             ledger
-                .begin("list_files")
+                .begin("list_files", Route::Secure)
                 .unwrap()
                 .finish(Outcome::Succeeded);
         }
         // A still-active call is counted but cannot generate a recent row.
-        let _active = ledger.begin("run_command").unwrap();
-        ledger.begin("read_file").unwrap().finish(Outcome::Blocked);
+        let _active = ledger.begin("run_command", Route::Secure).unwrap();
+        ledger
+            .begin("read_file", Route::Secure)
+            .unwrap()
+            .finish(Outcome::Blocked);
         let pid = std::process::id();
         let path = state.path().join(FILE);
         report(&path, &ledger, pid, birth(pid).unwrap()).unwrap();
@@ -316,7 +320,7 @@ mod tests {
         fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let ledger = Ledger::default();
         ledger
-            .begin("list_files")
+            .begin("list_files", Route::Secure)
             .unwrap()
             .finish(Outcome::Succeeded);
         let pid = std::process::id();

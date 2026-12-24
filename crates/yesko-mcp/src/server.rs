@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 use crate::{
-    activity::Ledger,
+    activity::{Ledger, Route},
     command_tools,
     desktop_tools::{self, LOCAL_TOOL_IDS},
     dispatch::{serve, serve_until_shutdown, Gate, Registry},
@@ -201,22 +201,29 @@ fn build_web_registry_for(
         return Err("Web root must be an existing canonical absolute directory");
     }
     let root = cfg.root.clone();
-    let (session, private, confined_search) = match ingress {
-        WebIngress::PublicOAuth => (SessionBinding::local(&root, &WEB_TOOL_IDS)?, None, false),
+    let (session, private, confined_search, route) = match ingress {
+        WebIngress::PublicOAuth => (
+            SessionBinding::local(&root, &WEB_TOOL_IDS)?,
+            None,
+            false,
+            Route::Tailscale,
+        ),
         WebIngress::PrivateStdio(allowed) => (
             SessionBinding::private_web_stdio(&root, allowed)?,
             Some(allowed),
             false,
+            Route::Secure,
         ),
         WebIngress::IsolatedSocket(allowed) => (
             SessionBinding::isolated_web_socket(&root, allowed)?,
             Some(allowed),
             true,
+            Route::Secure,
         ),
     };
     let isolated_owner_root = confined_search && root == Path::new("/");
-    let mut reg =
-        Registry::with_shared_gate(cfg.shared_gate.clone()).with_activity(cfg.activity.clone());
+    let mut reg = Registry::with_shared_gate(cfg.shared_gate.clone())
+        .with_activity(cfg.activity.clone(), route);
     desktop_tools::register_local(&mut reg, cfg.image_worker.clone())?;
     if private.is_none() || confined_search {
         command_tools::register(&mut reg, &root, &cfg, isolated_owner_root)?;
@@ -263,7 +270,8 @@ pub fn build_local_registry(cfg: ServerConfig) -> Result<Registry, &'static str>
         tools
     };
     let session = SessionBinding::local_with_root(&root, &tools, cfg.local_root)?;
-    let mut reg = Registry::with_shared_gate(cfg.shared_gate).with_activity(cfg.activity);
+    let mut reg =
+        Registry::with_shared_gate(cfg.shared_gate).with_activity(cfg.activity, Route::Local);
     desktop_tools::register_local(&mut reg, cfg.image_worker)?;
     #[cfg(feature = "native-clipboard")]
     if let Some(clipboard) = cfg.local_clipboard {
@@ -748,6 +756,8 @@ mod tests {
         );
         assert_eq!(snapshot["events"][0]["tool"], "capture_screenshot");
         assert_eq!(snapshot["events"][0]["status"], "failed");
+        assert_eq!(snapshot["events"][0]["route"], "local");
+        assert_eq!(snapshot["events"][1]["route"], "tailscale");
         assert_eq!(snapshot["events"][1]["tool"], "read_file");
         assert_eq!(snapshot["events"][1]["status"], "succeeded");
         let serialized = snapshot.to_string();
@@ -759,6 +769,47 @@ mod tests {
             "ledger-fixture-request-id",
         ] {
             assert!(!serialized.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn registry_ingress_not_request_metadata_labels_the_same_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ledger = Arc::new(Ledger::default());
+        let mut config = ServerConfig::new(&root, root.join("unused-state"));
+        config.activity = Some(Arc::clone(&ledger));
+        config.isolated_policy = Some(Arc::new(WorkspacePolicy {
+            allowed_directories: vec![root.clone()],
+            blocked_commands: vec![],
+        }));
+        let registries = [
+            (build_local_registry(config.clone()).unwrap(), "local"),
+            (build_web_registry(config.clone()).unwrap(), "tailscale"),
+            (
+                build_private_web_registry(config.clone(), &["capture_screenshot"]).unwrap(),
+                "secure",
+            ),
+            (
+                build_isolated_web_registry(config, &["capture_screenshot"]).unwrap(),
+                "secure",
+            ),
+        ];
+        for (registry, route) in registries {
+            // This invalid argument is deliberately rejected before a desktop
+            // action. A caller claiming another route must not change accounting.
+            assert!(registry
+                .invoke_tool(
+                    "capture_screenshot",
+                    serde_json::json!({"route":"forged", "fromSecureWorker":true}),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .is_err());
+            let snapshot = serde_json::to_value(ledger.snapshot().unwrap()).unwrap();
+            assert_eq!(snapshot["events"][0]["route"], route);
+            assert_eq!(snapshot["events"][0]["tool"], "capture_screenshot");
+            assert_eq!(snapshot["events"][0]["status"], "failed");
+            assert!(!snapshot.to_string().contains("forged"));
         }
     }
 

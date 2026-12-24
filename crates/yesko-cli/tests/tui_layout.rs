@@ -259,7 +259,7 @@ fn user_donor_main_grid_matches_panel_origins_height_and_blank_rows() {
     assert!(screen.rows[4].trim_end().ends_with("15s ago╮"));
     assert!(screen.rows[5].starts_with("│CONNECTED MACHINE"));
     assert!(screen.rows[9].starts_with(&format!("│{:<30}261│", "REQUESTS")));
-    assert!(screen.rows[5].contains("✓ Terminal command  SUCCEEDED  143ms"));
+    assert!(screen.rows[5].contains("✓ UNKNOWN Terminal command  SUCCEEDED  143ms"));
     assert!(screen.rows[15].contains("TOOL CALLS"));
     assert!(screen.rows[18].contains("DELETE 0  TERM 170"));
 }
@@ -703,7 +703,7 @@ fn dashboard_combines_observed_activity_without_mixing_connection_state() {
         .expect(&wide);
     let list = wide.find("SEC List files  SUCCEEDED  1ms").expect(&wide);
     let daemon = wide
-        .find("L/T Terminal command  COMMAND FAILED  78ms")
+        .find("UNKNOWN Terminal command  COMMAND FAILED  78ms")
         .expect(&wide);
     assert!(command < list && list < daemon, "{wide}");
     assert!(!wide.contains("not-renderable"), "{wide}");
@@ -959,4 +959,67 @@ fn donor_connection_card_keeps_original_visual_order_and_alignment() {
         .rows
         .iter()
         .any(|r| r.contains("Add the URL in your AI client, then paste the pairing code.")));
+}
+
+#[test]
+fn native_only_activity_routes_are_explicit_and_legacy_is_unknown() {
+    let snapshot = json!({
+        "daemonStatus":"connected","tunnelStatus":"ready","requests":4,
+        "succeeded":4,"blocked":0,"failed":0,"interrupted":0,"active":0,
+        "events":[
+            {"tool":"app_list","route":"local","status":"succeeded","durationMs":1},
+            {"tool":"app_list","route":"tailscale","status":"succeeded","durationMs":2},
+            {"tool":"app_list","status":"succeeded","durationMs":3},
+            {"tool":"app_list","route":"unknown-client-value","fromSecureWorker":true,"status":"succeeded","durationMs":4}
+        ]
+    });
+    let wide = render(&State::default(), &snapshot, 132, 30)
+        .rows
+        .join("\n");
+    for route in ["LOCAL", "TS", "UNKNOWN"] {
+        assert!(
+            wide.contains(&format!("{route} List apps")),
+            "{route}\n{wide}"
+        );
+    }
+    assert!(
+        !wide.contains("L/T") && !wide.contains("SEC List apps"),
+        "{wide}"
+    );
+    for (index, route) in [(0, "LOCAL"), (1, "TS"), (2, "UNKNOWN")] {
+        let mut one = snapshot.clone();
+        one["events"] = json!([snapshot["events"][index].clone()]);
+        let compact = render(&State::default(), &one, 54, 15).rows.join("\n");
+        assert!(compact.contains(&format!("{route} List apps")), "{compact}");
+    }
+}
+
+#[test]
+fn verified_worker_merge_preserves_three_routes_without_trusting_native_markers() {
+    let snapshot = json!({
+        "daemonStatus":"connected","tunnelStatus":"ready","requests":4,
+        "succeeded":4,"blocked":0,"failed":0,"interrupted":0,"active":0,
+        "events":[
+            {"tool":"app_list","route":"local","status":"succeeded","durationMs":1,"ageSeconds":2},
+            {"tool":"app_list","route":"tailscale","status":"succeeded","durationMs":2,"ageSeconds":3},
+            {"tool":"app_list","status":"succeeded","durationMs":3,"ageSeconds":4},
+            {"tool":"app_list","route":"secure","fromSecureWorker":true,"status":"succeeded","durationMs":4,"ageSeconds":5}
+        ],
+        "secureTunnelServiceActive":true,"secureTunnelMode":"isolated","secureTunnelWorkerActive":true,
+        "secureActivity":{
+            "requests":1,"succeeded":1,"failed":0,"blocked":0,"interrupted":0,"active":0,
+            "events":[{"tool":"list_files","status":"succeeded","durationMs":8,"ageSeconds":1}]
+        }
+    });
+    let wide = render(&State::default(), &snapshot, 132, 30)
+        .rows
+        .join("\n");
+    for wanted in ["LOCAL List apps", "TS List apps", "SEC List files"] {
+        assert!(wide.contains(wanted), "{wanted}\n{wide}");
+    }
+    assert_eq!(wide.matches("UNKNOWN List apps").count(), 2, "{wide}");
+    assert!(
+        !wide.contains("SEC List apps") && !wide.contains("L/T"),
+        "{wide}"
+    );
 }

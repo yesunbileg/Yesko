@@ -34,10 +34,20 @@ pub(crate) enum Outcome {
     Interrupted,
 }
 
+/// Configured ingress assigned by the registry builder, never by a client.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Route {
+    Local,
+    Tailscale,
+    Secure,
+}
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Event {
     pub(crate) tool: &'static str,
+    pub(crate) route: Route,
     pub(crate) status: Outcome,
     pub(crate) duration_ms: u64,
     #[serde(skip)]
@@ -133,11 +143,11 @@ impl Ledger {
         })
     }
 
-    pub(crate) fn begin(&self, name: &str) -> Option<Invocation<'_>> {
-        self.begin_at(name, Instant::now())
+    pub(crate) fn begin(&self, name: &str, route: Route) -> Option<Invocation<'_>> {
+        self.begin_at(name, route, Instant::now())
     }
 
-    fn begin_at(&self, name: &str, started: Instant) -> Option<Invocation<'_>> {
+    fn begin_at(&self, name: &str, route: Route, started: Instant) -> Option<Invocation<'_>> {
         let tool = tool_name(name)?;
         let mut state = self.state.lock().ok()?;
         state.requests = state.requests.saturating_add(1);
@@ -147,12 +157,20 @@ impl Ledger {
         Some(Invocation {
             ledger: self,
             tool,
+            route,
             started,
             finished: false,
         })
     }
 
-    fn complete(&self, tool: &'static str, status: Outcome, started: Instant, elapsed: Duration) {
+    fn complete(
+        &self,
+        tool: &'static str,
+        route: Route,
+        status: Outcome,
+        started: Instant,
+        elapsed: Duration,
+    ) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -170,6 +188,7 @@ impl Ledger {
         }
         state.recent.push_front(Event {
             tool,
+            route,
             status,
             duration_ms: cap_u64(elapsed.as_millis()),
             started,
@@ -185,6 +204,7 @@ fn cap_u64(value: u128) -> u64 {
 pub(crate) struct Invocation<'a> {
     ledger: &'a Ledger,
     tool: &'static str,
+    route: Route,
     started: Instant,
     finished: bool,
 }
@@ -198,6 +218,7 @@ impl Invocation<'_> {
         self.finished = true;
         self.ledger.complete(
             self.tool,
+            self.route,
             status,
             self.started,
             ended.saturating_duration_since(self.started),
@@ -210,6 +231,7 @@ impl Drop for Invocation<'_> {
         if !self.finished {
             self.ledger.complete(
                 self.tool,
+                self.route,
                 Outcome::Interrupted,
                 self.started,
                 self.started.elapsed(),
@@ -231,8 +253,12 @@ mod tests {
             to_value(ledger.snapshot().unwrap()).unwrap()["averageDurationMs"],
             Value::Null
         );
-        let read = ledger.begin_at("read_file", start).unwrap();
-        let shot = ledger.begin_at("capture_screenshot", start).unwrap();
+        let read = ledger
+            .begin_at("read_file", Route::Tailscale, start)
+            .unwrap();
+        let shot = ledger
+            .begin_at("capture_screenshot", Route::Local, start)
+            .unwrap();
         read.finish_at(Outcome::Succeeded, start + Duration::from_millis(7));
         let during = to_value(ledger.snapshot().unwrap()).unwrap();
         assert_eq!(during["requests"], 2);
@@ -245,6 +271,7 @@ mod tests {
         let events = during["events"].as_array().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["tool"], "read_file");
+        assert_eq!(events[0]["route"], "tailscale");
         assert_eq!(events[0]["status"], "succeeded");
         assert_eq!(events[0]["durationMs"], 7);
         assert!(events[0]["ageSeconds"].as_u64().is_some());
@@ -253,6 +280,7 @@ mod tests {
         let complete = to_value(ledger.snapshot().unwrap()).unwrap();
         assert_eq!(complete["active"], 0);
         assert_eq!(complete["blocked"], 1);
+        assert_eq!(complete["events"][0]["route"], "local");
         assert_eq!(complete["succeeded"], 1);
         assert_eq!(complete["averageDurationMs"], 8);
     }
@@ -263,7 +291,7 @@ mod tests {
         let start = Instant::now();
         for ms in 1..=20 {
             ledger
-                .begin_at("list_files", start)
+                .begin_at("list_files", Route::Tailscale, start)
                 .unwrap()
                 .finish_at(Outcome::Succeeded, start + Duration::from_millis(ms));
         }
@@ -280,8 +308,10 @@ mod tests {
     #[test]
     fn unrecognized_names_are_never_retained_and_dropped_calls_are_interrupted() {
         let ledger = Ledger::default();
-        assert!(ledger.begin("user-controlled name\x1b[31m").is_none());
-        drop(ledger.begin("desktop_snapshot").unwrap());
+        assert!(ledger
+            .begin("user-controlled name\x1b[31m", Route::Secure)
+            .is_none());
+        drop(ledger.begin("desktop_snapshot", Route::Secure).unwrap());
 
         let snapshot = to_value(ledger.snapshot().unwrap()).unwrap();
         assert_eq!(snapshot["requests"], 1);
@@ -289,6 +319,7 @@ mod tests {
         assert_eq!(snapshot["interrupted"], 1);
         assert_eq!(snapshot["toolCalls"], json!({"desktop_snapshot": 1}));
         assert_eq!(snapshot["events"][0]["status"], "interrupted");
+        assert_eq!(snapshot["events"][0]["route"], "secure");
         assert!(!format!("{ledger:?}").contains("desktop_snapshot"));
     }
 }

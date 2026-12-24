@@ -1,7 +1,7 @@
 //! MCP JSON-RPC stdio transport; backend tools and authorization are injected.
 //! This module does not grant access to desktop operations.
 use crate::{
-    activity::{Ledger, Outcome},
+    activity::{Ledger, Outcome, Route},
     modern_mcp,
     session_core::SessionBinding,
 };
@@ -148,7 +148,7 @@ pub struct Registry {
     tools: BTreeMap<String, Tool>,
     session: Option<SessionBinding>,
     shared_gate: Option<Arc<Gate>>,
-    activity: Option<Arc<Ledger>>,
+    activity: Option<(Arc<Ledger>, Route)>,
     instructions: Option<&'static str>,
 }
 impl Registry {
@@ -161,8 +161,8 @@ impl Registry {
             ..Self::default()
         }
     }
-    pub(crate) fn with_activity(mut self, activity: Option<Arc<Ledger>>) -> Self {
-        self.activity = activity;
+    pub(crate) fn with_activity(mut self, activity: Option<Arc<Ledger>>, route: Route) -> Self {
+        self.activity = activity.map(|ledger| (ledger, route));
         self
     }
     pub(crate) fn with_instructions(mut self, instructions: &'static str) -> Self {
@@ -271,7 +271,7 @@ impl Registry {
         let measurement = self
             .activity
             .as_ref()
-            .and_then(|activity| activity.begin(name));
+            .and_then(|(activity, route)| activity.begin(name, *route));
         let result = self.invoke_registered(tool, name, args, context, wait);
         if let Some(measurement) = measurement {
             let outcome = match &result {
