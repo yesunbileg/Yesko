@@ -4,7 +4,7 @@ For OpenCode v2.4.6. The plugin registers Yesko's Local screenshot and Hyprland 
 
 ## Install
 
-1. Build `yesko-mcp` and `yesko-image-worker` using the [workspace build command](../../README.md#codex-and-opencode-plugin-qa).
+1. Build `yesko-mcp` and `yesko-image-worker` using the [workspace build command](../../docs/README-full.md#codex-and-opencode-plugin-qa).
 2. Set `YESKO_MCP_BIN=/absolute/path/to/yesko-mcp` if the installer cannot find your build or an installed binary.
 3. Run `sh packaging/opencode/install.sh`.
 4. Use `/reload` if the plugin has not appeared in OpenCode.
