@@ -142,6 +142,26 @@ class FullSecurePlanTests(unittest.TestCase):
                 {"sleep.target.wants/yesko-secure-resume.service"},
             )
 
+    @unittest.skipUnless(shutil.which("systemctl"), "requires systemd's offline install tool")
+    def test_supervisor_enables_under_multi_user_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            units = root / "etc/systemd/system"
+            units.mkdir(parents=True)
+            name = "yesko-secure-tunnel.service"
+            (units / name).write_text(self.make()[name], encoding="utf-8")
+            subprocess.run(
+                ["systemctl", "--root", str(root), "enable", name],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            link = units / "multi-user.target.wants" / name
+            self.assertTrue(link.is_symlink(), "supervisor is not pulled in at boot")
+            self.assertIn(Path(os.readlink(link)), (Path("/etc/systemd/system") / name, Path("..") / name))
+            self.assertEqual(
+                {entry.relative_to(units).as_posix() for entry in units.rglob("*") if entry.is_symlink()},
+                {f"multi-user.target.wants/{name}"},
+            )
+
     def test_resume_stop_only_enqueues_safe_restart_for_running_system(self):
         files = self.make()
         self.assertIn("yesko-secure-resume.service", files, "no post-sleep action was generated")

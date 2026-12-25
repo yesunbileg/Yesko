@@ -256,16 +256,19 @@ UD, Local or Tailscale units or keys.
    that this isolates them from OS-authorized root access. A root
    operator can adapt to encrypted systemd credentials after reviewing
    the unit adjustments and validating equivalent access separation.
-5. As root, enable the reviewed sleep integration without starting it:
-   `systemctl --system enable yesko-secure-resume.service`. This creates the
-   `sleep.target.wants` link. Don't use `--now` or manually start sleep
+5. As root, enable the reviewed supervisor and sleep integration without
+   starting either unit (complete the cutover checks below before starting the
+   supervisor or rebooting):
+   `systemctl --system enable yesko-secure-tunnel.service yesko-secure-resume.service`.
+   This creates the `multi-user.target.wants` supervisor boot link and the
+   `sleep.target.wants` resume link. Don't use `--now` or manually start sleep
    targets. The oneshot has no resident process. When the sleep
    transaction releases it, the unit queues a restart only of an already
    active system supervisor. PID 1 keeps any conflicting stop job, and
    the action skips shutdown. Canceled sleep can also release the unit.
    It does not restart a stopped tunnel, the user worker, or other tools.
 6. Run the metadata-only preflight as the desktop owner. It checks the
-   nine installed files and sleep activation link against the staged plan,
+   nine installed files plus boot and sleep activation links against the staged plan,
    verifies the root-pinned identities and owned file modes, and checks that the desktop user
    cannot read the key source. It does
    **not** open, hash or display the key:
@@ -414,7 +417,10 @@ one explicit recovery attempt from that terminal:
 sudo systemctl try-restart yesko-secure-tunnel.service
 ```
 
-An inactive supervisor is deliberately left stopped. Do not repeat the
+An inactive supervisor is deliberately left stopped by the sleep hook and
+`try-restart`; an enabled supervisor starts at the next boot. To opt out of
+that boot behavior, an administrator can stop and disable the supervisor.
+Do not repeat the
 command automatically if its result is uncertain. A request interrupted
 during restart may already have taken effect; do not replay it. Recheck
 the selected systemd fields for a running supervisor with a fresh

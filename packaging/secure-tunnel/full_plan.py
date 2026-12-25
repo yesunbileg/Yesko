@@ -302,6 +302,9 @@ KillMode=control-group
 TimeoutStopSec=15s
 Restart=on-failure
 RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
 """,
     }
 

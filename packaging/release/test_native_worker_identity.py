@@ -45,6 +45,39 @@ def status(uid, gid, nnp, bounding, **changes):
 
 
 class NativeWorkerIdentityTests(unittest.TestCase):
+    def test_preflight_rejects_missing_or_wrong_supervisor_boot_link(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            staged = root / "staged"
+            staged.mkdir(mode=0o700)
+            units = root / "units"
+            resume = units / "sleep.target.wants" / "yesko-secure-resume.service"
+            resume.parent.mkdir(parents=True)
+            resume.symlink_to("../yesko-secure-resume.service")
+            boot = units / "multi-user.target.wants" / "yesko-secure-tunnel.service"
+            boot.parent.mkdir()
+
+            def check_metadata(path, *, kind=stat.S_ISREG, **kwargs):
+                # Only the root-owner check is stubbed; inspect actual fixture links.
+                if kind is stat.S_ISLNK and not path.is_symlink():
+                    raise ValueError("missing activation link")
+
+            identities = {"version": 1, "owner_uid": 1000, "owner_gid": 1001,
+                          "supervisor_uid": 623, "supervisor_gid": 624}
+            with patch.object(preflight, "UNIT_DIRECTORY", units), \
+                    patch.object(preflight, "root_path", side_effect=check_metadata), \
+                    patch.object(preflight, "bounded_read", return_value=b"fixture"), \
+                    patch.object(preflight, "read_transport", return_value=identities), \
+                    patch.object(preflight.os, "access", return_value=False):
+                with self.assertRaises(ValueError):
+                    preflight.check_installed(staged, 1000, 1001, 623, 624)
+                boot.symlink_to("../other.service")
+                with self.assertRaises(ValueError):
+                    preflight.check_installed(staged, 1000, 1001, 623, 624)
+                boot.unlink()
+                boot.symlink_to("../yesko-secure-tunnel.service")
+                preflight.check_installed(staged, 1000, 1001, 623, 624)
+
     def test_owner_inheritable_matches_stock_user_manager(self):
         fixture = status(1000, 1001, 0, 0x1ffffffffff, CapInh="0000000800000000")
         preflight.validate_proc_identity(fixture.splitlines(), 1000, 1001, role="owner", owner_inheritable=0x800000000)

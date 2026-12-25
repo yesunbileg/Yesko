@@ -109,10 +109,11 @@ def check_installed(plan, desktop_uid, desktop_gid, tunnel_uid, tunnel_gid):
         root_path(target, mode=0o644)
         if bounded_read(plan / filename) != bounded_read(target):
             raise ValueError(f"installed file differs from the reviewed plan: {filename}")
-    resume_link = UNIT_DIRECTORY / "sleep.target.wants" / RESUME_UNIT
-    root_path(resume_link, kind=stat.S_ISLNK)
-    if Path(os.readlink(resume_link)) not in (UNIT_DIRECTORY / RESUME_UNIT, Path("..") / RESUME_UNIT):
-        raise ValueError("unexpected sleep.target activation link for the reviewed resume unit")
+    for target, unit in (("sleep.target", RESUME_UNIT), ("multi-user.target", UNITS[1])):
+        link = UNIT_DIRECTORY / f"{target}.wants" / unit
+        root_path(link, kind=stat.S_ISLNK)
+        if Path(os.readlink(link)) not in (UNIT_DIRECTORY / unit, Path("..") / unit):
+            raise ValueError(f"unexpected {target} activation link for the reviewed {unit}")
     if read_transport() != {"version": 1, "owner_uid": desktop_uid, "owner_gid": desktop_gid,
                             "supervisor_uid": tunnel_uid, "supervisor_gid": tunnel_gid}:
         raise ValueError("root-installed transport identities differ from the checked accounts")
