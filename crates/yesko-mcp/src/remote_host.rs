@@ -3,7 +3,7 @@
 //! real OAuth verification, clocks and transport cancellation. No listener.
 use super::*;
 use crate::modern_mcp::{self, Request as ModernRequest};
-use crate::server::{ServerConfig, web_capability};
+use crate::server::{web_capability, ServerConfig};
 use std::sync::{Arc, Mutex};
 
 const MAX_REQUEST_IDS: usize = 4096;
@@ -28,6 +28,22 @@ pub trait ToolBackend {
         timeout: Duration,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Value, BackendFailure>;
+
+    /// A backend that waits for admission must reauthorize after acquiring
+    /// its reservation, immediately before dispatching a tool.
+    fn invoke_authorized(
+        &self,
+        name: &str,
+        action: &Action,
+        timeout: Duration,
+        cancelled: &Arc<AtomicBool>,
+        authorize: &dyn Fn() -> bool,
+    ) -> Result<Value, BackendFailure> {
+        if !authorize() {
+            return Ok(denied("Request cancelled or permission required."));
+        }
+        self.invoke(name, action, timeout, cancelled)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -135,14 +151,19 @@ impl RemoteHost {
                 if !backend.validate(name, action) || cancel.load(Ordering::Acquire) {
                     return Ok(denied("Invalid arguments or permission required."));
                 }
-                // Revalidate grant and live bearer after backend validation.
-                if !session.reauthorize(clock(), verify, allowed)
-                    || self.grant.authorize(identity, action, clock()).is_err()
-                    || cancel.load(Ordering::Acquire)
-                {
+                // Revalidate grant and live bearer after backend validation;
+                // the backend also invokes this immediately before dispatch,
+                // after any bounded command admission wait.
+                let authorize = || {
+                    !cancel.load(Ordering::Acquire)
+                        && session.reauthorize(clock(), verify, allowed)
+                        && self.grant.authorize(identity, action, clock()).is_ok()
+                        && !cancel.load(Ordering::Acquire)
+                };
+                if !authorize() {
                     return Ok(denied("Request cancelled or permission required."));
                 }
-                backend.invoke(name, action, timeout, cancelled)
+                backend.invoke_authorized(name, action, timeout, cancelled, &authorize)
             },
         );
         match outcome {
@@ -321,6 +342,30 @@ impl ToolBackend for SharedBackend {
         timeout: Duration,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Value, BackendFailure> {
+        self.invoke_inner(name, action, timeout, cancelled, None)
+    }
+
+    fn invoke_authorized(
+        &self,
+        name: &str,
+        action: &Action,
+        timeout: Duration,
+        cancelled: &Arc<AtomicBool>,
+        authorize: &dyn Fn() -> bool,
+    ) -> Result<Value, BackendFailure> {
+        self.invoke_inner(name, action, timeout, cancelled, Some(authorize))
+    }
+}
+
+impl SharedBackend {
+    fn invoke_inner(
+        &self,
+        name: &str,
+        action: &Action,
+        timeout: Duration,
+        cancelled: &Arc<AtomicBool>,
+        authorize: Option<&dyn Fn() -> bool>,
+    ) -> Result<Value, BackendFailure> {
         if !self.validate(name, action) {
             return Ok(denied("Permission required."));
         }
@@ -342,6 +387,8 @@ impl ToolBackend for SharedBackend {
                 action.args().clone(),
                 Arc::clone(cancelled),
                 self.identity.clone(),
+                authorize,
+                timeout,
             );
             drop(done);
             result
@@ -491,3 +538,7 @@ impl SharedRemoteHost {
             .handle(request, clock, verify, allowed, cancelled, &self.backend)
     }
 }
+
+#[cfg(test)]
+#[path = "remote_host_wait_tests.rs"]
+mod wait_tests;

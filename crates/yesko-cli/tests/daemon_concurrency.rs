@@ -366,17 +366,34 @@ fn web_mcp(
     http(addr, "POST", "/mcp", &headers, &frame.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CohostCheck {
+    Profiles,
+    ProcessOutput,
+    QueuedCommand,
+}
+
 #[test]
 fn one_daemon_hosts_isolated_local_and_owner_approved_web_profiles() {
-    assert_cohosted_profiles(false);
+    assert_cohosted_profiles(false, CohostCheck::Profiles);
 }
 
 #[test]
 fn filesystem_root_web_and_private_local_socket_share_one_daemon() {
-    assert_cohosted_profiles(true);
+    assert_cohosted_profiles(true, CohostCheck::Profiles);
 }
 
-fn assert_cohosted_profiles(filesystem_root: bool) {
+#[test]
+fn public_process_output_remains_available_during_unrelated_command() {
+    assert_cohosted_profiles(false, CohostCheck::ProcessOutput);
+}
+
+#[test]
+fn public_short_command_waits_for_competing_session_without_replay() {
+    assert_cohosted_profiles(false, CohostCheck::QueuedCommand);
+}
+
+fn assert_cohosted_profiles(filesystem_root: bool, check: CohostCheck) {
     const RESOURCE: &str = "https://yesko.fixture/mcp";
     const REDIRECT: &str = "https://client.fixture/callback";
     // RFC PKCE example values, never used with an external endpoint.
@@ -400,7 +417,18 @@ fn assert_cohosted_profiles(filesystem_root: bool) {
     let capabilities: &[&str] = if filesystem_root {
         &["list_files", "read_file"]
     } else {
-        &["list_files"]
+        match check {
+            CohostCheck::Profiles => &["list_files"],
+            CohostCheck::ProcessOutput => &[
+                "list_files",
+                "process_output",
+                "process_sessions",
+                "run_command",
+                "run_long_command",
+                "write_file",
+            ],
+            CohostCheck::QueuedCommand => &["list_files", "run_command"],
+        }
     };
     private_dir(&web_files);
     private_dir(&web_state);
@@ -568,6 +596,18 @@ fn assert_cohosted_profiles(filesystem_root: bool) {
         ])
     );
 
+    if check != CohostCheck::Profiles {
+        assert_command_contention(
+            check,
+            addr,
+            token,
+            session,
+            &web_files,
+            &fixture,
+            daemon.0.id(),
+        );
+    }
+
     if filesystem_root {
         let call = |id: u64, name: &str, path: &Path| {
             let reply = web_mcp(
@@ -624,6 +664,236 @@ fn assert_cohosted_profiles(filesystem_root: bool) {
             assert!(!receipt.contains(forbidden));
         }
     }
+}
+
+fn web_tool(
+    addr: SocketAddr,
+    token: &str,
+    session: Option<&str>,
+    id: u64,
+    name: &str,
+    args: Value,
+) -> Value {
+    let reply = web_mcp(
+        addr,
+        Some(token),
+        session,
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        }),
+    );
+    assert_eq!(reply.status, 200, "fixture tool {name}: {}", reply.body);
+    let frame = reply.json();
+    assert_eq!(frame["id"], id);
+    frame["result"].clone()
+}
+
+fn tool_payload(result: Value) -> Value {
+    assert_ne!(result["isError"], true, "fixture tool rejected: {result}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn assert_command_contention(
+    check: CohostCheck,
+    addr: SocketAddr,
+    token: &str,
+    session: Option<&str>,
+    web_files: &Path,
+    fixture: &Fixture,
+    daemon_pid: u32,
+) {
+    // Two distinct legacy MCP sessions share a single daemon execution gate.
+    // Concurrent calls on one legacy session hit its own 429 guard instead.
+    let other = web_mcp(addr, Some(token), None, initialize("2025-03-26"));
+    assert_eq!(other.status, 200);
+    let other_session = Some(other.header("Mcp-Session-Id"));
+    assert_ne!(session, other_session);
+    assert_eq!(
+        web_mcp(addr, Some(token), other_session, initialized()).status,
+        202
+    );
+
+    let call = |id, name: &str, args| web_tool(addr, token, session, id, name, args);
+    let retained_job = if check == CohostCheck::ProcessOutput {
+        // The existing background queue already admits more than one job:
+        // neither child may finish until both have entered and we release
+        // them. The self-imposed loop budget also bounds unwind cleanup.
+        let first = web_files.join("background.first");
+        let second = web_files.join("background.second");
+        let go = web_files.join("background.release");
+        let launch = |id, marker: &Path, output: &str| {
+            let job = tool_payload(call(
+                id,
+                "run_long_command",
+                json!({
+                    "command":"/usr/bin/sh",
+                    "args":[
+                        "-c",
+                        "printf started > \"$1\"; n=0; while [ ! -f \"$2\" ] && [ \"$n\" -lt 300 ]; do /usr/bin/sleep 0.02; n=$((n+1)); done; [ -f \"$2\" ] || exit 124; printf '%s' \"$3\"",
+                        "fixture", marker, &go, output
+                    ]
+                }),
+            ));
+            job["id"].as_str().unwrap().to_owned()
+        };
+        let job_id = launch(80, &first, "retained fixture");
+        let other_id = launch(84, &second, "second fixture");
+        assert_ne!(job_id, other_id);
+        wait_for("both background fixture jobs entered", || {
+            (first.is_file() && second.is_file()).then_some(())
+        });
+        let running = tool_payload(call(85, "process_sessions", json!({})));
+        let rows = running["sessions"].as_array().unwrap();
+        for expected in [&job_id, &other_id] {
+            assert!(
+                rows.iter()
+                    .any(|row| row["id"] == expected.as_str() && row["running"] == true),
+                "expected overlapping background job: {running}"
+            );
+        }
+        assert!(!go.exists());
+        fs::write(&go, b"release").unwrap();
+        let mut id = 100;
+        for (completed_id, expected) in
+            [(&job_id, "retained fixture"), (&other_id, "second fixture")]
+        {
+            wait_for("completed fixture job", || {
+                id += 1;
+                let page = tool_payload(call(id, "process_output", json!({"id":completed_id})));
+                (page["state"] == "completed").then(|| {
+                    assert_eq!(page["output"], expected);
+                    assert_eq!(page["exitCode"], 0);
+                })
+            });
+        }
+        Some(job_id)
+    } else {
+        None
+    };
+
+    let marker = web_files.join("foreground.started");
+    let release = web_files.join("foreground.release");
+    let once = web_files.join("second.once");
+    // The fixture command touches only its private temp directory and has a
+    // bounded hard timeout even if an assertion aborts before writing release.
+    thread::scope(|scope| {
+        let foreground = scope.spawn(|| {
+            web_tool(
+                addr,
+                token,
+                other_session,
+                80,
+                "run_command",
+                json!({
+                    "command": "/usr/bin/sh",
+                    "args": [
+                        "-c",
+                        "printf started > \"$1\"; while [ ! -f \"$2\" ]; do /usr/bin/sleep 0.02; done; printf released",
+                        "fixture", &marker, &release
+                    ],
+                    "timeoutMs": 6000
+                }),
+            )
+        });
+        wait_for("foreground command entry", || {
+            marker.is_file().then_some(())
+        });
+        let observed = if let Some(job_id) = retained_job.as_ref() {
+            // Read while the first command is still held, rather than proving
+            // only that it works once the unrelated effect has completed.
+            let unauthenticated = web_mcp(
+                addr,
+                None,
+                session,
+                json!({
+                    "jsonrpc": "2.0", "id": 82, "method": "tools/call",
+                    "params": {"name":"process_output","arguments":{"id":job_id}}
+                }),
+            );
+            assert_eq!(unauthenticated.status, 401);
+            let observed = call(81, "process_output", json!({"id":job_id}));
+            let sessions = tool_payload(call(86, "process_sessions", json!({})));
+            assert!(sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == job_id.as_str() && row["state"] == "completed"));
+            let blocked = call(
+                87,
+                "write_file",
+                json!({
+                    "path":"must-not-exist.txt",
+                    "content":"fixture typed mutation"
+                }),
+            );
+            assert_eq!(blocked["isError"], true, "{blocked}");
+            assert_eq!(
+                blocked["content"][0]["text"], "Yesko execution is busy.",
+                "{blocked}"
+            );
+            assert!(!web_files.join("must-not-exist.txt").exists());
+            observed
+        } else {
+            let (send, recv) = mpsc::sync_channel(1);
+            let once_path = &once;
+            let call = &call;
+            scope.spawn(move || {
+                let reply = call(
+                    81,
+                    "run_command",
+                    json!({
+                        "command":"/usr/bin/sh",
+                        "args":["-c","printf once >> \"$1\"; printf second","fixture",once_path],
+                        "timeoutMs":3000
+                    }),
+                );
+                send.send(reply).unwrap();
+            });
+            // Don't release merely because the client thread exists. Observe
+            // the actual second invocation's metadata receipt in the fixture
+            // daemon. On the old code Busy returns immediately; allow a brief
+            // bounded window for that reply before releasing the first effect.
+            wait_for("second command admission", || {
+                let snapshot =
+                    yesko_mcp::daemon::activity_snapshot(&fixture.socket, daemon_pid).unwrap();
+                (snapshot["toolCalls"]["run_command"] == 2).then_some(())
+            });
+            match recv.recv_timeout(Duration::from_millis(100)) {
+                Ok(reply) => {
+                    assert!(
+                        !once.exists(),
+                        "second effect ran before the first released"
+                    );
+                    reply
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(
+                        !once.exists(),
+                        "second effect ran before the first released"
+                    );
+                    fs::write(&release, b"release").unwrap();
+                    recv.recv_timeout(TIMEOUT).unwrap()
+                }
+                Err(error) => panic!("second fixture command lost its reply: {error}"),
+            }
+        };
+        // Signal the gate holder before asserting the observed response, so a
+        // deliberate RED failure cannot leave the fixture blocked.
+        fs::write(&release, b"release").unwrap();
+        let foreground = tool_payload(foreground.join().unwrap());
+        assert_eq!(foreground["code"], 0, "{foreground}");
+        assert_eq!(foreground["stdout"], "released");
+        let observed = tool_payload(observed);
+        if retained_job.is_some() {
+            assert_eq!(observed["output"], "retained fixture");
+            assert_eq!(observed["exitCode"], 0);
+        } else {
+            assert_eq!(observed["code"], 0);
+            assert_eq!(observed["stdout"], "second");
+            assert_eq!(fs::read(&once).unwrap(), b"once");
+        }
+    });
 }
 
 // Wire acceptance for the final 2026-07-28 revision. Keep the legacy tests

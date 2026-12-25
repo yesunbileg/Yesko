@@ -53,6 +53,8 @@ pub use remote_oauth::{
 pub(crate) use remote_oauth::{valid_owner_request_id, verify_owner_issuer_binding};
 
 const MAX_CONNECTIONS: usize = 8;
+const OVERLOAD_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const OVERLOAD_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_SESSIONS: usize = 32;
 const MAX_SESSION_SECONDS: f64 = 300.0;
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -588,6 +590,45 @@ async fn request(
     }
 }
 
+/// A full connection pool must not look like an upstream TCP failure to
+/// ordinary HTTP clients. Parse and discard only a bounded request, respond
+/// without authentication, gateway or backend access, then close. The caller
+/// awaits this inline: there is never an unbounded queue of rejection tasks.
+async fn reject_overload(stream: tokio::net::TcpStream) {
+    let service = service_fn(|request: Request<Incoming>| async move {
+        let mut body = request.into_body();
+        // Draining a normal small POST before replying avoids closing a TCP
+        // socket with unread request bytes. Never buffer or log the payload.
+        let _ = timeout(OVERLOAD_READ_TIMEOUT, async {
+            let mut bytes = 0usize;
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Ok(data) = frame.into_data() {
+                    bytes = bytes.saturating_add(data.len());
+                    if bytes > MAX_BODY {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        Ok::<_, Infallible>(failure(429, "busy"))
+    });
+    let mut builder = http1::Builder::new();
+    builder
+        .keep_alive(false)
+        .max_buf_size(MAX_HEADER)
+        .max_headers(32)
+        .timer(TokioTimer::new())
+        .header_read_timeout(OVERLOAD_READ_TIMEOUT);
+    // Slow/malformed/disconnected peers have the same small hard budget;
+    // existing admitted connections continue on their own tasks.
+    let _ = timeout(
+        OVERLOAD_TIMEOUT,
+        builder.serve_connection(TokioIo::new(stream), service),
+    )
+    .await;
+}
+
 /// Serves one HTTP request per connection. No public binding, no TLS termination,
 /// no credential bootstrap. The trusted tunnel/reverse proxy owns TLS and must
 /// not rewrite authenticated session headers. Stop closes listeners/connections;
@@ -617,6 +658,7 @@ pub async fn serve(
             continue;
         }
         let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+            reject_overload(stream).await;
             continue;
         };
         let g = Arc::clone(&gateway);

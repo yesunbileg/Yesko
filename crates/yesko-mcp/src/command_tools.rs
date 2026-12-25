@@ -53,7 +53,7 @@ pub(crate) fn register(
         let mut descriptor = tools()[name].clone();
         descriptor["description"] = json!(description);
         let context = Arc::clone(&context);
-        registry.register(Tool::new(
+        let tool = Tool::new(
             descriptor,
             move |args| {
                 validate_tool(name, args)
@@ -61,7 +61,13 @@ pub(crate) fn register(
                     .map_err(|_| ToolFailure::InvalidArguments)
             },
             move |args, call| context.call(name, &args, call),
-        )?)?;
+        )?;
+        let tool = if matches!(name, "process_output" | "process_sessions") {
+            tool.with_job_observation()?
+        } else {
+            tool
+        };
+        registry.register(tool)?;
     }
     Ok(())
 }

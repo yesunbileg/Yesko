@@ -416,24 +416,59 @@ fn real_loopback_oauth_session_read_and_revoke() {
         401
     );
 
+    // Fill all eight connection slots without invoking a tool. A reverse
+    // proxy must receive a real overload response on the ninth connection,
+    // rather than EOF/reset (which can be surfaced to clients as 502).
     std::thread::sleep(Duration::from_millis(100));
-    let held: Vec<_> = (0..8).map(|_| TcpStream::connect(addr).unwrap()).collect();
-    std::thread::sleep(Duration::from_millis(150));
+    let held: Vec<_> = (0..8)
+        .map(|_| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+            stream
+        })
+        .collect();
     let mut excess = TcpStream::connect(addr).unwrap();
     excess
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    match excess.read(&mut [0u8; 1]) {
-        Ok(0) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-            ) => {}
-        other => panic!("over-cap connection was not closed: {other:?}"),
-    }
+    let second_session = second.sid();
+    let ping = rpc(77, "ping", json!({}));
+    let full_request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: fixture.example\r\nAuthorization: Bearer {b}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Session-Id: {second_session}\r\nMCP-Protocol-Version: 2025-03-26\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{ping}",
+        ping.len()
+    );
+    excess
+        .write_all(full_request.as_bytes())
+        .expect("send complete over-cap request");
+    let mut overload = String::new();
+    excess
+        .read_to_string(&mut overload)
+        .expect("over-cap request must receive an HTTP reply, not a reset");
+    let (headers, body) = overload
+        .split_once("\r\n\r\n")
+        .expect("over-cap request must receive an HTTP reply, not EOF");
+    assert!(matches!(
+        headers.split_whitespace().nth(1),
+        Some("429" | "503")
+    ));
+    let headers = headers.to_ascii_lowercase();
+    assert!(headers
+        .lines()
+        .any(|line| line == "cache-control: no-store"));
+    assert!(headers.lines().any(|line| line == "connection: close"));
+    assert!(!headers.contains("mcp-session-id:"));
+    assert!(!headers.contains("www-authenticate:"));
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({"error":"busy"})
+    );
     drop(held);
     std::thread::sleep(Duration::from_millis(150));
+    // Same authenticated, read-only ping ID is still unused: overload was
+    // rejected before protocol/session dispatch, and capacity recovered.
+    let recovered = raw(addr, &b, Some(&second_session), &ping, "");
+    assert_eq!(recovered.status, 200);
+    assert_eq!(recovered.json()["result"], json!({}));
     std::fs::rename(&root, tmp.path().join("old-workspace")).unwrap();
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("fixture.txt"), "replacement").unwrap();

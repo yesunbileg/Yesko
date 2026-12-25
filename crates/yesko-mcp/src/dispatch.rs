@@ -5,16 +5,18 @@ use crate::{
     modern_mcp,
     session_core::SessionBinding,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, mpsc};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_PENDING: usize = 16;
 const WORKERS: usize = 4;
+// A short admission wait only: the arbitrary command still runs exclusively.
+const REMOTE_COMMAND_WAIT: Duration = Duration::from_secs(2);
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub(crate) const WEB_INSTRUCTIONS: &str = "Yesko Web. Use revision_cursor for stable directory pages, search_results for background matches, and process_output for background job output.";
 const LOCAL_INSTRUCTIONS: &str = "Yesko Local. Use your client's built-in file, search and shell tools. Use desktop_snapshot for Hyprland window references.";
@@ -103,6 +105,7 @@ pub struct Tool {
     descriptor: Value,
     validate: Box<Validator>,
     handler: Box<Handler>,
+    job_observation: bool,
 }
 
 impl Tool {
@@ -139,7 +142,48 @@ impl Tool {
             descriptor,
             validate: Box::new(validate),
             handler: Box::new(handler),
+            job_observation: false,
         })
+    }
+
+    // Only command_tools' retained-job readers may use this trusted lane.
+    // They use an independently serialized, bounded native worker queue and
+    // do not mutate the live workspace. Never derive this from client input.
+    pub(crate) fn with_job_observation(mut self) -> Result<Self, &'static str> {
+        if !self.is_read_only() {
+            return Err("job observation must be read-only");
+        }
+        self.job_observation = true;
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InvocationPolicy<'a> {
+    wait: bool,
+    deadline: Option<Instant>,
+    authorize: Option<&'a dyn Fn() -> bool>,
+}
+
+impl InvocationPolicy<'_> {
+    fn immediate_or_local(wait: bool) -> Self {
+        Self {
+            wait,
+            deadline: None,
+            authorize: None,
+        }
+    }
+
+    fn check_deadline(self) -> Result<(), ToolFailure> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(ToolFailure::External(
+                "Yesko execution is busy. Command was not started before the admission deadline.",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -210,7 +254,7 @@ impl Registry {
         args: Value,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Value, ToolFailure> {
-        self.invoke_tool_for_identity(name, args, cancelled, None)
+        self.invoke_tool_for_identity(name, args, cancelled, None, None, Duration::ZERO)
     }
     pub(crate) fn invoke_tool_for_identity(
         &self,
@@ -218,10 +262,15 @@ impl Registry {
         args: Value,
         cancelled: Arc<AtomicBool>,
         remote_identity: Option<yesko_auth::session::SessionIdentity>,
+        authorize: Option<&dyn Fn() -> bool>,
+        timeout: Duration,
     ) -> Result<Value, ToolFailure> {
-        // Web performs a fresh grant check before invocation. Never wait
-        // behind another effect after that check; let the client see Busy.
-        self.invoke(
+        // Never wait after a remote grant check unless the trusted caller
+        // supplies a live reauthorization callback. Only synchronous command
+        // admission gets a short, bounded wait; no effect is retried.
+        let deadline = (name == "run_command" && authorize.is_some())
+            .then(|| Instant::now() + REMOTE_COMMAND_WAIT.min(timeout));
+        self.invoke_with_policy(
             name,
             args,
             &CallContext {
@@ -229,22 +278,44 @@ impl Registry {
                 shutdown: None,
                 remote_identity,
             },
-            false,
+            InvocationPolicy {
+                wait: deadline.is_some(),
+                deadline,
+                authorize,
+            },
         )
     }
+    #[cfg(test)]
     fn acquire(
         &self,
         read_only: bool,
         context: &CallContext,
         wait: bool,
     ) -> Result<Option<Held<'_>>, ToolFailure> {
+        self.acquire_with_policy(
+            read_only,
+            context,
+            InvocationPolicy::immediate_or_local(wait),
+        )
+    }
+    fn acquire_with_policy(
+        &self,
+        read_only: bool,
+        context: &CallContext,
+        policy: InvocationPolicy<'_>,
+    ) -> Result<Option<Held<'_>>, ToolFailure> {
         let Some(gate) = &self.shared_gate else {
             return Ok(None);
         };
+        // On first contention, deny expired/revoked grants promptly rather
+        // than spending their entire admission budget. Check again under the
+        // acquired gate immediately before dispatch.
+        let mut waiting_authorize = policy.authorize;
         loop {
             if context.is_cancelled() {
                 return Err(ToolFailure::PossiblyCompleted);
             }
+            policy.check_deadline()?;
             let acquired = if read_only {
                 gate.try_read().map(Held::Read).map_err(map_try_lock)
             } else {
@@ -253,10 +324,21 @@ impl Registry {
             match acquired {
                 Ok(held) => return Ok(Some(held)),
                 Err(LockFailure::Poisoned) => return Err(ToolFailure::Backend),
-                Err(LockFailure::Busy) if !wait => {
+                Err(LockFailure::Busy) if !policy.wait => {
                     return Err(ToolFailure::External("Yesko execution is busy."));
                 }
-                Err(LockFailure::Busy) => std::thread::sleep(Duration::from_millis(5)),
+                Err(LockFailure::Busy) => {
+                    if waiting_authorize
+                        .take()
+                        .is_some_and(|authorize| !authorize())
+                    {
+                        return Err(ToolFailure::PermissionRequired);
+                    }
+                    let poll = Duration::from_millis(5);
+                    std::thread::sleep(policy.deadline.map_or(poll, |deadline| {
+                        poll.min(deadline.saturating_duration_since(Instant::now()))
+                    }));
+                }
             }
         }
     }
@@ -267,12 +349,26 @@ impl Registry {
         context: &CallContext,
         wait: bool,
     ) -> Result<Value, ToolFailure> {
+        self.invoke_with_policy(
+            name,
+            args,
+            context,
+            InvocationPolicy::immediate_or_local(wait),
+        )
+    }
+    fn invoke_with_policy(
+        &self,
+        name: &str,
+        args: Value,
+        context: &CallContext,
+        policy: InvocationPolicy<'_>,
+    ) -> Result<Value, ToolFailure> {
         let tool = self.tools.get(name).ok_or(ToolFailure::InvalidArguments)?;
         let measurement = self
             .activity
             .as_ref()
             .and_then(|(activity, route)| activity.begin(name, *route));
-        let result = self.invoke_registered(tool, name, args, context, wait);
+        let result = self.invoke_registered(tool, name, args, context, policy);
         if let Some(measurement) = measurement {
             let outcome = match &result {
                 Ok(value) if value.get("isError").and_then(Value::as_bool) == Some(true) => {
@@ -295,19 +391,31 @@ impl Registry {
         name: &str,
         args: Value,
         context: &CallContext,
-        wait: bool,
+        policy: InvocationPolicy<'_>,
     ) -> Result<Value, ToolFailure> {
         if context.is_cancelled() {
             return Err(ToolFailure::PossiblyCompleted);
         }
         (tool.validate)(&args)?;
-        let _guard = self.acquire(tool.is_read_only(), context, wait)?;
+        let _guard = if tool.job_observation {
+            None
+        } else {
+            self.acquire_with_policy(tool.is_read_only(), context, policy)?
+        };
+        // Authorization is repeated after acquisition (including on the
+        // independently bounded observation lane), never only before waiting.
+        if policy.authorize.is_some_and(|authorize| !authorize()) {
+            return Err(ToolFailure::PermissionRequired);
+        }
+        // The pinned workspace identity is checked after the live OAuth
+        // callback, which can itself wait on issuer synchronization.
         if let Some(session) = &self.session {
             session.authorize(name, &args)?;
         }
         if context.is_cancelled() {
             return Err(ToolFailure::PossiblyCompleted);
         }
+        policy.check_deadline()?;
         let value = (tool.handler)(args, context)?;
         if self
             .session
@@ -796,21 +904,15 @@ mod session_core_tests {
             .collect();
         assert_eq!(names, ["read_file", "search_stop"]);
         let flag = || Arc::new(AtomicBool::new(false));
-        assert!(
-            registry
-                .invoke_tool("list_files", json!({}), flag())
-                .is_err()
-        );
-        assert!(
-            registry
-                .invoke_tool("read_file", json!({"unexpected":1}), flag())
-                .is_err()
-        );
-        assert!(
-            registry
-                .invoke_tool("read_file", json!({}), Arc::new(AtomicBool::new(true)))
-                .is_err()
-        );
+        assert!(registry
+            .invoke_tool("list_files", json!({}), flag())
+            .is_err());
+        assert!(registry
+            .invoke_tool("read_file", json!({"unexpected":1}), flag())
+            .is_err());
+        assert!(registry
+            .invoke_tool("read_file", json!({}), Arc::new(AtomicBool::new(true)))
+            .is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         let expected = registry
             .invoke_tool("read_file", json!({}), flag())
