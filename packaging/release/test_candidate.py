@@ -88,6 +88,21 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected source path"):
             c.source_snapshot(self.repo)
 
+    def test_snapshot_only_includes_documented_assets(self):
+        docs = self.repo / "docs"
+        (docs / "images").mkdir(parents=True)
+        for name in ("README-full.md", "images/yesko-dashboard.png",
+                     "images/yesko-developer-tools.png"):
+            (docs / name).write_bytes(b"fixture")
+        self.commit_fixture()
+        _, files = c.source_snapshot(self.repo)
+        for path in docs.rglob("*"):
+            if path.is_file():
+                self.assertIn("source/" + path.relative_to(self.repo).as_posix(), files)
+        (docs / "images/private.png").write_bytes(b"private")
+        with self.assertRaisesRegex(ValueError, "unexpected source path"):
+            c.source_snapshot(self.repo)
+
     def test_snapshot_rejects_unexpected_android_paths(self):
         self.commit_fixture()
         for name in ("android/other/Cargo.toml", "android/yesko-mcp/notes.txt",

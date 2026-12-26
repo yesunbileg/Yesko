@@ -207,7 +207,15 @@ fn desktop_catalog_preserves_existing_web_descriptors_and_private_allowlist() {
             assert_eq!(item["inputSchema"]["type"], "object");
             assert_eq!(item["inputSchema"]["additionalProperties"], false);
             assert!(web_capability(id).is_some());
-            let mutation = matches!(id, "window_action" | "app_launch" | "desktop_ui_action" | "desktop_click" | "desktop_drag" | "desktop_keyboard");
+            let mutation = matches!(
+                id,
+                "window_action"
+                    | "app_launch"
+                    | "desktop_ui_action"
+                    | "desktop_click"
+                    | "desktop_drag"
+                    | "desktop_keyboard"
+            );
             assert_eq!(item["annotations"]["readOnlyHint"], !mutation, "{id}");
             let props: BTreeSet<String> = item["inputSchema"]["properties"]
                 .as_object()
@@ -220,9 +228,9 @@ fn desktop_catalog_preserves_existing_web_descriptors_and_private_allowlist() {
                 "desktop_wait" => ids(&["window", "condition", "timeout_ms"]),
                 "desktop_ui" => ids(&["window"]),
                 "desktop_ui_action" => ids(&["window", "node"]),
-                "desktop_click" => ids(&["window","x","y","button"]),
-                "desktop_drag" => ids(&["window","from","to","button"]),
-                "desktop_keyboard" => ids(&["window","action"]),
+                "desktop_click" => ids(&["window", "x", "y", "button"]),
+                "desktop_drag" => ids(&["window", "from", "to", "button"]),
+                "desktop_keyboard" => ids(&["window", "action"]),
                 _ => panic!("unexpected desktop tool"),
             };
             assert_eq!(props, required, "unexpected raw-input surface on {id}");
@@ -268,15 +276,32 @@ fn actual_local_mcp_headless_catalog_rejects_raw_inputs_and_unknown_refs() {
     let root = fixture.path().canonicalize().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_yesko-mcp"));
     headless(&mut command, &root);
-    let mut child = command
+    command
         .args(["--root", root.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
 
-    let mut frames = vec![init(), ready(), rpc(2, "tools/list", json!({}))];
+    // The two groups together exceed the transport's 16 pending calls. Exercise
+    // each in an initialized session so admission cannot mask tool validation.
+    let mut run = |calls: &[(&str, Value)]| {
+        let mut frames = vec![init(), ready(), rpc(2, "tools/list", json!({}))];
+        for (index, (name, args)) in calls.iter().enumerate() {
+            frames.push(call(3 + index as u32, name, args.clone()));
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&wire(&frames))
+            .unwrap();
+        let output = bounded_output(child, Duration::from_secs(15));
+        assert!(output.status.success());
+        let replies = rows(&output.stdout);
+        assert_eq!(names(&reply(&replies, 2)["result"]["tools"]), ids(LOCAL));
+        replies
+    };
     let malformed = [
         ("desktop_snapshot", json!({"command":"fixture"})),
         ("window_action", json!({"window":STALE,"action":"custom"})),
@@ -299,9 +324,6 @@ fn actual_local_mcp_headless_catalog_rejects_raw_inputs_and_unknown_refs() {
             json!({"window":STALE,"node":"fixture","action":"custom"}),
         ),
     ];
-    for (index, (name, args)) in malformed.iter().enumerate() {
-        frames.push(call(3 + index as u32, name, args.clone()));
-    }
     let stale = [
         ("desktop_snapshot", json!({})),
         ("window_action", json!({"window":STALE,"action":"focus"})),
@@ -311,31 +333,21 @@ fn actual_local_mcp_headless_catalog_rejects_raw_inputs_and_unknown_refs() {
         ),
         ("desktop_ui", json!({"window":STALE})),
         ("desktop_click", json!({"window":STALE,"x":10,"y":10})),
-        ("desktop_drag", json!({"window":STALE,"from":{"x":10,"y":10},"to":{"x":20,"y":20}})),
-        ("desktop_keyboard", json!({"window":STALE,"action":{"kind":"text","text":"fixture"}})),
+        (
+            "desktop_drag",
+            json!({"window":STALE,"from":{"x":10,"y":10},"to":{"x":20,"y":20}}),
+        ),
+        (
+            "desktop_keyboard",
+            json!({"window":STALE,"action":{"kind":"text","text":"fixture"}}),
+        ),
         (
             "desktop_ui_action",
             json!({"window":STALE,"node":STALE_NODE}),
         ),
         ("app_launch", json!({"id":"fixture-never-present.desktop"})),
     ];
-    for (index, (name, args)) in stale.iter().enumerate() {
-        frames.push(call(
-            3 + malformed.len() as u32 + index as u32,
-            name,
-            args.clone(),
-        ));
-    }
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&wire(&frames))
-        .unwrap();
-    let output = bounded_output(child, Duration::from_secs(15));
-    assert!(output.status.success());
-    let replies = rows(&output.stdout);
-    assert_eq!(names(&reply(&replies, 2)["result"]["tools"]), ids(LOCAL));
+    let replies = run(&malformed);
     for index in 0..malformed.len() {
         let result = &reply(&replies, 3 + index)["result"];
         assert_eq!(result["isError"], true);
@@ -345,8 +357,9 @@ fn actual_local_mcp_headless_catalog_rejects_raw_inputs_and_unknown_refs() {
             .to_ascii_lowercase()
             .contains("invalid"));
     }
+    let replies = run(&stale);
     for index in 0..stale.len() {
-        let result = &reply(&replies, 3 + malformed.len() + index)["result"];
+        let result = &reply(&replies, 3 + index)["result"];
         assert_eq!(
             result["isError"], true,
             "headless unavailable/stale desktop cannot dispatch"
@@ -740,9 +753,14 @@ fn web_representatives() -> Vec<(&'static str, Value)> {
         ),
         ("desktop_ui", json!({"window":STALE})),
         ("desktop_click", json!({"window":STALE,"x":10,"y":10})),
-        ("desktop_drag", json!({"window":STALE,"from":{"x":10,"y":10},"to":{"x":20,"y":20}})),
-        ("desktop_keyboard", json!({"window":STALE,"action":{"kind":"text","text":"fixture"}})),
-
+        (
+            "desktop_drag",
+            json!({"window":STALE,"from":{"x":10,"y":10},"to":{"x":20,"y":20}}),
+        ),
+        (
+            "desktop_keyboard",
+            json!({"window":STALE,"action":{"kind":"text","text":"fixture"}}),
+        ),
         (
             "desktop_ui_action",
             json!({"window":STALE,"node":STALE_NODE}),

@@ -131,7 +131,11 @@ fn entry_string(raw: &str) -> Option<String> {
             return None;
         }
     }
-    if s.trim().is_empty() { None } else { Some(s) }
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
@@ -549,7 +553,7 @@ mod tests {
             "try.desktop",
             &format!("{APP}TryExec=/nonexistent-yesko-app-123\n"),
         );
-        item(&tmp.path(), "outside.desktop", APP);
+        item(tmp.path(), "outside.desktop", APP);
         symlink(
             tmp.path().join("outside.desktop"),
             root.join("link.desktop"),
@@ -579,11 +583,10 @@ mod tests {
             cmd.get_args().collect::<Vec<_>>(),
             [OsStr::new("launch"), path.as_os_str()]
         );
-        assert!(
-            cmd.get_envs()
-                .all(|(key, _)| !key.to_string_lossy().contains("TOKEN")
-                    && !key.to_string_lossy().contains("KEY"))
-        );
+        assert!(cmd
+            .get_envs()
+            .all(|(key, _)| !key.to_string_lossy().contains("TOKEN")
+                && !key.to_string_lossy().contains("KEY")));
     }
     #[test]
     fn precancel_does_not_resolve_or_launch() {
@@ -600,9 +603,13 @@ mod tests {
         item(&root, "one.desktop", APP);
         item(&root, "two.desktop", APP);
         assert_eq!(
-            discover_with_budget(&[root.clone()], "Hyprland", APP.len() as u64 + 1)
-                .unwrap_err()
-                .kind(),
+            discover_with_budget(
+                std::slice::from_ref(&root),
+                "Hyprland",
+                APP.len() as u64 + 1
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         let dbus = "[Desktop Entry]\nType=Application\nName=DBus app\nDBusActivatable=true\n";
@@ -617,7 +624,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("apps");
         item(&root, "one.desktop", APP);
-        let mut entries = discover(&[root.clone()], "Hyprland").unwrap();
+        let mut entries = discover(std::slice::from_ref(&root), "Hyprland").unwrap();
         let entry = entries.remove("one.desktop").unwrap();
         verify_entry(&entry).unwrap();
         item(

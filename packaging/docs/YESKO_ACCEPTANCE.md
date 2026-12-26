@@ -63,7 +63,7 @@ dependency. OmniMCP is a contract reference, not a second service.
 - Run format, workspace tests, and Clippy with the pinned toolchain and
   one active Rust build slot. Record the exact revision and toolchain. Do
   not relabel environment-blocked tests as passed. Local native fixtures
-  need Unix sockets; background search requires `/usr/bin/rg`.
+  need Unix sockets; background search requires `/usr/bin/rg` or `/usr/local/bin/rg`.
 - Verify all same-release executable digests before selecting a candidate.
   Confirm both launchers resolve to siblings and that the previous release
   can be selected again. Selecting a release on disk never proves the

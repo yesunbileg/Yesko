@@ -1,6 +1,6 @@
 //! T1-28 input policy and sequencing candidate. Native transports are injected.
-pub mod pointer_wayland;
 pub mod keyboard_wayland;
+pub mod pointer_wayland;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;

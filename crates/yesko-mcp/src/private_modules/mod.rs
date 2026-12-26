@@ -182,7 +182,26 @@ fn descriptor(m: Module) -> Value {
     })
 }
 fn discovery(body: Value) -> Value {
-    json!({"content":[{"type":"text","text":body.to_string()}],"structuredContent":body,"isError":false})
+    // Keep the donor reference in structuredContent. Text clients need
+    // Blender's narrower callSchema, never the donor's unapproved variants.
+    // Messenger validates inputSchema itself, so keep it in both views.
+    let text = if body["module"] == Module::Blender.id() && body.get("name").is_some() {
+        let mut fields = body
+            .as_object()
+            .expect("action description")
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        fields.remove("inputSchema");
+        fields.remove("nativeDescription");
+        serde_json::to_string(&fields).expect("JSON action fields")
+    } else {
+        body.to_string()
+    };
+    let mut result = json!({"content":[{"type":"text"}],"isError":false});
+    result["content"][0]["text"] = Value::String(text);
+    result["structuredContent"] = body;
+    result
 }
 fn policy_reason(module: Module, name: &str) -> &'static str {
     match (module, name) {

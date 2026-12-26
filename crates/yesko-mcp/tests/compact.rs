@@ -197,3 +197,19 @@ fn reject_oversize_and_insecure_endpoint_before_send() {
         "permission_required"
     );
 }
+
+#[test]
+fn compact_tool_budget_and_nullable_types() {
+    let fixture = Fixture::new(vec![]);
+    let tools = Gateway::new(&fixture, false, false).tools();
+    // Previously 2241 bytes with an anyOf and default per optional field.
+    assert!(tools.to_string().len() <= 1800);
+    let schema = &tools["tools"][1]["inputSchema"];
+    assert_eq!(schema["required"], json!(["op"]));
+    let props = &schema["properties"];
+    assert_eq!(props["params"]["type"], json!(["object", "null"]));
+    assert_eq!(props["steps"]["type"], json!(["array", "null"]));
+    assert_eq!(props["steps"]["items"]["type"], "object");
+    assert_eq!(props["fields"]["items"]["type"], "string");
+    assert_eq!(props["wait_s"]["type"], "number");
+}

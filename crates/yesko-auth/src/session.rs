@@ -7,8 +7,8 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
     },
 };
 

@@ -115,3 +115,33 @@ fn granted_valid_call_forwards_only_known_action_and_original_args() {
     .unwrap();
     assert_eq!(actual["content"][0]["text"], "fixture");
 }
+
+#[test]
+fn describe_text_projects_only_the_executable_contract() {
+    for m in [Module::Blender, Module::Messenger] {
+        let mut text_bytes = 0;
+        for action in m.catalog().unwrap() {
+            let reply = run(
+                m,
+                json!({"mode":"describe","action":action.name}),
+                &[&action.name],
+            )
+            .unwrap();
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            text_bytes += text.len();
+            let mut expected = reply["structuredContent"].clone();
+            assert_eq!(expected["inputSchema"], action.input_schema);
+            if matches!(m, Module::Blender) {
+                let fields = expected.as_object_mut().unwrap();
+                fields.remove("inputSchema");
+                fields.remove("nativeDescription");
+                assert_eq!(fields.get("callSchema"), action.call_schema.as_ref());
+            }
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+        }
+        if matches!(m, Module::Blender) {
+            // All 21 descriptions formerly repeated over 95 KB of donor metadata and contracts.
+            assert!(text_bytes < 26_000, "{text_bytes} bytes");
+        }
+    }
+}

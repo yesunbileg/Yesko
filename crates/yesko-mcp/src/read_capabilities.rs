@@ -448,35 +448,58 @@ fn valid_revision_cursor(token: &str) -> bool {
     })
 }
 
-fn match_name(name: &str, pattern: &str) -> bool {
-    let name_l = name.to_ascii_lowercase();
-    let pat_l = pattern.to_ascii_lowercase();
-    if !pat_l.contains('*') && !pat_l.contains('?') {
-        return name_l.contains(&pat_l);
-    }
-    let n: Vec<char> = name_l.chars().collect();
-    let p: Vec<char> = pat_l.chars().collect();
-    let (mut ni, mut pi, mut star, mut match_ni) = (0usize, 0usize, None, 0usize);
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            ni += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            match_ni = ni;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            match_ni += 1;
-            ni = match_ni;
+// Compile once per list request. Wildcards operate on Unicode scalar values,
+// while case folding remains ASCII-only, as in the original substring filter.
+enum NameFilter<'a> {
+    Contains(&'a [u8]),
+    Glob(Vec<char>),
+}
+
+impl<'a> NameFilter<'a> {
+    fn new(pattern: &'a str) -> Self {
+        if pattern.contains(['*', '?']) {
+            Self::Glob(pattern.chars().collect())
         } else {
-            return false;
+            Self::Contains(pattern.as_bytes())
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+
+    fn matches(&self, name: &str) -> bool {
+        let pattern = match self {
+            Self::Contains(needle) => {
+                return needle.is_empty()
+                    || name
+                        .as_bytes()
+                        .windows(needle.len())
+                        .any(|part| part.eq_ignore_ascii_case(needle))
+            }
+            Self::Glob(pattern) => pattern,
+        };
+        let mut rest = name.chars();
+        let mut index = 0;
+        let mut retry = None;
+        while !rest.as_str().is_empty() {
+            match pattern.get(index) {
+                Some('*') => {
+                    index += 1;
+                    retry = Some((index, rest.clone()));
+                }
+                Some(c) if *c == '?' || c.eq_ignore_ascii_case(&rest.clone().next().unwrap()) => {
+                    rest.next();
+                    index += 1;
+                }
+                _ => {
+                    let Some((after_star, matched)) = &mut retry else {
+                        return false;
+                    };
+                    matched.next();
+                    rest = matched.clone();
+                    index = *after_star;
+                }
+            }
+        }
+        pattern[index..].iter().all(|c| *c == '*')
     }
-    pi == p.len()
 }
 
 fn json_text(v: Value, legacy: bool) -> Value {
@@ -562,30 +585,20 @@ fn register_validated(
 
 /// Register workspace capabilities for the Web ingress. The legacy flag
 /// selects the authorized v1 wire projection (including whole-file read budget);
-/// it does not grant permission. The host-supplied gate is held throughout execution.
-pub(crate) fn register_shared<P, G>(
+/// authorization and concurrency gates belong to the registry.
+pub(crate) fn register_shared(
     reg: &mut Registry,
-    root: PathBuf,
+    search: AsyncSearch,
     image_worker: Option<PathBuf>,
-    search_state: PathBuf,
-    search_worker: PathBuf,
     legacy: bool,
-    fixed_directories: Option<Arc<Vec<PathBuf>>>,
     isolated_owner_root: bool,
-    gate: G,
-) -> Result<(), &'static str>
-where
-    G: Fn() -> Result<P, ToolFailure> + Send + Sync + 'static,
-{
-    let root = Arc::new(root);
-    let gate = Arc::new(gate);
+) -> Result<(), &'static str> {
+    let root = Arc::new(search.root.clone());
 
     // A. get_file_info — verified metadata only; never read bytes from the target.
     {
         let root = Arc::clone(&root);
-        let gate = Arc::clone(&gate);
         register_validated(reg, "get_file_info", legacy, move |args, ctx| {
-            let _permit = gate()?;
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
@@ -609,11 +622,9 @@ where
     // 2. list_files
     {
         let root = Arc::clone(&root);
-        let gate = Arc::clone(&gate);
         let directories = DirectoryCache::default();
         let revision_cursors = RevisionCursors::default();
         register_validated(reg, "list_files", legacy, move |args, ctx| {
-            let _permit = gate()?;
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
@@ -672,20 +683,35 @@ where
                 offset
             };
             let mut page = Vec::with_capacity(limit);
-            let mut total = 0;
             let mut next_start = start;
-            for (index, (name, kind)) in snapshot.entries.iter().enumerate().skip(start) {
-                if ctx.is_cancelled() {
-                    return Err(ToolFailure::Backend);
-                }
-                if pattern.is_none_or(|pattern| match_name(name, pattern)) {
-                    if total >= skip && page.len() < limit {
-                        page.push(json!({"name": name, "kind": kind}));
-                        next_start = index + 1;
+            let remaining = &snapshot.entries[start..];
+            let total = if let Some(pattern) = pattern {
+                let filter = NameFilter::new(pattern);
+                let mut count = 0;
+                for (index, (name, kind)) in remaining.iter().enumerate() {
+                    if ctx.is_cancelled() {
+                        return Err(ToolFailure::Backend);
                     }
-                    total += 1;
+                    if filter.matches(name) {
+                        if count >= skip && page.len() < limit {
+                            page.push(json!({"name": name, "kind": kind}));
+                            next_start = start + index + 1;
+                        }
+                        count += 1;
+                    }
                 }
-            }
+                count
+            } else {
+                // The snapshot already contains only visible entries in cursor order.
+                for (name, kind) in remaining.iter().skip(skip).take(limit) {
+                    if ctx.is_cancelled() {
+                        return Err(ToolFailure::Backend);
+                    }
+                    page.push(json!({"name": name, "kind": kind}));
+                }
+                next_start += skip.min(remaining.len()) + page.len();
+                remaining.len()
+            };
             let has_more = skip.saturating_add(page.len()) < total;
             let next_offset = if cursor.is_none() && continuation.is_none() && has_more {
                 Some(skip + page.len())
@@ -737,9 +763,7 @@ where
     // A missing/denied path returns an item-local error and later items proceed.
     {
         let root = Arc::clone(&root);
-        let gate = Arc::clone(&gate);
         register_validated(reg, "read_multiple_files", legacy, move |args, ctx| {
-            let _permit = gate()?;
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
@@ -805,9 +829,7 @@ where
     // 3. read_file
     {
         let root = Arc::clone(&root);
-        let gate = Arc::clone(&gate);
         register_validated(reg, "read_file", legacy, move |args, ctx| {
-            let _permit = gate()?;
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
@@ -910,9 +932,7 @@ where
     // 4. search_text — bounded, synchronous, verified workspace-only search.
     {
         let root = Arc::clone(&root);
-        let gate = Arc::clone(&gate);
         register_validated(reg, "search_text", legacy, move |args, ctx| {
-            let _permit = gate()?;
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
@@ -924,10 +944,8 @@ where
 
     {
         let root = Arc::clone(&root);
-        let gate = Arc::clone(&gate);
         register_validated(reg, "view_image", legacy, move |args, ctx| {
             use yesko_platform::image_preview::{Decoder, MAX_IMAGE_BYTES};
-            let _permit = gate()?;
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
@@ -946,24 +964,17 @@ where
             if ctx.is_cancelled() {
                 return Err(ToolFailure::Backend);
             }
-            Ok(json!({"content":[block]}))
+            let mut reply = json!({"content":[{"type":block.kind,"mimeType":block.mime_type}]});
+            reply["content"][0]["data"] = Value::String(block.data);
+            Ok(reply)
         })?;
     }
 
-    let confined_search = fixed_directories.is_some();
-    let search = Arc::new(AsyncSearch {
-        root: root.as_ref().clone(),
-        state: search_state,
-        worker: search_worker,
-        fixed_directories,
-    });
+    let confined_search = search.fixed_directories.is_some();
+    let search = Arc::new(search);
     for (name, _, _) in async_search::TOOLS {
         let search = Arc::clone(&search);
-        let gate = Arc::clone(&gate);
-        let handle = move |args: Value, ctx: &CallContext| {
-            let _permit = gate()?;
-            search.call(name, &args, ctx)
-        };
+        let handle = move |args: Value, ctx: &CallContext| search.call(name, &args, ctx);
         if confined_search && name == "search_start" {
             let mut descriptor = descriptor_for(name, legacy);
             descriptor["description"] = json!(async_search::CONFINED_SEARCH_DESCRIPTION);
@@ -1076,14 +1087,15 @@ mod paging_r3_tests {
         let mut registry = Registry::new();
         register_shared(
             &mut registry,
-            dir.path().into(),
+            AsyncSearch {
+                root: dir.path().into(),
+                state: dir.path().join("unused-state"),
+                worker: PathBuf::new(),
+                fixed_directories: None,
+            },
             None,
-            dir.path().join("unused-state"),
-            PathBuf::new(),
             true,
-            None,
             false,
-            || Ok(()),
         )
         .unwrap();
         let list = descriptor_for("list_files", true);
@@ -1170,6 +1182,46 @@ mod paging_r3_tests {
             .iter()
             .map(|entry| entry["name"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn name_filters_preserve_unicode_and_glob_backtracking() {
+        for (pattern, name, expected) in [
+            ("", "abc", true),
+            ("Ab", "xABxy", true),
+            ("?", "雪", true),
+            ("*ab?d", "aabAb雪D", true),
+            ("**a*b*", "ab", true),
+            ("*?", "", false),
+            ("?", "a雪", false),
+            ("Ä", "ä", false),
+            ("*x", "a*", false),
+            ("a*b", "a*b", true),
+        ] {
+            assert_eq!(
+                NameFilter::new(pattern).matches(name),
+                expected,
+                "{pattern} {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfiltered_offset_and_revision_share_order_and_remaining_count() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let reg = registry(dir.path());
+        let first = call(&reg, json!({"offset":2,"limit":2})).unwrap();
+        assert_eq!(names(&first), ["c.log", "d.log"]);
+        assert_eq!(first["total"], 5);
+        assert_eq!(first["nextOffset"], 4);
+        let last = call(&reg, json!({"revision_cursor":next(&first)})).unwrap();
+        assert_eq!(names(&last), ["e.log"]);
+        assert_eq!(last["total"], 1);
+        assert_eq!(last["truncated"], false);
+        let beyond = call(&reg, json!({"offset":99})).unwrap();
+        assert!(names(&beyond).is_empty());
+        assert_eq!(beyond["total"], 5);
     }
 
     #[test]

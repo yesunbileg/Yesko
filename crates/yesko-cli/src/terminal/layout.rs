@@ -1554,8 +1554,10 @@ fn donor_pairing_body(
         return None;
     }
 
-    let mut view = ConnectionView::default();
-    view.pairing_actions_visible = true;
+    let mut view = ConnectionView {
+        pairing_actions_visible: true,
+        ..Default::default()
+    };
     view.text("CONNECT AN AI CLIENT", Tone::Gold);
     view.text("MCP URL + one-time authorization", Tone::Muted);
     view.rows.push(Line::new());

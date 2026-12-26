@@ -150,3 +150,36 @@ fn source_regressions() {
         Err(ImageError::DecoderUnavailable)
     );
 }
+
+#[test]
+fn png_validates_through_the_last_scanline_and_adam7_pass() {
+    use yesko_platform::image_preview::validate_in_worker;
+
+    // A one-column, two-row image with no filtering has identical scanlines
+    // in plain order and in Adam7 passes 1 and 7.
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 2);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_filter(png::Filter::NoFilter);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[42; 16]).unwrap();
+    }
+    for interlaced in [0, 1] {
+        bytes[28] = interlaced;
+        for height in [2u32, 3] {
+            // Recompute IHDR CRC so only decoding can detect the missing row.
+            bytes[20..24].copy_from_slice(&height.to_be_bytes());
+            let crc = crc32fast::hash(&bytes[12..29]);
+            bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+            assert_eq!(image_size(&bytes), Ok((1, height)));
+            let expected = if height == 2 {
+                Ok(())
+            } else {
+                Err(ImageError::Invalid)
+            };
+            assert_eq!(validate_in_worker(&bytes), expected);
+        }
+    }
+}

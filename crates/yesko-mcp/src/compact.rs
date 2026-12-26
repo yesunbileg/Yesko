@@ -372,10 +372,11 @@ impl<'a, T: Transport + ?Sized> Gateway<'a, T> {
         discover.get_mut("limit").expect("known schema")["default"] = json!(5);
         let mut execute = Map::new();
         for (name, kind) in EXEC_FIELDS {
-            execute.insert(
-                (*name).into(),
-                json!({"anyOf":[schema(kind),{"type":"null"}],"default":null}),
-            );
+            // Optional nulls are ignored at dispatch. JSON Schema's type union
+            // keeps the array item constraints without repeating an anyOf tree.
+            let mut field = schema(kind);
+            field["type"] = json!([field["type"], "null"]);
+            execute.insert((*name).into(), field);
         }
         execute.insert("op".into(), json!({"type":"string","enum":OPS}));
         execute.insert(

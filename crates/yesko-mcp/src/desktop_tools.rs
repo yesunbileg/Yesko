@@ -331,7 +331,9 @@ fn desktop_error(error: yesko_platform::hyprland::Error) -> ToolFailure {
         StaleReference => ToolFailure::External("Window changed. Call desktop_snapshot again."),
         Locked => ToolFailure::External("Desktop locked or obscured."),
         Cancelled => ToolFailure::External("Desktop observation cancelled."),
-        Unsupported => ToolFailure::External("Hyprland target geometry, identity, or output is unsupported."),
+        Unsupported => {
+            ToolFailure::External("Hyprland target geometry, identity, or output is unsupported.")
+        }
         Ipc => ToolFailure::External("Hyprland compositor IPC unavailable."),
         Json => ToolFailure::External("Hyprland returned invalid or incomplete state."),
         Timeout => ToolFailure::External("Hyprland verification timed out."),
@@ -600,23 +602,32 @@ pub(crate) fn register_local(
 }
 fn register_input_tools(reg: &mut Registry, desktop: Desktop) -> Result<(), &'static str> {
     use yesko_platform::desktop_input::{
-        pointer_wayland::{Pointer, Point, Button, PointerError, GuardPhase},
         keyboard_wayland::{self, KeyboardAction},
+        pointer_wayland::{Button, GuardPhase, Point, Pointer, PointerError},
     };
     fn point(v: &Value) -> Result<[i64; 2], ToolFailure> {
-        Ok([v["x"].as_i64().ok_or(ToolFailure::InvalidArguments)?,
-            v["y"].as_i64().ok_or(ToolFailure::InvalidArguments)?])
+        Ok([
+            v["x"].as_i64().ok_or(ToolFailure::InvalidArguments)?,
+            v["y"].as_i64().ok_or(ToolFailure::InvalidArguments)?,
+        ])
     }
     fn relative(p: [i64; 2], rect: [i64; 4]) -> Result<Point, ToolFailure> {
-        let [x,y,w,h] = rect;
+        let [x, y, w, h] = rect;
         let dx = p[0].checked_sub(x).ok_or(ToolFailure::InvalidArguments)?;
         let dy = p[1].checked_sub(y).ok_or(ToolFailure::InvalidArguments)?;
-        if dx<0 || dy<0 || dx>=w || dy>=h { return Err(ToolFailure::InvalidArguments); }
-        let cv = |x:i64| u32::try_from(x).map_err(|_| ToolFailure::InvalidArguments);
-        Ok(Point {x:cv(dx)?,y:cv(dy)?,width:cv(w)?,height:cv(h)?})
+        if dx < 0 || dy < 0 || dx >= w || dy >= h {
+            return Err(ToolFailure::InvalidArguments);
+        }
+        let cv = |x: i64| u32::try_from(x).map_err(|_| ToolFailure::InvalidArguments);
+        Ok(Point {
+            x: cv(dx)?,
+            y: cv(dy)?,
+            width: cv(w)?,
+            height: cv(h)?,
+        })
     }
-    for name in ["desktop_click","desktop_drag","desktop_keyboard"] {
-        let controls=Arc::clone(&desktop);
+    for name in ["desktop_click", "desktop_drag", "desktop_keyboard"] {
+        let controls = Arc::clone(&desktop);
         reg.register(Tool::new(
             tools()[name].clone(),
             move |v| validate(name,v),

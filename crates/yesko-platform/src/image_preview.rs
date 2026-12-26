@@ -150,8 +150,9 @@ impl Decoder {
     }
     fn encode(&self, bytes: &[u8]) -> Result<ImageContent> {
         let format = checked_input(bytes)?;
-        let _serial = CODEC.lock().map_err(|_| ImageError::DecoderUnavailable)?;
+        let serial = CODEC.lock().map_err(|_| ImageError::DecoderUnavailable)?;
         self.run_worker(bytes)?;
+        drop(serial);
         Ok(ImageContent {
             kind: "image",
             mime_type: format.mime(),
@@ -498,6 +499,21 @@ fn codec_error(e: image::ImageError) -> ImageError {
         ImageError::Invalid
     }
 }
+// Validate the default image (IDAT) even when it is separate from APNG frames.
+// Consume every row of every Adam7 pass, but never assemble a disposable canvas.
+fn decode_png_default(bytes: &[u8], m: Meta) -> Result<()> {
+    let png_error = |err| match err {
+        png::DecodingError::LimitsExceeded => ImageError::ResourceLimit,
+        _ => ImageError::Invalid,
+    };
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(png_error)?;
+    require(reader.info().size() == (m.w, m.h))?;
+    require(reader.info().animation_control.is_some() == m.animated)?;
+    while reader.next_row().map_err(png_error)?.is_some() {}
+    Ok(())
+}
 fn decode_static(d: impl image::ImageDecoder, m: Meta) -> Result<()> {
     require(d.dimensions() == (m.w, m.h))?;
     let n = usize::try_from(d.total_bytes()).map_err(|_| ImageError::ResourceLimit)?;
@@ -526,19 +542,13 @@ pub fn validate_in_worker(bytes: &[u8]) -> Result<()> {
     match checked_input(bytes)? {
         Format::Png => {
             let m = png_meta(bytes)?;
-            let d = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).map_err(codec_error)?;
-            require(d.is_apng().map_err(codec_error)? == m.animated)?;
-            if m.animated {
-                // Independently decode the default IDAT image, even if it is not an animation frame.
-                decode_static(
-                    image::codecs::png::PngDecoder::new(Cursor::new(bytes)).map_err(codec_error)?,
-                    m,
-                )?;
-                require(d.dimensions() == (m.w, m.h))?;
-                decode_frames(d.apng().map_err(codec_error)?.into_frames(), m)
-            } else {
-                decode_static(d, m)
+            decode_png_default(bytes, m)?;
+            if !m.animated {
+                return Ok(());
             }
+            let d = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).map_err(codec_error)?;
+            require(d.dimensions() == (m.w, m.h))?;
+            decode_frames(d.apng().map_err(codec_error)?.into_frames(), m)
         }
         Format::Jpeg => {
             let m = jpeg_meta(bytes, false)?;

@@ -461,11 +461,11 @@ mod approval_input_tests {
             app.engine_job = Some(rx);
             tx.send(EngineEvent::Probe(
                 Err(RestartError::NotReady),
-                SecureObservation {
+                Box::new(SecureObservation {
                     services,
                     recent_poll_timeout: None,
                     activity: None,
-                },
+                }),
             ))
             .unwrap();
             assert!(app.poll_engine());
@@ -685,7 +685,7 @@ fn secure_activity_fields(input: &Value) -> Option<Value> {
 enum EngineEvent {
     Probe(
         Result<(ManagedDaemon, Option<Value>, tunnel::FunnelObservation), RestartError>,
-        SecureObservation,
+        Box<SecureObservation>,
     ),
     Restart(Result<(), RestartError>),
 }
@@ -1180,11 +1180,11 @@ impl<'a> App<'a> {
             });
             let _ = tx.send(EngineEvent::Probe(
                 probe,
-                SecureObservation {
+                Box::new(SecureObservation {
                     services,
                     recent_poll_timeout,
                     activity,
-                },
+                }),
             ));
         });
     }
@@ -1245,7 +1245,7 @@ impl<'a> App<'a> {
                 }
                 match event {
                     EngineEvent::Probe(Ok((daemon, activity, observed_tunnel)), secure) => {
-                        self.apply_secure_observation(secure);
+                        self.apply_secure_observation(*secure);
                         if self
                             .managed_daemon
                             .as_ref()
@@ -1290,7 +1290,7 @@ impl<'a> App<'a> {
                         }
                     }
                     EngineEvent::Probe(Err(_), secure) => {
-                        self.apply_secure_observation(secure);
+                        self.apply_secure_observation(*secure);
                         self.clear_pairing_context();
                         self.managed_daemon = None;
                         self.restart_selected = None;

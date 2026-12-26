@@ -690,7 +690,7 @@ impl Wire {
         let id = read_word(&self.inbound, 0)?;
         let tag = read_word(&self.inbound, 4)?;
         let size = (tag >> 16) as usize;
-        if id == 0 || size % 4 != 0 || !(8..=MAX_MESSAGE).contains(&size) {
+        if id == 0 || !size.is_multiple_of(4) || !(8..=MAX_MESSAGE).contains(&size) {
             self.broken = true;
             return Err(PointerError::Protocol);
         }

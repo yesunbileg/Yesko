@@ -122,7 +122,16 @@ pub(crate) fn discover_result(instructions: &str) -> Value {
 }
 
 pub(crate) fn list_result(tools: Vec<Value>) -> Value {
-    complete(json!({"tools": tools, "ttlMs": 0, "cacheScope": "private"}))
+    let mut result = tool_list(tools);
+    result["ttlMs"] = json!(0);
+    result["cacheScope"] = json!("private");
+    complete(result)
+}
+
+pub(crate) fn tool_list(tools: Vec<Value>) -> Value {
+    let mut result = json!({});
+    result["tools"] = Value::Array(tools);
+    result
 }
 
 /// Keep the backend data and errors, adding only modern wire metadata.
@@ -142,12 +151,27 @@ pub(crate) fn complete(mut value: Value) -> Value {
 }
 
 pub(crate) fn reply(id: Value, value: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": value})
+    // json! serializes interpolated values again, including entire screenshot strings.
+    let mut response = json!({"jsonrpc": "2.0"});
+    response["id"] = id;
+    response["result"] = value;
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_and_reply_move_large_payloads_without_copying() {
+        let payload = "x".repeat(1024 * 1024);
+        let original = payload.as_ptr();
+        let reply = reply(json!(1), list_result(vec![Value::String(payload)]));
+        assert_eq!(
+            reply["result"]["tools"][0].as_str().unwrap().as_ptr(),
+            original
+        );
+    }
 
     fn params() -> Value {
         json!({"_meta": {(VERSION_KEY): VERSION, (CLIENT_CAPABILITIES): {}}})

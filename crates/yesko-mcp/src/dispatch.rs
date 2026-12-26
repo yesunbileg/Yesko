@@ -2,7 +2,7 @@
 //! This module does not grant access to desktop operations.
 use crate::{
     activity::{Ledger, Outcome, Route},
-    modern_mcp,
+    modern_mcp::{self, reply as result},
     session_core::SessionBinding,
 };
 use serde_json::{json, Value};
@@ -433,7 +433,7 @@ impl Registry {
         Ok(value)
     }
     fn list(&self) -> Value {
-        json!({"tools":self.descriptors()})
+        modern_mcp::tool_list(self.descriptors())
     }
 }
 
@@ -461,9 +461,6 @@ pub(crate) fn initialize_result(params: &Value, instructions: &str) -> Option<Va
     }))
 }
 
-fn result(id: Value, value: Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"result":value})
-}
 fn id_key(id: &Value) -> Option<String> {
     if id.is_string() || id.as_i64().is_some() || id.as_u64().is_some() {
         Some(id.to_string())
@@ -544,30 +541,31 @@ fn execute_work<W: Write>(
     pending: &Pending,
     writer: &Mutex<&mut W>,
 ) -> io::Result<()> {
-    let mut response = error(work.id.clone(), -32800, "Request cancelled");
-    if !work.context.is_cancelled() {
+    let value = (!work.context.is_cancelled()).then(|| {
         let outcome = registry.invoke(&work.name, work.args, &work.context, true);
         let value = outcome.unwrap_or_else(ToolFailure::result);
-        response = if work.modern {
-            modern_mcp::reply(work.id.clone(), modern_mcp::complete(value))
+        if work.modern {
+            modern_mcp::complete(value)
         } else {
-            result(work.id.clone(), value)
-        };
-    }
+            value
+        }
+    });
     // Linearize completion against cancellation. No automatic replay.
     let mut active = pending.lock().map_err(|_| poisoned())?;
     active.remove(&work.key);
-    if work.context.is_cancelled() {
+    let response = if let Some(value) = value.filter(|_| !work.context.is_cancelled()) {
+        result(work.id, value)
+    } else {
         if work.modern {
             // A modern stdio cancellation ends the request without a reply.
             return Ok(());
         }
-        response = error(
+        error(
             work.id,
             -32800,
             "Request cancelled; inspect state before retrying a change",
-        );
-    }
+        )
+    };
     send(writer, &response)
 }
 

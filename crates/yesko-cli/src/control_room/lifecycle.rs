@@ -671,7 +671,7 @@ fn isolated_secure_services(
     supervisor_gid: u32,
 ) -> Option<(SecureServices, Option<u64>)> {
     let runtime = private_runtime(owner).ok()?;
-    if runtime != PathBuf::from(format!("/run/user/{owner}")) {
+    if runtime != Path::new(&format!("/run/user/{owner}")) {
         return None;
     }
     for fragment in [

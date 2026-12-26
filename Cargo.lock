@@ -1183,6 +1183,7 @@ dependencies = [
  "image",
  "libc",
  "memchr",
+ "png",
  "serde",
  "serde_json",
  "sha2",

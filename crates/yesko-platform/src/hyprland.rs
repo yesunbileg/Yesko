@@ -1109,6 +1109,15 @@ impl<R: Runner> Hyprland<R> {
     }
 }
 
+impl Hyprland<CommandRunner> {
+    pub fn wayland_endpoint(
+        &self,
+        deadline: Instant,
+    ) -> Result<(std::path::PathBuf, String, u32), Error> {
+        self.runner.wayland_endpoint(deadline)
+    }
+}
+
 #[cfg(test)]
 mod input_point_tests {
     use super::*;
@@ -1128,14 +1137,5 @@ mod input_point_tests {
         let clients = json!([target.clone(),{"address":"0x2","at":[120,120],"size":[50,50],"mapped":true,"hidden":false,"visible":true}]);
         assert!(input_geometry(&target, &clients, &mon, [130, 130]).is_err());
         assert!(input_geometry(&target, &clients, &mon, [200, 200]).is_ok());
-    }
-}
-
-impl Hyprland<CommandRunner> {
-    pub fn wayland_endpoint(
-        &self,
-        deadline: Instant,
-    ) -> Result<(std::path::PathBuf, String, u32), Error> {
-        self.runner.wayland_endpoint(deadline)
     }
 }

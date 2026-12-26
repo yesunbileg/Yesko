@@ -77,7 +77,7 @@ fn error(id: Value, code: i32, text: &str) -> Reply {
     Reply::Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":text}}))
 }
 fn result(id: Value, value: Value) -> Reply {
-    Reply::Json(json!({"jsonrpc":"2.0","id":id,"result":value}))
+    Reply::Json(modern_mcp::reply(id, value))
 }
 
 impl RemoteHost {
@@ -262,7 +262,7 @@ impl RemoteHost {
                         &verify,
                         &allowed,
                     );
-                    Ok(result(id, json!({"tools":tools})))
+                    Ok(result(id, modern_mcp::tool_list(tools)))
                 }
                 "tools/call" => {
                     let Some(name) = p.get("name").and_then(Value::as_str) else {

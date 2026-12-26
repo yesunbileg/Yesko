@@ -252,17 +252,18 @@ fn build_web_registry_for(
     file_mutations::register(&mut reg, &root, backups, isolated_owner_root)?;
     read_capabilities::register_shared(
         &mut reg,
-        root,
+        crate::async_search::AsyncSearch {
+            root,
+            state: cfg.state_dir,
+            worker: cfg.search_worker,
+            fixed_directories: confined_search
+                .then_some(cfg.isolated_policy.as_ref())
+                .flatten()
+                .map(|policy| Arc::new(policy.allowed_directories.clone())),
+        },
         cfg.image_worker,
-        cfg.state_dir,
-        cfg.search_worker,
         false,
-        confined_search
-            .then_some(cfg.isolated_policy.as_ref())
-            .flatten()
-            .map(|policy| Arc::new(policy.allowed_directories.clone())),
         isolated_owner_root,
-        || Ok(()),
     )?;
     if confined_search {
         private_modules::register(&mut reg, true)?;

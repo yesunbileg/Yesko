@@ -481,6 +481,25 @@ pub fn omni_search_args(
     Ok(a)
 }
 
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+}
+
+/// Prefer the system package, then a local installation. Never search PATH
+/// or the caller's workspace for a program to run on behalf of Web clients.
+/// A missing binary is reported only when starting an unconfined search.
+pub fn system_ripgrep() -> PathBuf {
+    choose_ripgrep(Path::new("/usr/bin/rg"), Path::new("/usr/local/bin/rg"))
+}
+
+fn choose_ripgrep(default: &Path, local: &Path) -> PathBuf {
+    if !is_executable(default) && is_executable(local) {
+        local.into()
+    } else {
+        default.into()
+    }
+}
+
 pub struct SearchStore {
     root: PathBuf,
     allowed: Vec<PathBuf>,
@@ -568,7 +587,8 @@ impl SearchStore {
     pub fn with_confined_workspace(mut self) -> io::Result<Self> {
         use crate::workspace_policy::{is_isolated_owner_private_path, state_can_be_inside_root};
         let owner_filesystem = self.root == Path::new("/");
-        if (self.state.starts_with(&self.root) && !state_can_be_inside_root(&self.root, &self.state))
+        if (self.state.starts_with(&self.root)
+            && !state_can_be_inside_root(&self.root, &self.state))
             || self.root.starts_with(&self.state)
             || self
                 .state
@@ -797,9 +817,7 @@ impl SearchStore {
         }
         if self.confined {
             confined::validate_matcher(&q)?;
-        } else if !fs::metadata(&self.rg)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-        {
+        } else if !is_executable(&self.rg) {
             return Err(rejected(
                 "Search requires an executable ripgrep at the configured path",
             ));
@@ -1023,16 +1041,18 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
     ensure_state(state)?;
     let file = |suffix: &str| state.join(format!("{id}.{suffix}"));
     let result = (|| -> io::Result<i32> {
-        let m: Meta = load_json(&file("json"))?;
-        if m.id != id || !matches!(m.kind.as_str(), "search" | confined::KIND) {
-            return Err(invalid("Invalid worker metadata"));
-        }
         let mut payload = Vec::new();
         io::stdin()
             .take(META_CAP as u64 + 1)
             .read_to_end(&mut payload)?;
         if payload.len() > META_CAP {
             return Err(invalid("Search request too large"));
+        }
+        // Sending the query follows the launcher's atomic metadata replacement.
+        // Opening the old inode earlier can race unlink and fail the link check.
+        let m: Meta = load_json(&file("json"))?;
+        if m.id != id || !matches!(m.kind.as_str(), "search" | confined::KIND) {
+            return Err(invalid("Invalid worker metadata"));
         }
         let (q, private_scope) = if m.kind == confined::KIND {
             let request: confined::Request = serde_json::from_slice(&payload).map_err(other)?;
@@ -1133,8 +1153,22 @@ pub fn run_worker(state: &Path, id: &str, rg: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod bounded_page_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn ripgrep_resolution_prefers_the_system_executable_and_skips_directories() {
+        let executable = std::env::current_exe().unwrap();
+        let directory = executable.parent().unwrap();
+        let missing = executable.join("rg");
+        assert_eq!(
+            choose_ripgrep(&executable, Path::new("/bin/sh")),
+            executable
+        );
+        assert_eq!(choose_ripgrep(directory, &executable), executable);
+        assert_eq!(choose_ripgrep(&missing, &executable), executable);
+        assert_eq!(choose_ripgrep(&missing, directory), missing);
+    }
 
     #[test]
     fn page_keeps_only_requested_complete_records() {

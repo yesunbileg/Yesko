@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
-    path::{Component, Path, PathBuf},
+    path::{Component, PathBuf},
     sync::Arc,
 };
 use yesko_contract::mcp::{text_result, validate_tool};
@@ -112,7 +112,7 @@ impl AsyncSearch {
                 .unwrap_or_else(|| vec![self.root.clone()]),
             &self.state,
             self.worker.clone(),
-            Path::new("/usr/bin/rg").into(),
+            yesko_exec::search::system_ripgrep(),
         )?;
         if self.fixed_directories.is_some() {
             store.with_confined_workspace()

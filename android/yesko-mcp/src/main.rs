@@ -55,7 +55,10 @@ fn read_frame(reader: &mut impl BufRead) -> io::Result<Frame> {
 }
 
 fn reply(id: Value, value: Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"result":value})
+    let mut response = json!({"jsonrpc":"2.0"});
+    response["id"] = id;
+    response["result"] = value;
+    response
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -63,7 +66,9 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 fn tool_ok(value: Value) -> Value {
-    json!({"content":[{"type":"text","text":value.to_string()}]})
+    let mut result = json!({"content":[{"type":"text"}]});
+    result["content"][0]["text"] = Value::String(value.to_string());
+    result
 }
 
 fn tool_error(message: &str) -> Value {
@@ -240,21 +245,36 @@ fn list_files(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
             continue;
         }
         let kind = entry.file_type().map_err(|_| "Cannot inspect entry")?;
-        entries.push(json!({
-            "name": entry.file_name().to_string_lossy(),
-            "kind": if kind.is_dir() { "directory" } else if kind.is_file() { "file" } else { "other" }
-        }));
+        let kind = if kind.is_dir() {
+            "directory"
+        } else if kind.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        entries.push((entry.file_name(), kind));
     }
-    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let total = entries.len();
     let start = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
-    let selected: Vec<Value> = entries
-        .into_iter()
-        .skip(start)
-        .take(limit as usize)
-        .collect();
-    let next = start.checked_add(selected.len()).filter(|v| *v < total);
-    Ok(json!({"path":dir,"entries":selected,"total":total,"nextOffset":next}))
+    let end = (start + limit as usize).min(total);
+    // Credential filtering excludes non-UTF8 names. Partition in the same byte
+    // order as the wire names, then sort and build JSON only for this page.
+    if end < total {
+        entries.select_nth_unstable(end);
+    }
+    if start > 0 && start < end {
+        entries[..end].select_nth_unstable(start);
+    }
+    entries[start..end].sort_unstable();
+    let next = (end < total).then_some(end);
+    let mut result = json!({"path":dir,"total":total,"nextOffset":next});
+    result["entries"] = Value::Array(
+        entries[start..end]
+            .iter()
+            .map(|(name, kind)| json!({"name":name.to_string_lossy(),"kind":kind}))
+            .collect(),
+    );
+    Ok(result)
 }
 
 fn read_file(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
@@ -284,7 +304,9 @@ fn read_file(cfg: &Config, args: &Value) -> Result<Value, &'static str> {
     if content.contains('\0') {
         return Err("Binary content is not supported");
     }
-    Ok(json!({"path":resolved,"sizeBytes":content.len(),"content":content}))
+    let mut result = json!({"path":resolved,"sizeBytes":content.len()});
+    result["content"] = Value::String(content);
+    Ok(result)
 }
 
 fn tools_list() -> Value {
@@ -526,6 +548,34 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn listing_partitions_visible_entries_before_building_pages() {
+        let f = Fixture::new();
+        for name in ["雪", "b", "a", ".env", "d", "c"] {
+            fs::write(f.0.join(name), b"").unwrap();
+        }
+        for offset in 0..=6 {
+            let page = list_files(&f.cfg(), &json!({"offset":offset,"limit":2})).unwrap();
+            let expected: Vec<_> = ["a", "b", "c", "d", "雪"]
+                .into_iter()
+                .skip(offset)
+                .take(2)
+                .collect();
+            let names: Vec<_> = page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, expected);
+            assert_eq!(page["total"], 5);
+            assert_eq!(
+                page["nextOffset"],
+                json!((offset + 2 < 5).then_some(offset + 2))
+            );
+        }
     }
 
     #[test]
