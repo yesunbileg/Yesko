@@ -193,7 +193,7 @@ UD, Local or Tailscale units or keys.
 
    | From | Destination | Owner / mode |
    | --- | --- | --- |
-   | Verified native release | `/usr/local/libexec/yesko-secure-tunnel/{Yesko,yesko-native-worker,yesko-search-worker,yesko-image-worker}` | root:root 0755 |
+   | Verified native release | `/usr/local/libexec/yesko-secure-tunnel/Yesko` | root:root 0755 |
    | Verified official runtime binary | `/usr/local/libexec/yesko-secure-tunnel/tunnel-client-runtime` | root:root 0755 |
    | Staged `client.yaml` | `/etc/yesko-secure-tunnel/client.yaml` | root:root 0644 |
    | Staged `profile.json` and `workspace-policy.json` | `/etc/yesko-secure-worker/` (same names) | root:desktop-primary-group 0640 |
@@ -207,8 +207,8 @@ UD, Local or Tailscale units or keys.
    root-owned directories with no nonroot write permission. Use a
    root-owned 0755 `/etc/yesko-secure-worker` directory; the two 0640 files
    inside are read-only to the non-root worker and its ordinary commands.
-   The registry worker binaries must be from the same verified Yesko release, with
-   the expected exact filenames. Verify checksums before placing them.
+   Verify the Yesko checksum before installation. The registry launches
+   isolated worker subprocesses from this same executable.
    Refuse conflicting files rather than overwrite another installation.
    A root operator must review a private root-owned snapshot of the units
    before installing or loading them; never execute a system unit directly

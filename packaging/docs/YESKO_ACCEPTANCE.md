@@ -64,8 +64,8 @@ dependency. OmniMCP is a contract reference, not a second service.
   one active Rust build slot. Record the exact revision and toolchain. Do
   not relabel environment-blocked tests as passed. Local native fixtures
   need Unix sockets; background search requires `/usr/bin/rg` or `/usr/local/bin/rg`.
-- Verify all same-release executable digests before selecting a candidate.
-  Confirm both launchers resolve to siblings and that the previous release
+- Verify the executable digest before selecting a candidate.
+  Confirm legacy launchers resolve to Yesko and that the previous release
   can be selected again. Selecting a release on disk never proves the
   running daemon changed. Follow the [pilot procedure](YESKO_PILOT.md).
 - Retired ChatGPT Direct API/agent, SQLite, and MCP status tools remain

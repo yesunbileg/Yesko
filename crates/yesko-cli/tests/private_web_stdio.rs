@@ -18,7 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use yesko_mcp::{
+use yesko_daemon::{
     daemon::web_tunnel_route,
     http_policy::TOOLS_SCOPE,
     remote_http::{self, owner_decide, owner_pending, Gateway, WebConfig},

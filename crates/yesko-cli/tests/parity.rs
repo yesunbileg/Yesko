@@ -1,7 +1,7 @@
 use serde_json::json;
-use yesko_cli::terminal::{dispatch_input, render, Input};
-use yesko_cli::tui::{Effect, Page, State};
-use yesko_cli::{parse_gpt, parse_omni, rpc_exit, Cli, Gpt, Worker};
+use yesko_core::contract::cli::{parse_gpt, parse_omni, rpc_exit, Cli, Gpt, Worker};
+use yesko_tui::terminal::{dispatch_input, render, Input};
+use yesko_tui::tui::{Effect, Page, State};
 
 fn args(s: &[&str]) -> Vec<String> {
     s.iter().map(|s| (*s).to_owned()).collect()

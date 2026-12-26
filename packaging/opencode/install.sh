@@ -59,8 +59,8 @@ cp -a "$script_dir/tsconfig.json" "$stage/tsconfig.json"
 cp -a "$script_dir/src/index.ts" "$stage/src/index.ts"
 
 # Verify and record the binary before publishing the staged package.
-python3 - "$script_dir" "$stage" <<'PY'
-import json, os, shutil, subprocess, sys, tempfile
+python3 -B - "$script_dir" "$stage" <<'PY'
+import json, os, shutil, sys, tempfile
 from pathlib import Path
 
 script_dir = Path(sys.argv[1])
@@ -71,6 +71,11 @@ def find_binary():
     if env_bin:
         return env_bin if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK) else None
     candidates = [
+        shutil.which("Yesko"),
+        str(Path.home() / ".local/bin/Yesko"),
+        "/usr/local/bin/Yesko",
+        str(script_dir.parent.parent / "target/release/Yesko"),
+        str(script_dir.parent.parent / "target/debug/Yesko"),
         str(Path.home() / ".local/bin/yesko-mcp"),
         "/usr/local/bin/yesko-mcp",
         shutil.which("yesko-mcp"),
@@ -89,43 +94,16 @@ if not binary_found:
     print("mcp_connected=false")
     print("test_dispatch_ok=false")
     print("ready=false")
-    print("Yesko OpenCode plugin requires yesko-mcp binary (set YESKO_MCP_BIN or install yesko-mcp).", file=sys.stderr)
+    print("Yesko OpenCode plugin requires Yesko binary (set YESKO_MCP_BIN or install Yesko).", file=sys.stderr)
     sys.exit(127)
 binary = str(Path(binary).resolve())
 
-mcp_connected = False
-test_dispatch_ok = False
-with tempfile.TemporaryDirectory(prefix="yesko-opencode-verify-") as root:
-    packet = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"protocolVersion": "2025-03-26",
-                    "clientInfo": {"name": "yesko-opencode-installer", "version": "0.3.0"},
-                    "capabilities": {}}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-          "params": {"name": "capture_screenshot", "arguments": {
-              "target": {"kind": "region", "x": 0, "y": 0, "width": 0, "height": 1}}}},
-    ]
-    proc = subprocess.run(
-        [binary, "--root", root],
-        input="\n".join(json.dumps(p) for p in packet) + "\n",
-        text=True, capture_output=True, timeout=12,
-    )
-    if proc.returncode == 0:
-        rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        r2 = next((r for r in rows if r.get("id") == 2), {})
-        tools = r2.get("result", {}).get("tools", [])
-        mcp_connected = {t.get("name") for t in tools} == {
-            "Blender", "Messenger",
-            "app_launch", "app_list", "capture_screenshot",
-            "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
-            "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
-        }
-        r3 = next((r for r in rows if r.get("id") == 3), {})
-        res3 = r3.get("result", {})
-        test_dispatch_ok = res3.get("isError") is True and (
-            res3.get("content") == [{"type": "text", "text": "Invalid tool arguments."}])
+sys.path.insert(0, str(script_dir.parent))
+from local_probe import probe
+
+with tempfile.TemporaryDirectory(prefix="yesko-verify-") as root:
+    prefix = ["mcp"] if Path(binary).name == "Yesko" else []
+    mcp_connected, test_dispatch_ok = probe([binary, *prefix, "--root", root], root, os.environ)
 
 ready = binary_found and mcp_connected and test_dispatch_ok
 print(f"mcp_connected={str(mcp_connected).lower()}")

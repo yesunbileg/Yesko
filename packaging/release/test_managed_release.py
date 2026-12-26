@@ -46,12 +46,14 @@ class ManagedReleaseTests(unittest.TestCase):
         self.assertFalse(result["service_changed"])
         return sha
 
-    def test_staging_never_selects_and_validates_the_complete_sibling_inventory(self):
+    def test_staging_never_selects_and_installs_one_executable(self):
         sha = self.stage("A")
         self.assertEqual(list(self.store.iterdir()), [self.store / sha])
         self.assertFalse((self.store / "current").is_symlink())
-        self.assertEqual(set(p.name for p in (self.store / sha / "bin").iterdir()),
-                         set(c.candidate_bins(True, True)))
+        folder = self.store / sha / "bin"
+        self.assertEqual({p.name for p in folder.iterdir() if not p.is_symlink()}, {"Yesko"})
+        for alias in release.ALIASES:
+            self.assertEqual((folder / alias).readlink(), Path("Yesko"))
         self.assertFalse((self.store / sha / "source").exists())
 
     def test_one_selection_pointer_keeps_stable_launchers_together_and_rolls_back(self):
@@ -61,39 +63,38 @@ class ManagedReleaseTests(unittest.TestCase):
         for name in ("Yesko", "yeskod"):
             (launchers / name).symlink_to(self.store / "current" / "bin" / name)
 
-        def assert_siblings(sha):
+        def assert_launchers(sha):
             cli = (launchers / "Yesko").resolve(strict=True)
             daemon = (launchers / "yeskod").resolve(strict=True)
             self.assertEqual(cli.parent, self.store / sha / "bin")
-            self.assertEqual(daemon, cli.with_name("yeskod"))
+            self.assertEqual(daemon, cli)
             self.assertEqual(Path((self.store / "current").readlink()), Path(sha))
 
         selected = release.select(first, self.store)
         self.assertIsNone(selected["previous_sha256"])
         self.assertFalse(selected["service_changed"])
-        assert_siblings(first)
+        assert_launchers(first)
         self.assertEqual(release.select(second, self.store)["previous_sha256"], first)
-        assert_siblings(second)
+        assert_launchers(second)
         self.assertEqual(release.select(first, self.store)["previous_sha256"], second)
-        assert_siblings(first)
+        assert_launchers(first)
         self.assertTrue((self.store / second).is_dir())
 
     def test_bad_hash_incomplete_or_debug_archive_never_publishes(self):
         archive, _ = self.fixture("A")
         with self.assertRaisesRegex(ValueError, "archive SHA256"):
             release.stage(archive, "0" * 64, self.store)
-        for archive, sha in (self.fixture("debug", profile="debug"),
-                             self.fixture("standalone", daemon=False)):
-            with self.assertRaisesRegex(ValueError, "schema 2 release"):
-                release.stage(archive, sha, self.store)
+        archive, sha = self.fixture("debug", profile="debug")
+        with self.assertRaisesRegex(ValueError, "schema 2 or 3 release"):
+            release.stage(archive, sha, self.store)
         self.assertEqual(list(self.store.iterdir()), [])
 
-    def test_existing_stage_is_preserved_and_missing_worker_does_not_switch(self):
+    def test_existing_stage_is_preserved_and_missing_executable_does_not_switch(self):
         first = self.stage("A")
         release.select(first, self.store)
         archive, second = self.fixture("B")
         release.stage(archive, second, self.store)
-        worker = self.store / second / "bin" / "yesko-native-worker"
+        worker = self.store / second / "bin" / "Yesko"
         worker.unlink()
         with self.assertRaisesRegex(ValueError, "already staged"):
             release.stage(archive, second, self.store)
@@ -101,6 +102,35 @@ class ManagedReleaseTests(unittest.TestCase):
             release.select(second, self.store)
         self.assertFalse(worker.exists())
         self.assertEqual((self.store / "current").readlink(), Path(first))
+
+    def test_selection_rejects_redirected_worker_alias(self):
+        sha = self.stage("redirect")
+        link = self.store / sha / "bin" / "yesko-image-worker"
+        link.unlink()
+        link.symlink_to("/bin/true")
+        with self.assertRaisesRegex(ValueError, "alias"):
+            release.select(sha, self.store)
+        self.assertFalse((self.store / "current").is_symlink())
+
+    def test_selection_preserves_rollback_to_legacy_daemon_inventory(self):
+        current = self.stage("new")
+        release.select(current, self.store)
+        sha = "e" * 64
+        directory = self.store / sha
+        directory.mkdir(mode=0o700)
+        binaries = directory / "bin"
+        binaries.mkdir(mode=0o700)
+        hashes = {}
+        for name in c.LEGACY_DAEMON:
+            path = binaries / name
+            path.write_text(name)
+            path.chmod(0o755)
+            hashes[name] = c.file_hash(path)
+        receipt = directory / release.RECEIPT
+        receipt.write_bytes(c.canonical({"archive_sha256": sha, "executables": hashes}))
+        receipt.chmod(0o600)
+        self.assertEqual(release.select(sha, self.store)["previous_sha256"], current)
+        self.assertEqual(release.select(current, self.store)["previous_sha256"], sha)
 
     def test_selection_rechecks_same_size_contents(self):
         first = self.stage("A")
@@ -117,7 +147,7 @@ class ManagedReleaseTests(unittest.TestCase):
         first, second = self.stage("A"), self.stage("B")
         release.select(first, self.store)
         release.select(second, self.store)
-        (self.store / second / "bin" / "yeskod").unlink()
+        (self.store / second / "bin" / "Yesko").unlink()
         self.assertEqual(release.select(first, self.store)["previous_sha256"], second)
         self.assertEqual((self.store / "current").readlink(), Path(first))
         self.assertTrue((self.store / second).is_dir())

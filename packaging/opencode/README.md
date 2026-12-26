@@ -4,8 +4,8 @@ For OpenCode v2.4.6. The plugin registers Yesko's Local screenshot and Hyprland 
 
 ## Install
 
-1. Build `yesko-mcp` and `yesko-image-worker` using the [workspace build command](../../docs/README-full.md#codex-and-opencode-plugin-qa).
-2. Set `YESKO_MCP_BIN=/absolute/path/to/yesko-mcp` if the installer cannot find your build or an installed binary.
+1. Build `Yesko` using the [workspace build command](../../docs/README-full.md#codex-and-opencode-plugin-qa).
+2. Set `YESKO_MCP_BIN=/absolute/path/to/Yesko` if the installer cannot find your build or an installed binary.
 3. Run `sh packaging/opencode/install.sh`.
 4. Use `/reload` if the plugin has not appeared in OpenCode.
 
@@ -21,4 +21,9 @@ Unit tests: `cd packaging/opencode && bun test ./tests/plugin.test.ts`.
 
 Update: `sh packaging/opencode/update.sh`. Uninstall: `sh packaging/opencode/uninstall.sh`.
 
-OpenCode starts `yesko-mcp` for the active workspace. It uses its own file, search and terminal tools for development.
+OpenCode starts `Yesko mcp` for the active workspace. It uses its own file, search and terminal tools for development.
+
+Set `YESKO_MCP_GROUPED=1` in the environment of the installer and client to
+group desktop tools under `desktop_look` and `desktop_act`. Use the operation
+names in the advertised schema, for example `{"call":{"op":"snapshot"}}`
+with `desktop_look`. Leave the variable unset for individual desktop tools.

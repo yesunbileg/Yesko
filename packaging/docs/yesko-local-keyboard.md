@@ -50,7 +50,7 @@ have a separate 500 ms deadline. The adapter must honor every deadline.
 The synthetic fixture has no desktop dependencies:
 
 ```sh
-cargo test --locked -p yesko-platform --test keyboard_tap
+cargo test --locked -p yesko-core --test platform_keyboard_tap
 ```
 
 Promotion requires a separately authorized, isolated test session proving

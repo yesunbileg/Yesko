@@ -11,13 +11,13 @@ import {
 } from "../src/index.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
-const YESKO_BIN = path.resolve(process.env.YESKO_MCP_BIN || path.join(REPO_ROOT, "target/debug/yesko-mcp"));
+const YESKO_BIN = path.resolve(process.env.YESKO_MCP_BIN || path.join(REPO_ROOT, "target/debug/Yesko"));
 
 describe("Yesko OpenCode native plugin", () => {
   test("does not select a repo-local executable from the current directory", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "yesko-repo-binary-"));
     const previous = { cwd: process.cwd(), path: process.env.PATH, home: process.env.HOME, bin: process.env.YESKO_MCP_BIN };
-    const fakeBin = path.join(root, "target/debug/yesko-mcp");
+    const fakeBin = path.join(root, "target/debug/Yesko");
     fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
     fs.writeFileSync(fakeBin, "#!/bin/sh\\nexit 0\\n", { mode: 0o755 });
     try {
@@ -25,7 +25,7 @@ describe("Yesko OpenCode native plugin", () => {
       process.env.PATH = "/nonexistent";
       process.env.HOME = root;
       delete process.env.YESKO_MCP_BIN;
-      expect(() => resolveYeskoBinary()).toThrow("yesko-mcp Rust binary not found");
+      expect(() => resolveYeskoBinary()).toThrow("Yesko Rust binary not found");
     } finally {
       process.chdir(previous.cwd);
       if (previous.path === undefined) delete process.env.PATH; else process.env.PATH = previous.path;
@@ -55,19 +55,25 @@ describe("Yesko OpenCode native plugin", () => {
     try {
       expect(plugin.client.isLoaded()).toBe(true);
       expect(plugin.skippedDuplicateRegistration).toBe(false);
-      expect(Object.keys(plugin.tools).sort()).toEqual([
+      const grouped = process.env.YESKO_MCP_GROUPED === "1";
+      expect(Object.keys(plugin.tools).sort()).toEqual(grouped ? [
+        "yesko_Blender", "yesko_Messenger", "yesko_desktop_act", "yesko_desktop_look",
+      ] : [
         "yesko_Blender", "yesko_Messenger",
         "yesko_app_launch", "yesko_app_list", "yesko_capture_screenshot",
         "yesko_desktop_click", "yesko_desktop_drag", "yesko_desktop_keyboard", "yesko_desktop_snapshot",
         "yesko_desktop_ui", "yesko_desktop_ui_action", "yesko_desktop_wait", "yesko_desktop_zoom", "yesko_window_action",
       ]);
-      const invalidCapture = await plugin.client.callTool("capture_screenshot", {
+      const look = (name: string, op: string, args: Record<string, unknown>) =>
+        grouped ? plugin.client.callTool("desktop_look", {call: {op, ...args}})
+                : plugin.client.callTool(name, args);
+      const invalidCapture = await look("capture_screenshot", "screenshot", {
         target: { kind: "region", x: 0, y: 0, width: 0, height: 1 },
       });
       expect(invalidCapture.isError).toBe(true);
       expect(invalidCapture.content).toEqual([{ type: "text", text: "Invalid tool arguments." }]);
 
-      const invalidZoom = await plugin.client.callTool("desktop_zoom", {
+      const invalidZoom = await look("desktop_zoom", "zoom", {
         x: 0, y: 0, width: 0,
       });
       expect(invalidZoom.isError).toBe(true);
@@ -202,7 +208,7 @@ describe("Yesko OpenCode native plugin", () => {
       });
       expect(store.get("yesko")).toEqual({
         type: "local",
-        command: [YESKO_BIN, "--root", tmp],
+        command: [YESKO_BIN, ...(path.basename(YESKO_BIN) === "Yesko" ? ["mcp"] : []), "--root", tmp],
       });
 
       const custom = { type: "local" as const, command: ["/custom/yesko-mcp"] };

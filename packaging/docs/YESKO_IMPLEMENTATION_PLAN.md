@@ -10,7 +10,7 @@ Pinned source: Yesko 3f3f59c6d13e11164bd90ecbeed53e5bd01de92d; UD 095911cb7d46b1
 OpenCode / Codex -> Yesko mcp --socket -> owner-private Unix socket
 Web AI -> authenticated transport -> loopback HTTP
                                                     |
-                           yeskod (one foreground native process)
+                           Yesko daemon (one foreground native process)
                            shared handlers + effect coordination
                            Local / Web schema profiles
 ```
@@ -67,7 +67,7 @@ Web AI -> authenticated transport -> loopback HTTP
 - [x] Bounded owner-local structural AT-SPI observer foundation: four synthetic bus/wire tests; no live MCP registration or content reads. Seven synthetic keyboard transaction tests; no live input driver. See [keyboard gate](yesko-local-keyboard.md) and [pointer gate](yesko-native-pointer-gate.md). Hyprland seat selection and output/foreground fencing are not proved; keep live pointer/keyboard disabled pending a compositor-backed solution. These foundations do not claim desktop parity.
 
 ### D. Web terminal/file/search parity
-- [ ] Verify staged truthful asynchronous search stop, bounded elapsed time, live output and retained results. `cargo test --locked -p yesko-exec --test search`.
+- [ ] Verify staged truthful asynchronous search stop, bounded elapsed time, live output and retained results. `cargo test --locked -p yesko-cli --test exec_search`.
 - [ ] Verify native durable PTY/job reconnect and scoped file operations; Local does not duplicate host client's generic terminal/files.
 - [ ] Optional native local provider adapter for authorized OpenCode/codex exec; not ChatGPT agent. Verify integration before enabling.
 

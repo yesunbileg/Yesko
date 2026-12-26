@@ -278,7 +278,9 @@ def measure(args):
     def verify(child, snapshot):
         verify_executable(Path(f"/proc/{child.pid}/exe"), snapshot)
 
-    daemon_exec = snapshot_executable(args.yeskod)
+    daemon_binary = args.yeskod or args.shim
+    daemon_command = [daemon_binary] + (["daemon"] if daemon_binary.name == "Yesko" else [])
+    daemon_exec = snapshot_executable(daemon_binary)
     shim_exec = snapshot_executable(args.shim)
     baseline_exec = (
         snapshot_executable(args.inline_baseline) if args.inline_baseline is not None else None
@@ -296,7 +298,7 @@ def measure(args):
         endpoint = runtime / "yesko.sock"
         started = time.perf_counter_ns()
         daemon = stack.enter_context(
-            launch([args.yeskod, "--root", root, "--socket", endpoint], root, runtime)
+            launch([*daemon_command, "--root", root, "--socket", endpoint], root, runtime)
         )
         await_socket(daemon, endpoint)
         confirm_peer_pid(daemon, endpoint)
@@ -394,7 +396,7 @@ def measure(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--yeskod", type=executable, required=True)
+    parser.add_argument("--yeskod", type=executable, help="Optional daemon override (default: --shim daemon)")
     parser.add_argument("--shim", type=executable, required=True, help="New Yesko binary")
     parser.add_argument(
         "--inline-baseline", type=executable,

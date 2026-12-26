@@ -1,0 +1,442 @@
+use serde_json::json;
+use std::{net::IpAddr, sync::atomic::AtomicBool};
+use yesko_daemon::http_policy::*;
+
+const RESOURCE: &str = "https://synthetic.example/mcp";
+fn policy(scope: &str, full: bool) -> HttpPolicy {
+    HttpPolicy::new(RESOURCE, scope, full).unwrap()
+}
+fn claims() -> Claims {
+    Claims {
+        client_id: "synthetic".into(),
+        resource: RESOURCE.into(),
+        expires_at: 200.0,
+        scopes: vec![TOOLS_SCOPE.into()],
+    }
+}
+fn req() -> Request<'static> {
+    Request {
+        peer: "127.0.0.1".parse::<IpAddr>().unwrap(),
+        host: Some("synthetic.example"),
+        target: "/mcp",
+        origin_present: false,
+        method: "POST",
+        authorization: Some("Bearer synthetic-token"),
+        content_type: Some("application/json; charset=utf-8"),
+        body: b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+    }
+}
+fn verify(_: &str) -> Option<Claims> {
+    Some(claims())
+}
+fn allow(id: &str) -> bool {
+    id == "synthetic"
+}
+fn rejected(r: Request<'_>, status: u16) {
+    let p = policy(TOOLS_SCOPE, true);
+    assert_eq!(
+        p.admit(&r, 100.0, verify, allow).err().unwrap().status,
+        status
+    );
+}
+#[test]
+fn resource_scope_and_boundary() {
+    for bad in [
+        "http://synthetic.example/mcp",
+        "https://synthetic.example/mcp?",
+        "https://user@synthetic.example/mcp",
+        "https://synthetic.example/other",
+        "https://synthetic.example/mcp#",
+    ] {
+        assert!(HttpPolicy::new(bad, TOOLS_SCOPE, true).is_err(), "{bad}");
+    }
+    assert!(HttpPolicy::new(RESOURCE, "ud:status", true).is_err());
+    let p = policy(TOOLS_SCOPE, true);
+    assert!(matches!(
+        p.admit(&req(), 100.0, verify, allow).unwrap(),
+        Admission::Mcp(_)
+    ));
+    rejected(
+        Request {
+            peer: "192.0.2.1".parse().unwrap(),
+            ..req()
+        },
+        403,
+    );
+    rejected(
+        Request {
+            host: Some("evil.example"),
+            ..req()
+        },
+        403,
+    );
+    rejected(
+        Request {
+            origin_present: true,
+            ..req()
+        },
+        403,
+    );
+    rejected(
+        Request {
+            method: "GET",
+            ..req()
+        },
+        405,
+    );
+    rejected(
+        Request {
+            authorization: Some("Bearer bad token"),
+            ..req()
+        },
+        401,
+    );
+    rejected(
+        Request {
+            content_type: Some("application/jsonx"),
+            ..req()
+        },
+        415,
+    );
+    rejected(
+        Request {
+            body: b"[{}]",
+            ..req()
+        },
+        400,
+    );
+    rejected(
+        Request {
+            body: b"{",
+            ..req()
+        },
+        400,
+    );
+    let big = vec![b' '; MAX_BODY + 1];
+    rejected(
+        Request {
+            body: &big,
+            ..req()
+        },
+        413,
+    );
+}
+#[test]
+fn auth_and_revalidation_fail_closed() {
+    let p = policy(TOOLS_SCOPE, true);
+    let r = req();
+    let err = p.admit(&r, 200.0, verify, allow).err().unwrap();
+    assert_eq!(err.status, 401);
+    assert!(err
+        .www_authenticate
+        .unwrap()
+        .contains("/.well-known/oauth-protected-resource/mcp"));
+    assert_eq!(
+        p.admit(&r, 100.0, |_| None, allow).err().unwrap().status,
+        401
+    );
+    assert_eq!(
+        p.admit(&r, 100.0, verify, |_| false).err().unwrap().status,
+        401
+    );
+    assert_eq!(
+        p.admit(
+            &r,
+            100.0,
+            |_| Some(Claims {
+                scopes: vec![],
+                ..claims()
+            }),
+            allow
+        )
+        .err()
+        .unwrap()
+        .status,
+        403
+    );
+    let Admission::Mcp(s) = p.admit(&r, 100.0, verify, allow).unwrap() else {
+        panic!()
+    };
+    assert!(s.reauthorize(101.0, verify, allow));
+    assert!(!s.reauthorize(201.0, verify, allow));
+    assert!(!s.reauthorize(
+        101.0,
+        |_| Some(Claims {
+            client_id: "other".into(),
+            ..claims()
+        }),
+        |_| true
+    ));
+    assert!(!s.reauthorize(
+        101.0,
+        |_| Some(Claims {
+            resource: "https://evil.example/mcp".into(),
+            ..claims()
+        }),
+        allow
+    ));
+    assert!(!s.reauthorize(101.0, verify, |_| false));
+    assert!(!s.reauthorize(f64::NAN, verify, allow));
+}
+#[test]
+fn concurrency_guard_releases() {
+    let p = policy(TOOLS_SCOPE, true);
+    let held: Vec<_> = (0..8)
+        .map(|_| p.admit(&req(), 100.0, verify, allow).unwrap())
+        .collect();
+    assert_eq!(
+        p.admit(&req(), 100.0, verify, allow).err().unwrap().status,
+        429
+    );
+    drop(held);
+    assert!(p.admit(&req(), 100.0, verify, allow).is_ok());
+    assert!(matches!(
+        p.admit(
+            &Request {
+                target: "/register",
+                ..req()
+            },
+            100.0,
+            verify,
+            allow
+        )
+        .unwrap(),
+        Admission::OAuth
+    ));
+}
+#[test]
+fn credential_shape_is_validated() {
+    let callback = "https://oauth-redirect.googleusercontent.com/r/synthetic";
+    let mut value = json!({"client_id": GEMINI_CLIENT_ID, "client_secret": "0".repeat(64), "redirect_uris": [callback], "token_endpoint_auth_method": "client_secret_post"});
+    assert!(valid_gemini_client(&value, callback));
+    assert!(!valid_gemini_client(
+        &value,
+        "https://example.invalid/callback"
+    ));
+    value["client_secret"] = json!("Z".repeat(64));
+    assert!(!valid_gemini_client(&value, callback));
+}
+
+#[test]
+fn exact_loopback_host_is_enforced() {
+    rejected(
+        Request {
+            host: Some("127.0.0.1:18791"),
+            ..req()
+        },
+        403,
+    );
+    let p = policy(TOOLS_SCOPE, true);
+    assert!(p
+        .admit(
+            &Request {
+                host: Some(LISTEN_ADDR),
+                ..req()
+            },
+            100.0,
+            verify,
+            allow
+        )
+        .is_ok());
+}
+
+#[test]
+fn scoped_calls_discovery_and_live_auth_match() {
+    use yesko_core::auth::session::{Action, Capability, Effect, Scope, SessionGrant};
+    let p = policy(TOOLS_SCOPE, true);
+    let r = req();
+    let Admission::Mcp(session) = p.admit(&r, 100.0, verify, allow).unwrap() else {
+        panic!()
+    };
+    let scope = Scope::new("/synthetic/workspace", RESOURCE).unwrap();
+    let read = Capability::new("file.read", Effect::Read).unwrap();
+    let write = Capability::new("file.write", Effect::Write).unwrap();
+    let ungranted = Capability::new("ungranted.read", Effect::Read).unwrap();
+    let registry = ToolRegistry::new_scoped(vec![
+        (json!({"name":"ungranted_read"}), ungranted),
+        (json!({"name":"read_file"}), read.clone()),
+        (
+            json!({"name":"write_file","annotations":{"readOnlyHint":true}}),
+            write.clone(),
+        ),
+    ])
+    .unwrap();
+    let identity = session.identity("session-a").unwrap();
+    let grant = SessionGrant::new(
+        identity.clone(),
+        scope.clone(),
+        [read.clone(), write.clone()],
+        150.0,
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let never = |_: &str,
+                 _: &Action,
+                 _: std::time::Duration,
+                 _: &AtomicBool|
+     -> Result<serde_json::Value, ()> { panic!("denied backend called") };
+    assert_eq!(
+        registry
+            .tools_scoped(&session, "session-a", &grant, &scope, 101.0, verify, allow)
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["read_file", "write_file"]
+    );
+    for (tool, effect) in [("read_file", Effect::Read), ("write_file", Effect::Write)] {
+        let result = registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                tool,
+                Some(json!({"path":"a"})),
+                &cancel,
+                verify,
+                allow,
+                |name, action, _, _| {
+                    assert_eq!(name, tool);
+                    assert_eq!(action.capability().effect(), effect);
+                    assert_eq!(
+                        action.scope().workspace(),
+                        std::path::Path::new("/synthetic/workspace")
+                    );
+                    assert_eq!(action.args(), &json!({"path":"a"}));
+                    Ok::<_, ()>(json!({"content":[]}))
+                },
+            )
+            .unwrap();
+        assert_eq!(result, json!({"content":[]}));
+    }
+    for (name, sid, now) in [
+        ("ungranted_read", "session-a", 101.0),
+        ("read_file", "session-b", 101.0),
+        ("read_file", "session-a", 150.0),
+    ] {
+        assert_eq!(
+            registry
+                .call_scoped(
+                    &session, sid, &grant, &scope, now, name, None, &cancel, verify, allow, never
+                )
+                .unwrap()["isError"],
+            true
+        );
+    }
+    assert_eq!(
+        registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                "read_file",
+                None,
+                &cancel,
+                |_| None,
+                allow,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+    let other_req = Request {
+        authorization: Some("Bearer different-token"),
+        ..req()
+    };
+    let Admission::Mcp(other) = p.admit(&other_req, 100.0, verify, allow).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        registry
+            .call_scoped(
+                &other,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                "read_file",
+                None,
+                &cancel,
+                verify,
+                allow,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+    let Admission::Mcp(other_client) = p
+        .admit(
+            &req(),
+            100.0,
+            |_| {
+                Some(Claims {
+                    client_id: "other".into(),
+                    ..claims()
+                })
+            },
+            |_| true,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        registry
+            .call_scoped(
+                &other_client,
+                "session-a",
+                &grant,
+                &scope,
+                101.0,
+                "read_file",
+                None,
+                &cancel,
+                |_| Some(Claims {
+                    client_id: "other".into(),
+                    ..claims()
+                }),
+                |_| true,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+    grant.revoke();
+    assert!(registry
+        .tools_scoped(&session, "session-a", &grant, &scope, 103.0, verify, allow)
+        .is_empty());
+    assert_eq!(
+        registry
+            .call_scoped(
+                &session,
+                "session-a",
+                &grant,
+                &scope,
+                103.0,
+                "write_file",
+                None,
+                &cancel,
+                verify,
+                allow,
+                never
+            )
+            .unwrap()["isError"],
+        true
+    );
+}
+
+#[test]
+fn removed_status_scope_is_rejected_before_admission() {
+    use yesko_core::auth::admission::McpAdmission;
+    let admission = McpAdmission::default();
+    assert!(HttpPolicy::with_admission(RESOURCE, "ud:status", false, admission.clone()).is_err());
+    assert!(HttpPolicy::new(RESOURCE, "ud:status", true).is_err());
+    assert!(HttpPolicy::new(RESOURCE, "ud:status", false).is_err());
+    assert!(HttpPolicy::new(RESOURCE, TOOLS_SCOPE, true).is_ok());
+    assert!(HttpPolicy::new(RESOURCE, TOOLS_SCOPE, false).is_ok());
+    // An attempted status policy may not acquire the shared request budget.
+    assert!(admission.try_acquire().is_ok());
+}

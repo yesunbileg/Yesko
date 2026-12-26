@@ -1,0 +1,13 @@
+[package]
+name = "yesko-tui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+yesko-daemon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,5 +1,5 @@
 use serde_json::json;
-use yesko_cli::{
+use yesko_core::contract::cli::{
     frontdoor::{dispatch, Host, Policy, Route},
     journal::{self, JournalOptions, ReplayOptions},
     parse_omni,

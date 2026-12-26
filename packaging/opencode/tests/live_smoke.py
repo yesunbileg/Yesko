@@ -1,6 +1,6 @@
 """Isolated OpenCode 2 server E2E (no model calls, user config, or service changes).
 
-Run: YESKO_MCP_BIN=.../target/debug/yesko-mcp python3 packaging/opencode/tests/live_smoke.py
+Run: YESKO_MCP_BIN=.../target/debug/Yesko python3 packaging/opencode/tests/live_smoke.py
 """
 import base64
 import json
@@ -16,7 +16,7 @@ import urllib.request
 
 REPO = Path(__file__).resolve().parents[3]
 PLUGIN = REPO / "packaging/opencode"
-BINARY = Path(os.environ.get("YESKO_MCP_BIN", REPO / "target/debug/yesko-mcp"))
+BINARY = Path(os.environ.get("YESKO_MCP_BIN", REPO / "target/debug/Yesko"))
 
 
 def api(port: int, password: str, endpoint: str) -> object:
@@ -32,7 +32,7 @@ def api(port: int, password: str, endpoint: str) -> object:
 def main() -> None:
     opencode = shutil.which("opencode")
     if not opencode or not BINARY.is_file() or not os.access(BINARY, os.X_OK):
-        raise SystemExit("OpenCode and executable yesko-mcp are required")
+        raise SystemExit("OpenCode and executable Yesko are required")
     with tempfile.TemporaryDirectory(prefix="yesko-opencode-smoke-") as temp:
         base = Path(temp)
         config = base / "config"

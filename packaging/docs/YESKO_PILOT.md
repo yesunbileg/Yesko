@@ -1,15 +1,15 @@
 # Yesko owner pilot and rollback
 
-The source and schema-2 release candidate are opt-in. They do not start a
+The source and schema-3 release candidate are opt-in. They do not start a
 service, change a client, or turn off either donor.
 
 ## Owner-only pilot
 
 Use a clean checkout of the verified main commit; build the actual native
-binaries with the one-build coordinator.
+executable with the one-build coordinator.
 
 ```sh
-python3 -B packaging/build_coordinator.py -- cargo +1.100.0 build --locked -p yesko-cli -p yesko-mcp -p yesko-platform -p yesko-exec --bin Yesko --bin yeskod --bin yesko-mcp --bin yesko-web --bin yesko-image-worker --bin yesko-search-worker --bin yesko-native-worker
+python3 -B packaging/build_coordinator.py -- cargo +1.100.0 build --locked -p yesko-cli --bin Yesko
 BIN="$PWD/target/debug"
 umask 077
 PILOT=$(mktemp -d "$XDG_RUNTIME_DIR/yesko-pilot.XXXXXXXX")
@@ -21,7 +21,7 @@ SOCK="$PILOT/yesko.sock"
 Bare `Yesko` opens the dashboard in an interactive Linux terminal; non-interactive no-argument invocation prints help. Q exits the UI. In a dedicated terminal, launch only the foreground pilot:
 
 ```sh
-"$BIN/yeskod" --root "$PILOT/local" --socket "$SOCK"
+"$BIN/Yesko" daemon --root "$PILOT/local" --socket "$SOCK"
 ```
 
 Use the current authenticated owner's Wayland/Hyprland session. For the
@@ -64,8 +64,8 @@ Follow the README private Web configuration with exact owner-registered
 HTTPS resource and client callback, a separate canonical workspace and a
 0700 state directory outside both exposed scopes. Initially enable only
 `list_files`. Pass `--web-config /private/yesko-web.json` to the single
-foreground daemon, not a second gateway. Use `yesko-web pending` and
-`yesko-web decide` from the same release as local owner sidecar commands for
+foreground daemon, not a second gateway. Use `Yesko web pending` and
+`Yesko web decide` from the same release as local owner sidecar commands for
 the exact state directory; never write a token into the repo. Verify anonymous
 /mcp and /utcp deny; owner-approved PKCE, exact scoped tool list, harmless read,
 revocation denial. For tunnel config use the documented dry-run generator if
@@ -73,7 +73,7 @@ present; never start a public tunnel just to test it. See [Web/UTCP](yesko-web-u
 
 ## Release and rollback
 
-Schema 2 opt-in package uses `--profile release --include-web --include-daemon`
+The schema 3 package includes every role in one executable. Use `--profile release`
 and a private target/output outside the checkout. Run the packaging command
 through `python3 -B packaging/build_coordinator.py -- …` to keep one build slot.
 If Cargo is a pinned rustup shim or not under `/usr/bin`, pass its absolute
@@ -82,7 +82,7 @@ Release readiness additionally needs the existing check receipts plus
 independently reviewed `daemon_cohost_e2e` evidence. A valid archive does not
 imply production approval.
 
-### Stage both executables before selecting a release
+### Stage the executable before selecting a release
 
 Use an existing absolute, owner-private (`0700`) store in a private parent
 directory. Use the expected SHA-256 from the reviewed package receipt, not
@@ -103,14 +103,15 @@ python3 -B packaging/release/managed_release.py select \
   --store "$RELEASE_STORE" --sha256 "$REVIEWED_SHA"
 ```
 
-For the one-time launcher setup, both normal launcher paths must refer to
-`$RELEASE_STORE/current/bin/Yesko` and `$RELEASE_STORE/current/bin/yeskod`,
-respectively. Do not overwrite an unrelated launcher. The verified image,
-search and native workers remain siblings. The utility does not edit normal
+Point the normal launcher at `$RELEASE_STORE/current/bin/Yesko` and
+start the service with `Yesko daemon`. Staging creates relative aliases for
+legacy launchers such as `yeskod`. Workers run as separate processes using
+the same executable. For rollback to schema 2, retain the old daemon
+command or restore it before starting that service. The utility does not edit normal
 launchers, configs, symlinks outside the store, or any systemd service. A new
 disk selection is not a new running engine. Start only the managed Yesko unit
 with its existing private configuration, then check that the live daemon is
-the selected sibling, the owner socket and Local catalog respond, and the Web
+running the selected executable in daemon mode, the owner socket and Local catalog respond, and the Web
 connector passes the agreed test. If this fails, stop only the managed unit,
 reselect the previous SHA and verify the prior running release. Keep both
 versions until verification and rollback sign-off. Do not weaken runtime

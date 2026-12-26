@@ -283,7 +283,8 @@ def catalog_pages(test, client, module, count):
 class PrivateModuleTests(unittest.TestCase):
     @contextlib.contextmanager
     def local(self, fixture):
-        with fixture.session([str(OPTIONS.mcp_bin), "--root", str(fixture.workspace)]) as client:
+        command = [str(OPTIONS.mcp_bin)] + (["mcp"] if OPTIONS.mcp_bin.name == "Yesko" else [])
+        with fixture.session([*command, "--root", str(fixture.workspace)]) as client:
             yield client
 
     def test_local_descriptors_and_lazy_discovery(self):
@@ -463,7 +464,9 @@ def binary_path(raw):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mcp-bin", required=True, type=binary_path, help="built yesko-mcp")
+    parser.add_argument("--mcp-bin", required=True, type=binary_path, help="built Yesko (or legacy yesko-mcp)")
     parser.add_argument("--yesko-bin", type=binary_path, help="built Yesko, for Secure negative")
     OPTIONS, other_args = parser.parse_known_args()
+    if OPTIONS.yesko_bin is None and OPTIONS.mcp_bin.name == "Yesko":
+        OPTIONS.yesko_bin = OPTIONS.mcp_bin
     unittest.main(argv=[sys.argv[0], *other_args])

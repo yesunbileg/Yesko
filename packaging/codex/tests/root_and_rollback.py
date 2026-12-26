@@ -4,12 +4,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / "packaging"))
+from local_probe import check_catalog
+
 PLUGIN = REPO / "packaging/codex"
-RUNTIME = Path(os.environ.get("YESKO_MCP_BIN", REPO / "target/debug/yesko-mcp")).resolve()
+RUNTIME = Path(os.environ.get("YESKO_MCP_BIN", REPO / "target/debug/Yesko")).resolve()
 CODEX = shutil.which("codex")
 INIT = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -51,7 +55,7 @@ class ManifestContract(unittest.TestCase):
         self.assertNotIn("YESKO_MCP_PROFILE", legacy.get("env", {}))
 
 
-@unittest.skipUnless(CODEX and RUNTIME.is_file(), "Codex and built yesko-mcp required")
+@unittest.skipUnless(CODEX and RUNTIME.is_file(), "Codex and built Yesko required")
 class RootAndRollback(unittest.TestCase):
     def test_f04_missing_explicit_root_fails_closed_not_plugin_cache(self):
         with tempfile.TemporaryDirectory(prefix="yesko-root-test-") as tmp:
@@ -72,15 +76,7 @@ class RootAndRollback(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             message = next(x for x in map(json.loads, result.stdout.splitlines())
                            if x.get("id") == 2)
-            self.assertEqual(
-                sorted(tool["name"] for tool in message["result"]["tools"]),
-                [
-                    "Blender", "Messenger",
-                    "app_launch", "app_list", "capture_screenshot",
-                    "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
-                    "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
-                ],
-            )
+            self.assertTrue(check_catalog(message["result"]["tools"], env.get("YESKO_MCP_GROUPED") == "1"))
 
     def test_f05_missing_binary_must_not_leave_new_plugin(self):
         with tempfile.TemporaryDirectory(prefix="yesko-rollback-") as tmp:
@@ -117,6 +113,7 @@ class RootAndRollback(unittest.TestCase):
             temp = Path(tmp)
             source = temp / "source"
             shutil.copytree(PLUGIN, source)
+            shutil.copy(PLUGIN.parent / "local_probe.py", temp)
             home = temp / "home"
             home.mkdir()
             env = os.environ.copy()

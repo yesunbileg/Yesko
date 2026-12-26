@@ -1,27 +1,27 @@
 [package]
 name = "yesko-cli"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-publish = false
-autobins = false
+publish.workspace = true
 
 [[bin]]
 name = "Yesko"
-path = "src/bin/yesko.rs"
-
-[[bin]]
-name = "yeskod"
-path = "src/bin/yeskod.rs"
+path = "src/main.rs"
 
 [features]
-native-clipboard = ["yesko-mcp/native-clipboard"]
+native-clipboard = ["yesko-daemon/native-clipboard"]
 
 [dependencies]
-serde_json = "1"
+yesko-core.workspace = true
+yesko-daemon.workspace = true
+yesko-tui.workspace = true
+serde_json.workspace = true
 libc.workspace = true
-yesko-mcp.workspace = true
-yesko-integrations.workspace = true
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net"] }
+base64.workspace = true
+crc32fast.workspace = true
+png = "=0.18.1"
+url.workspace = true

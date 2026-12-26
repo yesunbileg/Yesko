@@ -59,7 +59,8 @@ impl Fixture {
     }
 
     fn daemon(&self, socket: &Path, compositor: Option<&str>) -> Running {
-        let mut command = self.command(env!("CARGO_BIN_EXE_yeskod"));
+        let mut command = self.command(env!("CARGO_BIN_EXE_Yesko"));
+        command.arg("daemon");
         command
             .arg("--root")
             .arg(&self.root)

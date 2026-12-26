@@ -28,7 +28,7 @@ change.
 
 ## Prepare a read-only canary
 
-1. Put the tested, matching Yesko binaries and workers in their normal
+1. Put the tested Yesko executable in its normal
    owner-controlled release directory. Use the separately installed
    official `tunnel-client` runtime. Do not use or modify the UD unit, its
    executable, config, or runtime key. A dedicated tunnel ID must have only

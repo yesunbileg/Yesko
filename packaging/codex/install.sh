@@ -36,6 +36,11 @@ from pathlib import Path
 script = Path(sys.argv[1])
 explicit = os.environ.get("YESKO_MCP_BIN", "").strip()
 candidates = ([explicit] if explicit else [
+    shutil.which("Yesko"),
+    str(Path.home() / ".local/bin/Yesko"),
+    "/usr/local/bin/Yesko",
+    str(script.parent.parent / "target/release/Yesko"),
+    str(script.parent.parent / "target/debug/Yesko"),
     shutil.which("yesko-mcp"),
     str(Path.home() / ".local/bin/yesko-mcp"),
     "/usr/local/bin/yesko-mcp",
@@ -43,7 +48,7 @@ candidates = ([explicit] if explicit else [
     str(script.parent.parent / "target/debug/yesko-mcp"),
 ])
 if not any(p and os.path.isfile(p) and os.access(p, os.X_OK) for p in candidates):
-    sys.exit("Yesko Codex plugin: yesko-mcp is not executable; no plugin was registered.")
+    sys.exit("Yesko Codex plugin: Yesko is not executable; no plugin was registered.")
 PY
 
 # Capture what was installed before this invocation so a post-registration
@@ -128,8 +133,8 @@ print(json.dumps(matches[0].get("transport", {})))
 echo "installed=true (yesko@yesko-local)"
 
 # Verify the binary, MCP handshake and dispatch before saving the workspace.
-python3 - "$launcher_json" "$script_dir" "$workspace" <<'PY'
-import json, os, shutil, subprocess, sys, tempfile
+python3 -B - "$launcher_json" "$script_dir" "$workspace" <<'PY'
+import json, os, shutil, sys, tempfile
 from pathlib import Path
 
 transport = json.loads(sys.argv[1])
@@ -141,6 +146,11 @@ def find_binary():
     if env_bin:
         return env_bin if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK) else None
     candidates = [
+        shutil.which("Yesko"),
+        str(Path.home() / ".local/bin/Yesko"),
+        "/usr/local/bin/Yesko",
+        str(script_dir.parent.parent / "target/release/Yesko"),
+        str(script_dir.parent.parent / "target/debug/Yesko"),
         shutil.which("yesko-mcp"),
         str(Path.home() / ".local/bin/yesko-mcp"),
         "/usr/local/bin/yesko-mcp",
@@ -159,45 +169,16 @@ if not binary_found:
     print("mcp_connected=false")
     print("test_dispatch_ok=false")
     print("ready=false")
-    print("Yesko Codex plugin installed, but yesko-mcp binary is missing or not executable.", file=sys.stderr)
+    print("Yesko Codex plugin installed, but Yesko binary is missing or not executable.", file=sys.stderr)
     sys.exit(127)
 
 cmd = [transport["command"], *transport.get("args", [])]
-mcp_connected = False
-test_dispatch_ok = False
-with tempfile.TemporaryDirectory(prefix="yesko-codex-verify-") as root:
-    env = os.environ.copy()
-    env["YESKO_MCP_ROOT"] = root
-    packet = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"protocolVersion": "2025-03-26",
-                    "clientInfo": {"name": "yesko-installer", "version": "0.3.0"},
-                    "capabilities": {}}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-          "params": {"name": "capture_screenshot", "arguments": {
-              "target": {"kind": "region", "x": 0, "y": 0, "width": 0, "height": 1}}}},
-    ]
-    proc = subprocess.run(
-        cmd,
-        input="\n".join(json.dumps(p) for p in packet) + "\n",
-        text=True, capture_output=True, env=env, cwd=root, timeout=12,
-    )
-    if proc.returncode == 0:
-        rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        r2 = next((r for r in rows if r.get("id") == 2), {})
-        tools = r2.get("result", {}).get("tools", [])
-        mcp_connected = {t.get("name") for t in tools} == {
-            "Blender", "Messenger",
-            "app_launch", "app_list", "capture_screenshot",
-            "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
-            "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
-        }
-        r3 = next((r for r in rows if r.get("id") == 3), {})
-        res3 = r3.get("result", {})
-        test_dispatch_ok = res3.get("isError") is True and (
-            res3.get("content") == [{"type": "text", "text": "Invalid tool arguments."}])
+sys.path.insert(0, str(script_dir.parent))
+from local_probe import probe
+
+with tempfile.TemporaryDirectory(prefix="yesko-verify-") as root:
+    env = dict(os.environ, YESKO_MCP_ROOT=root)
+    mcp_connected, test_dispatch_ok = probe(cmd, root, env)
 
 ready = binary_found and mcp_connected and test_dispatch_ok
 print(f"mcp_connected={str(mcp_connected).lower()}")

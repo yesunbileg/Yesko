@@ -17,7 +17,10 @@ import tempfile
 
 import candidate
 
-NAMES = frozenset(candidate.candidate_bins(True, True))
+INVENTORIES = (set(candidate.BINS), set(candidate.LEGACY_DAEMON))
+# Stable launchers may still point at current/bin/yeskod or a worker name.
+# Only create these relative aliases ourselves after verifying the sole binary.
+ALIASES = (set(candidate.LEGACY_DAEMON) - {"Yesko"}) | {"yesko-codex-launcher"}
 RECEIPT = "release.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -69,12 +72,15 @@ def stage(archive, sha, store):
             shutil.copyfile(archive, archive_copy)
             extracted = work / "contents"
             manifest = candidate.verify_archive(archive_copy, sha, extracted)
-            if manifest["schema"] != 2 or manifest["build_profile"] != "release":
-                raise ValueError("managed staging requires a schema 2 release candidate")
+            if manifest["schema"] not in (2, 3) or manifest["build_profile"] != "release":
+                raise ValueError("managed staging requires a schema 2 or 3 release candidate")
             staged = work / "staged"
             staged.mkdir(mode=0o700)
             (extracted / "bin").rename(staged / "bin")
             (staged / "bin").chmod(0o700)
+            if manifest["schema"] == 3:
+                for name in ALIASES:
+                    (staged / "bin" / name).symlink_to("Yesko")
             receipt = candidate.binding(manifest, sha)
             receipt_path = staged / RECEIPT
             receipt_path.write_bytes(candidate.canonical(receipt))
@@ -101,9 +107,15 @@ def verify_staged(store, sha):
     if not isinstance(data, dict) or data.get("archive_sha256") != sha:
         raise ValueError("invalid staged release receipt")
     digests = data.get("executables")
-    if (not isinstance(digests, dict) or set(digests) != NAMES
-            or {p.name for p in bin_dir.iterdir()} != NAMES):
+    if not isinstance(digests, dict) or set(digests) not in INVENTORIES:
         raise ValueError("invalid staged executable inventory")
+    aliases = ALIASES if set(digests) == set(candidate.BINS) else set()
+    if {p.name for p in bin_dir.iterdir()} != set(digests) | aliases:
+        raise ValueError("invalid staged executable inventory")
+    for name in aliases:
+        link = bin_dir / name
+        if not link.is_symlink() or os.readlink(link) != "Yesko":
+            raise ValueError("invalid staged executable alias: " + name)
     for name, digest in digests.items():
         executable = bin_dir / name
         if not valid_hash(digest) or not owned_regular(executable, 0o755):

@@ -15,10 +15,12 @@ import tempfile
 import time
 
 REQUIRED = ("codex", "rollback", "opencode", "bun", "warm_catalog", "web_e2e", "security")
-BINS = ("Yesko", "yesko-mcp", "yesko-image-worker", "yesko-search-worker")
-WEB_BIN = "yesko-web"
-WEB_BINS = (WEB_BIN, "yesko-native-worker")
-DAEMON_BIN = "yeskod"
+BINS = ("Yesko",)
+# Read old archives for verification and rollback. Never build these inventories.
+LEGACY_LOCAL = ("Yesko", "yesko-mcp", "yesko-image-worker", "yesko-search-worker")
+LEGACY_WEB = LEGACY_LOCAL + ("yesko-web", "yesko-native-worker")
+LEGACY_DAEMON = LEGACY_WEB + ("yeskod",)
+INVENTORIES = {1: (LEGACY_LOCAL, LEGACY_WEB), 2: (LEGACY_DAEMON,), 3: (BINS,)}
 DAEMON_GATE = "daemon_cohost_e2e"
 PROFILES = ("debug", "release")
 DEFAULT_CARGO = Path("/usr/bin/cargo")
@@ -105,7 +107,7 @@ def info(name, size, mode):
 def candidate_bins(include_web, include_daemon=False):
     if include_daemon and not include_web:
         raise ValueError("--include-daemon requires --include-web")
-    return BINS + (WEB_BINS if include_web else ()) + ((DAEMON_BIN,) if include_daemon else ())
+    return BINS
 
 
 def build_budget(profile, override):
@@ -128,18 +130,17 @@ def build_executables(repo, target, profile, include_web, *, include_daemon=Fals
     # invoke rustup itself instead of Cargo.
     cargo = os.fspath(cargo)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2")
-    packages = {"yesko-cli", "yesko-exec", "yesko-mcp", "yesko-platform"}
+    packages = {"yesko-cli"}
     names = candidate_bins(include_web, include_daemon)
     if include_web:
         meta = json.loads(command([cargo, "metadata", "--offline", "--locked",
                                    "--no-deps", "--format-version", "1"], repo, env, 15))
         members = set(meta["workspace_members"])
-        for name in ((WEB_BIN, DAEMON_BIN) if include_daemon else (WEB_BIN,)):
+        for name in names:
             owners = [p["name"] for p in meta["packages"] if p["id"] in members
                       for t in p["targets"] if t["name"] == name and "bin" in t["kind"]]
-            if len(owners) != 1:
+            if owners != ["yesko-cli"]:
                 raise ValueError(f"requested {name} binary must have exactly one workspace Cargo target")
-            packages.add(owners[0])
     args = [cargo, "build", "--offline", "--locked", "--message-format=json"]
     if profile == "release":
         args.append("--release")
@@ -186,7 +187,7 @@ def package(repo, target, output, profile='debug', include_web=False, *, include
         if not p.is_file() or not os.access(p, os.X_OK):
             raise ValueError("candidate executable missing: " + name)
         files["bin/" + name] = {"sha256": file_hash(p), "size": p.stat().st_size, "mode": 0o755}
-    manifest = {"schema": 2 if include_daemon else 1, "revision": revision, "source_digest": digest(canonical(sources)),
+    manifest = {"schema": 3, "revision": revision, "source_digest": digest(canonical(sources)),
                 "files": files, "build_profile": profile}
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".yesko-rc-", delete=False) as temp:
         staging = Path(temp.name)
@@ -223,13 +224,12 @@ def unpack(archive, dest):
         data = tar.extractfile(first).read()
         manifest = json.loads(data)
         schema = manifest.get("schema") if isinstance(manifest, dict) else None
-        if canonical(manifest) != data or type(schema) is not int or schema not in (1, 2):
+        if canonical(manifest) != data or type(schema) is not int or schema not in INVENTORIES:
             raise ValueError("noncanonical manifest")
         files = manifest["files"]
         sources = {k: v for k, v in files.items() if k.startswith("source/")}
         bins = set(files) - set(sources)
-        inventories = ((candidate_bins(False), candidate_bins(True)) if schema == 1
-                       else (candidate_bins(True, True),))
+        inventories = INVENTORIES[schema]
         if not sources or not any(bins == {"bin/" + n for n in names} for names in inventories):
             raise ValueError("invalid inventory")
         if manifest.get("build_profile") not in PROFILES:
@@ -294,7 +294,8 @@ def warm_catalog(binary, base, env):
     import signal
     root = base / "warm"
     root.mkdir()
-    proc = subprocess.Popen([str(binary), "--root", str(root)], env=env,
+    command = [str(binary)] + (["mcp"] if binary.name == "Yesko" else [])
+    proc = subprocess.Popen([*command, "--root", str(root)], env=env,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True)
     pending = bytearray()
@@ -396,7 +397,7 @@ def local_check(archive, expected, gate, receipt):
         base = Path(temp)
         manifest = verify_archive(archive, expected, base)
         repo = base / "source"
-        binary = base / "bin/yesko-mcp"
+        binary = base / ("bin/Yesko" if manifest["schema"] == 3 else "bin/yesko-mcp")
         env = isolated_env(base, binary)
         if gate == "warm_catalog":
             details = warm_catalog(binary, base, env)
@@ -429,9 +430,9 @@ def readiness(manifest, expected, directory):
     blockers = []
     if manifest.get("build_profile") != "release":
         blockers.append("release_profile")
-    if any("bin/" + name not in manifest["files"] for name in WEB_BINS):
+    if manifest.get("schema") == 1 and "bin/yesko-web" not in manifest["files"]:
         blockers.append("web_executable")
-    gates = REQUIRED + ((DAEMON_GATE,) if manifest.get("schema") == 2 else ())
+    gates = REQUIRED + ((DAEMON_GATE,) if manifest.get("schema") in (2, 3) else ())
     for gate in gates:
         try:
             p = directory / (gate + ".json")
@@ -464,9 +465,9 @@ def main():
     pack.add_argument("--build-timeout-secs", type=int, metavar="SECONDS",
                       help=f"Cargo deadline: 1–{MAX_BUILD_TIMEOUT_SECS} seconds (release 600, debug 90)")
     pack.add_argument("--include-web", action="store_true",
-                      help="require actual yesko-web Cargo binary in candidate")
+                      help="compatibility flag, Web is included in Yesko")
     pack.add_argument("--include-daemon", action="store_true",
-                      help="opt in to the schema 2 yeskod candidate (requires --include-web)")
+                      help="compatibility flag, the daemon is included in Yesko (requires --include-web)")
     for action in ("check", "readiness"):
         p = sub.add_parser(action)
         p.add_argument("--archive", type=Path, required=True)

@@ -233,7 +233,7 @@ class FullSecurePlanTests(unittest.TestCase):
         raw_input = ["desktop_click", "desktop_drag", "desktop_keyboard"]
         self.assertEqual((len(legacy), len(desktop)), (24, 7))
         self.assertEqual(plan.FULL_WEB_TOOL_IDS, set(legacy + desktop + raw_input))
-        schema = json.loads((ROOT.parents[1] / "crates/yesko-contract/schemas/web.json").read_text())
+        schema = json.loads((ROOT.parents[1] / "crates/yesko-core/schemas/web.json").read_text())
         self.assertEqual(set(schema), plan.FULL_WEB_TOOL_IDS)
         private_apps = ["Blender", "Messenger"]
         self.assertEqual(set(private_apps), plan.PRIVATE_APP_TOOL_IDS)

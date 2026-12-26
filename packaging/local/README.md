@@ -55,9 +55,8 @@ the code. It also expires within ten minutes and is cleared after use.
 With `wl-copy`, `U` copies only the public URL, `Y` copies the code, and `B`
 copies both. Paste a pairing code privately, never into a shared chat.
 
-Keep the installed `Yesko` and `yeskod` together with the worker binaries from
-the same verified release. Replacing only one launcher can leave the terminal
-unable to recognize the running engine. See [verified staging and rollback](../docs/YESKO_PILOT.md#release-and-rollback).
+Use the same verified `Yesko` executable for the dashboard, `Yesko daemon`
+and isolated worker processes. See [verified staging and rollback](../docs/YESKO_PILOT.md#release-and-rollback).
 
 Tailscale Funnel forwards to the OAuth-protected Web listener for Claude
 and other remote OAuth clients. The dashboard checks the configured Funnel

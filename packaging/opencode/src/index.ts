@@ -83,6 +83,9 @@ export function resolveYeskoBinary(explicitPath?: string): string {
   const home = process.env.HOME ?? "";
   const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter((dir) => path.isAbsolute(dir));
   const candidates = [
+    ...(path.isAbsolute(home) ? [path.join(home, ".local/bin/Yesko")] : []),
+    "/usr/local/bin/Yesko",
+    ...pathDirs.map((dir) => path.join(dir, "Yesko")),
     ...(path.isAbsolute(home) ? [path.join(home, ".local/bin/yesko-mcp")] : []),
     "/usr/local/bin/yesko-mcp",
     ...pathDirs.map((dir) => path.join(dir, "yesko-mcp")),
@@ -92,7 +95,12 @@ export function resolveYeskoBinary(explicitPath?: string): string {
       return path.resolve(cand);
     }
   }
-  throw new Error("yesko-mcp Rust binary not found.");
+  throw new Error("Yesko Rust binary not found.");
+}
+
+function mcpArgs(binary: string, rootDir: string): string[] {
+  const prefix = path.basename(binary) === "Yesko" ? ["mcp"] : [];
+  return [...prefix, "--root", rootDir];
 }
 
 export class YeskoStdioClient {
@@ -135,7 +143,7 @@ export class YeskoStdioClient {
     }
     const binary = resolveYeskoBinary(this.options.binaryPath);
     const rootDir = this.options.rootDir || process.env.YESKO_MCP_ROOT?.trim() || process.cwd();
-    const child = spawn(binary, ["--root", rootDir], {
+    const child = spawn(binary, mcpArgs(binary, rootDir), {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = child;
@@ -314,7 +322,7 @@ export const yeskoOpenCodePlugin = {
         if (!registry.get("yesko")) {
           registry.set("yesko", {
             type: "local",
-            command: [binary, "--root", rootDir],
+            command: [binary, ...mcpArgs(binary, rootDir)],
           });
         }
       });

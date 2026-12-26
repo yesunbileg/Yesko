@@ -21,8 +21,7 @@ from profile import literal_path
 
 
 UNITS = ("yesko-secure-tunnel.socket", "yesko-secure-tunnel.service", "yesko-secure-worker.service")
-PROGRAMS = ("Yesko", "yesko-native-worker", "yesko-search-worker", "yesko-image-worker",
-            "tunnel-client-runtime")
+PROGRAMS = ("Yesko", "tunnel-client-runtime")
 UNIT_DIRECTORY = Path("/etc/systemd/system")
 USER_UNIT_DIRECTORY = Path("/etc/systemd/user")
 TMPFILES_DIRECTORY = Path("/etc/tmpfiles.d")

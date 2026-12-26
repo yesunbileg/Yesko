@@ -7,7 +7,7 @@ self=$(readlink -f -- "$0" 2>/dev/null || printf '%s/%s' "$plugin_dir" "$(basena
 runtime=
 
 choose_runtime() {
-    [ -n "$1" ] && [ -x "$1" ] || return 1
+    [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ] || return 1
     resolved=$(readlink -f -- "$1" 2>/dev/null || printf '%s' "$1")
     [ "$resolved" != "$self" ] || return 1
     runtime=$1
@@ -15,11 +15,16 @@ choose_runtime() {
 
 if [ -n "${YESKO_MCP_BIN:-}" ]; then
     if ! choose_runtime "$YESKO_MCP_BIN"; then
-        echo 'Yesko plugin: YESKO_MCP_BIN must name a valid yesko-mcp executable, not this launcher' >&2
+        echo 'Yesko plugin: YESKO_MCP_BIN must name a valid Yesko executable, not this launcher' >&2
         exit 127
     fi
 else
     for candidate in \
+        "$(command -v Yesko 2>/dev/null || true)" \
+        "${HOME:-}/.local/bin/Yesko" \
+        "/usr/local/bin/Yesko" \
+        "$plugin_dir/../../../target/release/Yesko" \
+        "$plugin_dir/../../../target/debug/Yesko" \
         "$(command -v yesko-mcp 2>/dev/null || true)" \
         "${HOME:-}/.local/bin/yesko-mcp" \
         "/usr/local/bin/yesko-mcp" \
@@ -31,7 +36,7 @@ else
         fi
     done
     if [ -z "$runtime" ]; then
-        echo 'Yesko plugin: install yesko-mcp or set YESKO_MCP_BIN to its executable' >&2
+        echo 'Yesko plugin: install Yesko or set YESKO_MCP_BIN to its executable' >&2
         exit 127
     fi
 fi
@@ -61,6 +66,9 @@ if [ "$has_root" -eq 0 ] && [ "$has_help" -eq 0 ]; then
         echo 'Yesko plugin: YESKO_MCP_ROOT is not an accessible directory' >&2
         exit 2
     fi
-    exec "$runtime" --root "$root_dir" "$@"
+    set -- --root "$root_dir" "$@"
+fi
+if [ "${runtime##*/}" = Yesko ]; then
+    set -- mcp "$@"
 fi
 exec "$runtime" "$@"

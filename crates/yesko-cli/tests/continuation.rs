@@ -1,8 +1,8 @@
 use serde_json::json;
-use yesko_cli::frontdoor::{dispatch, Host, Policy, Route};
-use yesko_cli::terminal::{dispatch_input, render, Decoder, Frame, Input};
-use yesko_cli::tui::{Effect, State};
-use yesko_cli::{parse_omni, Cli, Worker};
+use yesko_core::contract::cli::frontdoor::{dispatch, Host, Policy, Route};
+use yesko_core::contract::cli::{parse_omni, Cli, Worker};
+use yesko_tui::terminal::{dispatch_input, render, Decoder, Frame, Input};
+use yesko_tui::tui::{Effect, State};
 
 #[test]
 fn native_dispatch_propagates_status_and_blocks_dryrun_delete() {

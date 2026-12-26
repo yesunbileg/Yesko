@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use yesko_mcp::{
+use yesko_daemon::{
     http_policy::TOOLS_SCOPE,
     remote_http::{owner_decide, owner_pending},
 };
@@ -85,7 +85,8 @@ impl Fixture {
     }
 
     fn daemon(&self, web_config: Option<&Path>) -> (Running, Option<SocketAddr>) {
-        let mut cmd = self.command(env!("CARGO_BIN_EXE_yeskod"));
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_Yesko"));
+        cmd.arg("daemon");
         cmd.arg("--root")
             .arg(&self.root)
             .arg("--socket")
@@ -644,14 +645,16 @@ fn assert_cohosted_profiles(filesystem_root: bool, check: CohostCheck) {
             "params":{"name":"capture_screenshot","arguments":{"invalid_fixture_marker":true}}
         }));
         assert_eq!(local.recv(3)["result"]["isError"], true);
-        let activity = yesko_mcp::daemon::activity_snapshot(&fixture.socket, daemon.0.id())
+        let activity = yesko_daemon::daemon::activity_snapshot(&fixture.socket, daemon.0.id())
             .expect("same-UID, exact spawned daemon PID");
         assert_eq!(activity["active"], 0);
         assert_eq!(
             activity["toolCalls"],
             json!({"capture_screenshot":1,"list_files":2,"read_file":2})
         );
-        assert!(yesko_mcp::daemon::activity_snapshot(&fixture.socket, std::process::id()).is_err());
+        assert!(
+            yesko_daemon::daemon::activity_snapshot(&fixture.socket, std::process::id()).is_err()
+        );
         let receipt = activity.to_string();
         for forbidden in [
             public.to_str().unwrap(),
@@ -856,7 +859,7 @@ fn assert_command_contention(
             // bounded window for that reply before releasing the first effect.
             wait_for("second command admission", || {
                 let snapshot =
-                    yesko_mcp::daemon::activity_snapshot(&fixture.socket, daemon_pid).unwrap();
+                    yesko_daemon::daemon::activity_snapshot(&fixture.socket, daemon_pid).unwrap();
                 (snapshot["toolCalls"]["run_command"] == 2).then_some(())
             });
             match recv.recv_timeout(Duration::from_millis(100)) {
@@ -945,7 +948,7 @@ mod modern_local {
         let names = tool_names(&list);
         assert_eq!(
             names,
-            yesko_mcp::server::local_tool_ids()
+            yesko_daemon::server::local_tool_ids()
                 .iter()
                 .copied()
                 .collect::<BTreeSet<_>>()

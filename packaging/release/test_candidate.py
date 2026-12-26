@@ -33,7 +33,7 @@ class CandidateTests(unittest.TestCase):
 
     def make(self, name="candidate.tar", profile="debug", include_web=False, *, include_daemon=False):
         archive = self.base / name
-        names = c.BINS + (c.WEB_BINS if include_web else ()) + ((c.DAEMON_BIN,) if include_daemon else ())
+        names = c.BINS
         folder = self.target / profile
         folder.mkdir(exist_ok=True)
         for n in names:
@@ -161,8 +161,6 @@ class CandidateTests(unittest.TestCase):
         receipts = self.base / "receipts"
         receipts.mkdir()
         m["build_profile"] = "release"
-        for name in c.WEB_BINS:
-            m["files"]["bin/" + name] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
         binding = c.binding(m, sha)
         def write(gate, **extra):
             (receipts / (gate + ".json")).write_bytes(c.canonical({
@@ -170,9 +168,9 @@ class CandidateTests(unittest.TestCase):
         for gate in c.LOCAL:
             write(gate, details=self.fixture_details(gate))
         result = c.readiness(m, sha, receipts)
-        self.assertEqual(result["missing_or_invalid_gates"], ["web_e2e", "security"])
+        self.assertEqual(result["missing_or_invalid_gates"], ["web_e2e", "security", c.DAEMON_GATE])
         self.assertFalse(result["ready_for_review"])
-        for gate in ("web_e2e", "security"):
+        for gate in ("web_e2e", "security", c.DAEMON_GATE):
             e = receipts / (gate + ".evidence")
             e.write_bytes(b"synthetic test only")
             write(gate, evidence_sha256=c.file_hash(e))
@@ -182,13 +180,13 @@ class CandidateTests(unittest.TestCase):
         self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
         self.assertFalse(c.readiness(m, "f"*64, receipts)["ready_for_review"])
 
-    def test_production_profile_and_gateway_required(self):
+    def test_production_profile_and_binary_hash_required(self):
         a, m = self.make()
         sha = c.file_hash(a)
         receipts = self.base / "receipts"
         receipts.mkdir()
         def fill():
-            for gate in c.REQUIRED:
+            for gate in (*c.REQUIRED, c.DAEMON_GATE):
                 row = {"gate": gate, "status": "pass", "binding": c.binding(m, sha),
                        "details": self.fixture_details(gate) if gate in c.LOCAL else {}}
                 if gate not in c.LOCAL:
@@ -200,40 +198,34 @@ class CandidateTests(unittest.TestCase):
         self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
         m["build_profile"] = "release"
         fill()
-        self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
-        for name in c.WEB_BINS:
-            m["files"]["bin/" + name] = {"sha256": "a"*64, "size": 1, "mode": 0o755}
-        fill()
         self.assertTrue(c.readiness(m, sha, receipts)["ready_for_review"])
         self.assertFalse(c.readiness(m, sha, receipts)["production_approved"])
         stale = receipts / "security.json"
         row = json.loads(stale.read_text())
-        row["binding"]["executables"]["yesko-web"] = "b"*64
+        row["binding"]["executables"]["Yesko"] = "b"*64
         stale.write_bytes(c.canonical(row))
         self.assertFalse(c.readiness(m, sha, receipts)["ready_for_review"])
 
     def test_release_archive_preserves_gateway_and_hash(self):
         a, m = self.make("release.tar", "release", True)
         self.assertEqual(m["build_profile"], "release")
-        self.assertEqual(set(c.binding(m, c.file_hash(a))["executables"]), set(c.BINS) | set(c.WEB_BINS))
+        self.assertEqual(set(c.binding(m, c.file_hash(a))["executables"]), {"Yesko"})
         self.assertEqual(c.verify_archive(a, c.file_hash(a), self.base / "unpacked"), m)
-        self.assertEqual(c.file_hash(self.base / "unpacked/bin/yesko-web"),
-                         m["files"]["bin/yesko-web"]["sha256"])
+        self.assertEqual(c.file_hash(self.base / "unpacked/bin/Yesko"),
+                         m["files"]["bin/Yesko"]["sha256"])
 
     def test_daemon_archive_requires_web_and_bound_cohost_evidence(self):
-        # Opt-in changes inventory and receipt rules; schema 1 stays valid.
-        old, m0 = self.make("legacy.tar", "release", True)
-        self.assertEqual(m0["schema"], 1)
-        self.assertNotIn("bin/yeskod", m0["files"])
-        self.assertEqual(c.verify_archive(old, c.file_hash(old), self.base / "legacy"), m0)
+        default, m0 = self.make("default.tar", "release")
+        self.assertEqual(m0["schema"], 3)
+        self.assertEqual(c.verify_archive(default, c.file_hash(default), self.base / "default"), m0)
         with self.assertRaisesRegex(ValueError, "requires --include-web"):
             c.package(self.repo, self.target, self.base / "invalid.tar", include_daemon=True)
         archive, m = self.make("daemon.tar", "release", True, include_daemon=True)
         sha = c.file_hash(archive)
-        self.assertEqual(m["schema"], 2)
+        self.assertEqual(m, m0)
         self.assertEqual(c.verify_archive(archive, sha, self.base / "daemon"), m)
-        self.assertEqual(c.binding(m, sha)["executables"]["yeskod"],
-                         c.file_hash(self.base / "daemon/bin/yeskod"))
+        self.assertEqual(c.binding(m, sha)["executables"]["Yesko"],
+                         c.file_hash(self.base / "daemon/bin/Yesko"))
         receipts = self.base / "daemon-receipts"
         receipts.mkdir()
         def write(gate):
@@ -273,8 +265,8 @@ class CandidateTests(unittest.TestCase):
             path.write_text(name)
             path.chmod(0o755)
         meta = json.dumps({"workspace_members": ["fixture"], "packages": [{
-            "id": "fixture", "name": "yesko-daemon", "targets": [
-                {"name": name, "kind": ["bin"]} for name in (c.WEB_BIN, c.DAEMON_BIN)
+            "id": "fixture", "name": "yesko-cli", "targets": [
+                {"name": name, "kind": ["bin"]} for name in names
             ],
         }]})
         artifacts = "\n".join(json.dumps({
@@ -341,7 +333,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_missing_gateway_target_and_stale_cargo_file(self):
         (self.target / "release").mkdir()
-        stale = self.target / "release/yesko-web"
+        stale = self.target / "release/Yesko"
         stale.write_text("stale")
         stale.chmod(0o755)
         with patch.object(c, "command", return_value=json.dumps({"workspace_members": [], "packages": []})):

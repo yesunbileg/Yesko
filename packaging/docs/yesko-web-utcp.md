@@ -46,7 +46,7 @@ The HTTP adapter below preserves its existing OAuth requirement; it is not
 the stdio profile and does not remove or replace HTTP authentication.
 
 The official `tunnel-client` can forward HTTP to the already-running
-`yeskod --web-config` listener. Generate a dry-run profile from the same
+`Yesko daemon --web-config` listener. Generate a dry-run profile from the same
 owner-private JSON file:
 
 ```sh
@@ -107,8 +107,8 @@ In an isolated checkout, run the executable loopback fixture and the
 command-builder test using the repository's build coordinator:
 
 ```sh
-python3 -B packaging/build_coordinator.py -- cargo test --locked -p yesko-mcp --test remote_web_lifecycle utcp_discovery_is_authenticated_and_matches_the_web_registry
-python3 -B packaging/build_coordinator.py -- cargo test --locked -p yesko-integrations --test openai_tunnel web_tunnel_routes_to_existing_yesko_http_without_a_child_server
+python3 -B packaging/build_coordinator.py -- cargo test --locked -p yesko-cli --test remote_web_lifecycle utcp_discovery_is_authenticated_and_matches_the_web_registry
+python3 -B packaging/build_coordinator.py -- cargo test --locked -p yesko-core --test integrations_openai_tunnel web_tunnel_routes_to_existing_yesko_http_without_a_child_server
 ```
 
 The fixture uses an ephemeral port and temporary workspace, approves and

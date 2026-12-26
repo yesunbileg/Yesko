@@ -3,7 +3,7 @@ Description=Yesko native Local and Web engine
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/yeskod --root %h --web-config %h/.local/state/yesko/.yesko-web-private/yeskod-config.json
+ExecStart=%h/.local/bin/Yesko daemon --root %h --web-config %h/.local/state/yesko/.yesko-web-private/yeskod-config.json
 RuntimeDirectory=.yesko-web-private
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=no

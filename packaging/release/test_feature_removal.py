@@ -20,15 +20,15 @@ class RemovedFeatures(unittest.TestCase):
     def test_removed_modules_are_not_shipped(self):
         for path in (
             "crates/yesko-state",
-            "crates/yesko-mcp/src/authorized.rs",
-            "crates/yesko-mcp/src/omni_legacy.rs",
-            "crates/yesko-cli/src/native_dashboard.rs",
-            "crates/yesko-integrations/src/chatgpt_lifecycle.rs",
-            "crates/yesko-integrations/src/chatgpt_supported.rs",
-            "crates/yesko-integrations/src/controller.rs",
-            "crates/yesko-integrations/src/statussa.rs",
-            "crates/yesko-integrations/src/codex_usage.rs",
-            "crates/yesko-platform/src/system_metrics.rs",
+            "crates/yesko-daemon/src/authorized.rs",
+            "crates/yesko-daemon/src/omni_legacy.rs",
+            "crates/yesko-tui/src/native_dashboard.rs",
+            "crates/yesko-core/src/integrations/chatgpt_lifecycle.rs",
+            "crates/yesko-core/src/integrations/chatgpt_supported.rs",
+            "crates/yesko-core/src/integrations/controller.rs",
+            "crates/yesko-core/src/integrations/statussa.rs",
+            "crates/yesko-core/src/integrations/codex_usage.rs",
+            "crates/yesko-core/src/platform/system_metrics.rs",
         ):
             self.assertFalse((ROOT / path).exists(), path)
 
@@ -56,9 +56,9 @@ class SharedBuildCoordinator(unittest.TestCase):
 
     def test_deleted_status_scope_cannot_create_a_web_gateway(self):
         for path in [
-            "crates/yesko-mcp/src/remote_http.rs",
-            "crates/yesko-mcp/src/remote_oauth.rs",
-            "crates/yesko-mcp/src/http_policy.rs",
+            "crates/yesko-daemon/src/remote_http.rs",
+            "crates/yesko-daemon/src/remote_oauth.rs",
+            "crates/yesko-daemon/src/http_policy.rs",
         ]:
             source = (ROOT / path).read_text(encoding="utf-8")
             self.assertNotIn('"ud:status"', source, path)

@@ -12,8 +12,8 @@ runtime, display, and seat. For example, when those values match your session:
 {"runtime_dir":"/run/user/1000","display":"wayland-1","seat":"seat0"}
 ```
 
-The daemon must be built with `cargo build --locked -p yesko-cli --bin yeskod
---features native-clipboard`, then explicitly started with
+The daemon must be built with `cargo build --locked -p yesko-cli --bin Yesko
+--features native-clipboard`, then explicitly started using `Yesko daemon` with
 `--clipboard-config /absolute/private/clipboard.json`. Without both opt-ins
 the owner-local session does not advertise `clipboard_write`. The optional
 tool is available to owner-local clients on that daemon socket, not Web

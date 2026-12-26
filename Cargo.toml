@@ -1,16 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/yesko-contract",
-    "crates/yesko-verify",
-    "crates/yesko-auth",
-    "crates/yesko-platform",
-    "crates/yesko-exec",
-    "crates/yesko-mcp",
-    "crates/yesko-integrations",
-    "crates/yesko-cli",
-    "crates/yesko-ops",
-]
+members = ["crates/yesko-core", "crates/yesko-daemon", "crates/yesko-tui", "crates/yesko-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,18 +8,11 @@ edition = "2021"
 publish = false
 
 [workspace.dependencies]
-yesko-contract = { path = "crates/yesko-contract" }
-yesko-auth = { path = "crates/yesko-auth" }
-yesko-platform = { path = "crates/yesko-platform" }
-yesko-exec = { path = "crates/yesko-exec" }
-yesko-integrations = { path = "crates/yesko-integrations" }
-yesko-mcp = { path = "crates/yesko-mcp" }
-yesko-ops = { path = "crates/yesko-ops" }
-yesko-cli = { path = "crates/yesko-cli" }
-yesko-verify = { path = "crates/yesko-verify" }
+yesko-core = { path = "crates/yesko-core" }
+yesko-daemon = { path = "crates/yesko-daemon" }
+yesko-tui = { path = "crates/yesko-tui" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-chrono-tz = "0.10"
 crc32fast = "1.4"
 getrandom = "0.2"
 image = { version = "=0.25.10", default-features = false, features = ["png", "webp"] }
@@ -37,7 +20,6 @@ libc = "0.2"
 memchr = "2"
 rand = "0.8"
 regex = "1"
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.10"
@@ -46,6 +28,5 @@ tempfile = "3"
 toml = "0.8"
 unicode-ident = "1"
 url = "2"
-uuid = { version = "1", features = ["v4"] }
 zune-core = "0.5"
 zune-jpeg = "=0.5.15"

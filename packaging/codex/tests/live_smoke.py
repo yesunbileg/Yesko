@@ -4,12 +4,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / "packaging"))
+from local_probe import probe
+
 PLUGIN = REPO / "packaging/codex"
-BIN = Path(os.environ.get("YESKO_MCP_BIN", REPO / "target/debug/yesko-mcp"))
+BIN = Path(os.environ.get("YESKO_MCP_BIN", REPO / "target/debug/Yesko"))
 
 
 def cmd(args, env):
@@ -19,7 +23,7 @@ def cmd(args, env):
 
 def main():
     if not shutil.which("codex") or not os.access(BIN, os.X_OK):
-        raise SystemExit("codex CLI and executable yesko-mcp are required")
+        raise SystemExit("codex CLI and executable Yesko are required")
     with tempfile.TemporaryDirectory(prefix="yesko-codex-smoke-") as tmp:
         root = Path(tmp) / "workspace"
         root.mkdir()
@@ -44,34 +48,10 @@ def main():
         yesko = [s for s in servers if s.get("name") == "yesko" and s.get("enabled")]
         assert len(yesko) == 1
         transport = yesko[0]["transport"]
+        assert "YESKO_MCP_GROUPED" in transport["env_vars"]
         env.update(transport.get("env") or {})
-        packet = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-             "params": {"protocolVersion": "2025-03-26",
-                        "clientInfo": {"name": "codex-smoke", "version": "1"},
-                        "capabilities": {}}},
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-             "params": {"name": "capture_screenshot", "arguments": {
-                 "target": {"kind": "region", "x": 0, "y": 0, "width": 0, "height": 1}}}},
-        ]
-        reply = subprocess.run(
-            [transport["command"], *transport.get("args", [])],
-            input="".join(json.dumps(row) + "\n" for row in packet),
-            text=True, capture_output=True, env=env, cwd=root, timeout=12, check=True,
-        ).stdout
-        rows = {row["id"]: row for row in map(json.loads, reply.splitlines())}
-        assert rows[1]["result"]["serverInfo"]["name"] == "Yesko"
-        names = [tool["name"] for tool in rows[2]["result"]["tools"]]
-        assert sorted(names) == [
-            "Blender", "Messenger",
-            "app_launch", "app_list", "capture_screenshot",
-            "desktop_click", "desktop_drag", "desktop_keyboard", "desktop_snapshot",
-            "desktop_ui", "desktop_ui_action", "desktop_wait", "desktop_zoom", "window_action",
-        ], names
-        rejected = rows[3]["result"]
-        assert rejected["isError"] and rejected["content"][0]["text"] == "Invalid tool arguments."
+        command = [transport["command"], *transport.get("args", [])]
+        assert probe(command, root, env) == (True, True)
         print("CODEX_YESKO_LOCAL_CATALOG_PASS")
         cmd(["sh", str(PLUGIN / "uninstall.sh")], env)
         remaining = json.loads(cmd(["codex", "mcp", "list", "--json"], env))
