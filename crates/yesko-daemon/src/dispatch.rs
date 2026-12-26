@@ -174,6 +174,21 @@ impl InvocationPolicy<'_> {
         }
     }
 
+    fn check_authorization(
+        authorize: Option<&dyn Fn() -> bool>,
+        context: &CallContext,
+    ) -> Result<(), ToolFailure> {
+        if authorize.is_some_and(|check| !check()) {
+            // The live grant check can itself observe cancellation.
+            return Err(if context.is_cancelled() {
+                ToolFailure::External("Request cancelled before dispatch.")
+            } else {
+                ToolFailure::PermissionRequired
+            });
+        }
+        Ok(())
+    }
+
     fn check_deadline(self) -> Result<(), ToolFailure> {
         if self
             .deadline
@@ -330,12 +345,7 @@ impl Registry {
                     return Err(ToolFailure::External("Yesko execution is busy."));
                 }
                 Err(LockFailure::Busy) => {
-                    if waiting_authorize
-                        .take()
-                        .is_some_and(|authorize| !authorize())
-                    {
-                        return Err(ToolFailure::PermissionRequired);
-                    }
+                    InvocationPolicy::check_authorization(waiting_authorize.take(), context)?;
                     let poll = Duration::from_millis(5);
                     std::thread::sleep(policy.deadline.map_or(poll, |deadline| {
                         poll.min(deadline.saturating_duration_since(Instant::now()))
@@ -406,9 +416,7 @@ impl Registry {
         };
         // Authorization is repeated after acquisition (including on the
         // independently bounded observation lane), never only before waiting.
-        if policy.authorize.is_some_and(|authorize| !authorize()) {
-            return Err(ToolFailure::PermissionRequired);
-        }
+        InvocationPolicy::check_authorization(policy.authorize, context)?;
         // The pinned workspace identity is checked after the live OAuth
         // callback, which can itself wait on issuer synchronization.
         if let Some(session) = &self.session {
