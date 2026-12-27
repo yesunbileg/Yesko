@@ -16,11 +16,15 @@ fn row(s: impl Into<String>, tone: Tone) -> Row {
 }
 
 fn clean(text: &str) -> String {
-    // External text is bounded ASCII; trusted frames own all box characters.
+    // Keep external text to printable, single-cell characters. The Cyrillic
+    // letters below include Mongolian Ө and Ү, but no combining/bidi controls.
     text.chars()
         .take(512)
         .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
+            if c.is_ascii_graphic()
+                || c == ' '
+                || matches!(c, '\u{0400}'..='\u{0481}' | '\u{048a}'..='\u{052f}')
+            {
                 c
             } else {
                 '.'
@@ -180,7 +184,7 @@ fn dashboard_activity(snapshot: &Value) -> Cow<'_, Value> {
             .get(tool)
             .map_or(Some(0), Value::as_u64)
     };
-    let counts = TOOL_COUNTS
+    let mut counts: serde_json::Map<String, Value> = TOOL_COUNTS
         .iter()
         .map(|(tool, _)| {
             // desktop_snapshot is newly optional on Web. A legacy secure
@@ -199,6 +203,24 @@ fn dashboard_activity(snapshot: &Value) -> Cow<'_, Value> {
             ((*tool).into(), Value::from(calls))
         })
         .collect();
+    // The dashboard has six summary rows, not a six-tool ledger.
+    // Preserve explicitly observed capabilities for the paged detail view.
+    for (stats, private) in [(snapshot, false), (secure, true)] {
+        if let Some(calls) = stats["toolCalls"].as_object() {
+            for (name, value) in calls {
+                if TOOL_COUNTS.iter().any(|(key, _)| *key == name.as_str())
+                    || !known_count_name(name)
+                    || (private && !isolated_web_tool_ids().contains(&name.as_str()))
+                {
+                    continue;
+                }
+                if let Some(n) = value.as_u64() {
+                    let prev = counts.get(name).and_then(Value::as_u64).unwrap_or(0);
+                    counts.insert(name.clone(), Value::from(prev.saturating_add(n)));
+                }
+            }
+        }
+    }
     observed.insert("toolCalls".into(), Value::Object(counts));
 
     let mut native = snapshot["events"]
@@ -670,6 +692,8 @@ fn device_body(snapshot: &Value, wide: bool, width: usize, rows: usize) -> Lines
     let (tailscale, tailscale_tone) = tailscale_status(snapshot);
     let tailscale = if tailscale.len() > width {
         match tailscale {
+            "TAILSCALE LOCAL OK" => "TS LOCAL OK",
+            "TAILSCALE STALE" => "TS STALE",
             "TAILSCALE NOT VERIFIED" => "TS NOT VERIFIED",
             "TAILSCALE UNAVAILABLE" => "TS UNAVAILABLE",
             _ => "TAILSCALE UNKNOWN",
@@ -984,13 +1008,13 @@ fn dashboard(snapshot: &Value, width: usize, height: usize) -> Lines {
     rows
 }
 
-fn registered_count(snapshot: &Value) -> String {
-    snapshot["registeredTools"]
-        .as_array()
-        .map_or("--".into(), |names| names.len().to_string())
+fn known_count_name(name: &str) -> bool {
+    isolated_web_tool_ids().contains(&name)
+        || local_tool_ids().contains(&name)
+        || name == "clipboard_write"
 }
 
-fn developer_tool_inventory() -> Vec<String> {
+fn developer_tool_inventory(snapshot: &Value) -> Vec<String> {
     let local = local_tool_ids();
     let web = web_tool_ids();
     let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
@@ -1010,14 +1034,14 @@ fn developer_tool_inventory() -> Vec<String> {
         groups[group].push(name);
     }
     let mut rows = vec![
-        format!("Local MCP tools ({})", local.len()),
+        format!("Local default capabilities ({})", local.len()),
         local.join(" · "),
-        format!("Secure Tunnel tool catalog (max {})", isolated_web_tool_ids().len()),
+        format!("Secure Tunnel eligible capabilities (max {})", isolated_web_tool_ids().len()),
         format!(
             "ChatGPT: isolated worker, owner-configured subset. Same-owner canary max {}. App groups: Blender, Messenger.",
             secure_web_tool_ids().len()
         ),
-        format!("Web MCP tool catalog ({})", web.len()),
+        format!("Web built-in capabilities ({})", web.len()),
         "Claude: Tailscale, configured tools and OAuth grant.".into(),
     ];
     rows.extend(
@@ -1029,8 +1053,22 @@ fn developer_tool_inventory() -> Vec<String> {
     );
     rows.extend([
         "Your AI client manages optional plugins: Design Router, Exa, Context7.".into(),
-        "The control room does not launch other plugins.".into(),
+        "Clients may group capabilities; this is not a live tools/list count.".into(),
     ]);
+    let activity = dashboard_activity(snapshot);
+    if let Some(counts) = activity["toolCalls"].as_object() {
+        let mut reported = counts
+            .iter()
+            .filter_map(|(name, count)| {
+                let n = count.as_u64()?;
+                (n != 0 && known_count_name(name)).then(|| format!("{name}: {n}"))
+            })
+            .peekable();
+        if reported.peek().is_some() {
+            rows.push("Observed tool calls (Local / Web / Secure)".into());
+            rows.extend(reported);
+        }
+    }
     rows
 }
 
@@ -1047,13 +1085,13 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
         Page::Remote => {
             let mut options = vec![
                 format!(
-                    "Local: stdio MCP | {} | Catalog {}",
+                    "Local: stdio MCP | {} | {} default capabilities",
                     daemon_status(snapshot).0,
-                    registered_count(snapshot)
+                    local_tool_ids().len()
                 ),
                 "Web / ChatGPT: Secure MCP Tunnel (private stdio).".into(),
                 format!(
-                    "Isolated: up to {} tools. Canary: up to {}. Only owner-enabled tools.",
+                    "Isolated: up to {} capabilities. Canary: up to {}. Only owner-enabled capabilities.",
                     isolated_web_tool_ids().len(),
                     secure_web_tool_ids().len()
                 ),
@@ -1126,7 +1164,7 @@ fn overlay(state: &State, snapshot: &Value, width: usize, height: usize) -> Rows
             ]);
             ("REMOTE DESKTOP", options)
         }
-        Page::Tools => ("DEVELOPER TOOLS", developer_tool_inventory()),
+        Page::Tools => ("DEVELOPER TOOLS", developer_tool_inventory(snapshot)),
         Page::Help => (
             "KEYBOARD HELP",
             vec![
@@ -1271,7 +1309,10 @@ fn exact_rows(text: &str, width: usize, tone: Tone) -> Lines {
 
 fn safe_approval_value<'a>(selected: &'a Value, key: &str) -> Option<&'a str> {
     let value = selected[key].as_str()?;
-    (!value.is_empty() && value.len() <= 512 && value == clean(value)).then_some(value)
+    (!value.is_empty()
+        && value.len() <= 512
+        && value.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+    .then_some(value)
 }
 
 fn selected_approval(snapshot: &Value, width: usize) -> Option<Lines> {
@@ -1994,6 +2035,43 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
 mod donor_render_fixture {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compact_tailscale_ready_is_not_reported_as_unknown() {
+        let rows = device_body(&json!({"tunnelStatus":"ready"}), false, 15, 4);
+        assert!(rows
+            .iter()
+            .flatten()
+            .any(|(label, _)| label == "TS LOCAL OK"));
+    }
+
+    #[test]
+    fn display_accepts_cyrillic_but_not_controls_or_approval_identifiers() {
+        assert_eq!(clean("Өглөө Үүр\x1b\n\u{202e}"), "Өглөө Үүр...");
+        assert_eq!(
+            safe_approval_value(&json!({"client":"Өглөө"}), "client"),
+            None
+        );
+    }
+
+    #[test]
+    fn extra_tool_counts_merge_and_are_visible_in_tools_page() {
+        let snapshot = json!({"toolCalls":{"app_list":2}, "secureTunnelServiceActive":true,
+            "secureTunnelMode":"isolated", "secureTunnelWorkerActive":true,
+            "secureActivity":{"requests":3,"toolCalls":{"app_list":3}}});
+        assert_eq!(dashboard_activity(&snapshot)["toolCalls"]["app_list"], 5);
+        let mut state = State::default();
+        state.key('d');
+        let text = (0..12)
+            .map(|_| {
+                let screen = render(&state, &snapshot, 100, 28).rows.join("\n");
+                state.key('\t');
+                screen
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("app_list: 5"), "{text}");
+    }
 
     #[test]
     fn dashboard_does_not_present_local_secure_service_as_verified_connection() {

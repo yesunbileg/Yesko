@@ -516,8 +516,6 @@ fn descriptor_for(name: &str, legacy: bool) -> Value {
     if let Some((_, title, description)) = async_search::TOOLS.iter().find(|tool| tool.0 == name) {
         descriptor["title"] = json!(title);
         descriptor["description"] = json!(description);
-    } else {
-        descriptor["description"] = json!(format!("Yesko unified tool: {name}"));
     }
     if legacy {
         let schema = &mut descriptor["inputSchema"];
@@ -1051,6 +1049,25 @@ mod paging_r3_tests {
     fn call(registry: &Registry, args: Value) -> Result<Value, ToolFailure> {
         let result = registry.invoke_tool("list_files", args, Arc::new(AtomicBool::new(false)))?;
         Ok(serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn read_descriptors_keep_actionable_catalog_descriptions() {
+        for (name, purpose) in [
+            ("get_file_info", "metadata"),
+            ("list_files", "directory"),
+            ("read_file", "UTF-8"),
+            ("read_multiple_files", "per-file"),
+            ("search_text", "matches"),
+            ("view_image", "image"),
+        ] {
+            for legacy in [false, true] {
+                let descriptor = descriptor_for(name, legacy);
+                let description = descriptor["description"].as_str().unwrap();
+                assert!(description.contains(purpose), "{name}: {description}");
+                assert_eq!(descriptor["description"], tools()[name]["description"]);
+            }
+        }
     }
 
     #[test]

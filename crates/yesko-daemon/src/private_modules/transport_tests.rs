@@ -49,7 +49,11 @@ for line in sys.stdin:
 "#;
 
 fn test_policy(script_text: &str) -> (TempDir, PathBuf) {
-    let d = tempfile::tempdir().unwrap();
+    // The production transport only accepts a private owner directory under sticky /tmp.
+    let d = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let python = Path::new("/usr/bin/python3").canonicalize().unwrap();
     let script = d.path().join("main.py");
     fs::write(&script, script_text).unwrap();

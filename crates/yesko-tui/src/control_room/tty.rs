@@ -21,10 +21,7 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use yesko_daemon::{
-    remote_http::{owner_pending, OwnerPairing},
-    server::local_tool_ids,
-};
+use yesko_daemon::remote_http::{owner_pending, OwnerPairing};
 
 const INPUT: libc::c_int = libc::STDIN_FILENO;
 const OUTPUT: libc::c_int = libc::STDOUT_FILENO;
@@ -493,7 +490,6 @@ impl<'a> App<'a> {
             "host": self.host,
             "platform": format!("{} {}", std::env::consts::OS, if std::env::consts::ARCH == "x86_64" { "x64" } else { std::env::consts::ARCH }),
             "workspace": self.workspace,
-            "registeredTools": local_tool_ids(),
             "uptimeSeconds": self.dashboard_started.elapsed().as_secs(),
             "notice": self.notice.filter(|(_, until)| Instant::now() < *until).map(|n| n.0),
             "canStopTunnel": false,
@@ -884,8 +880,13 @@ impl<'a> App<'a> {
                 self.clear_pairing_context();
                 if result.is_ok() {
                     self.engine = Engine::RestartVerified;
-                    self.state = State::default();
-                    self.dashboard_started = Instant::now();
+                    // Keep the operator's navigation; only expire data tied to the old engine.
+                    if let Some(id) = self.state.connection_generation() {
+                        self.state.connection_expired(id);
+                    }
+                    self.connection = None;
+                    self.painted_connection = None;
+                    self.approval_index = None;
                     self.notice("Yesko engine restarted and new Local connection verified.");
                 } else {
                     self.engine = Engine::Unverified;

@@ -224,6 +224,33 @@ struct LocalListener {
     _path: SocketPath,
 }
 
+// Stop flags do not have a pollable descriptor. Bound their idle observation
+// delay while letting a queued connection wake the listener immediately.
+const IDLE_STOP_CHECK_MS: libc::c_int = 200;
+
+fn wait_for_local_activity(listener: &UnixListener, timeout_ms: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut event = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: event is writable and listener owns its fd for the whole call.
+    let n = unsafe { libc::poll(&mut event, 1, timeout_ms) };
+    if n < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::Interrupted {
+            Ok(())
+        } else {
+            Err(err)
+        };
+    }
+    if n > 0 && event.revents & libc::POLLIN == 0 {
+        return Err(io::Error::other("Local listener unavailable"));
+    }
+    Ok(())
+}
+
 impl LocalListener {
     fn bind(path: &Path) -> io::Result<Self> {
         verify_private_parent(path)?;
@@ -301,7 +328,10 @@ impl LocalListener {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+                    if let Err(error) = wait_for_local_activity(&self.listener, IDLE_STOP_CHECK_MS)
+                    {
+                        break Err(error);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => break Err(e),
@@ -602,20 +632,23 @@ impl Daemon {
 }
 
 #[cfg(test)]
+fn private_socket_fixture() -> tempfile::TempDir {
+    // tempdir otherwise requests 0777, making the owner-socket tests depend on umask.
+    tempfile::Builder::new()
+        .prefix("yk-sock-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
 
-    fn private_fixture() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("yk-sock-")
-            .tempdir_in("/tmp")
-            .unwrap()
-    }
-
     #[test]
     fn socket_is_private_peer_checked_and_cleaned_on_drop() {
-        let dir = private_fixture();
+        let dir = private_socket_fixture();
         let socket = dir.path().canonicalize().unwrap().join("yesko.sock");
         let listener = LocalListener::bind(&socket).unwrap();
         assert_eq!(fs::symlink_metadata(&socket).unwrap().mode() & 0o777, 0o600);
@@ -631,8 +664,48 @@ mod tests {
     }
 
     #[test]
+    fn idle_listener_checks_shutdown_without_waking_every_ten_milliseconds() {
+        use std::cell::Cell;
+        let dir = private_socket_fixture();
+        let listener = LocalListener::bind(&dir.path().join("idle.sock")).unwrap();
+        let config = ServerConfig::new(dir.path(), dir.path());
+        let start = Instant::now();
+        let checks = Cell::new(0);
+        listener
+            .serve(
+                config,
+                || {
+                    checks.set(checks.get() + 1);
+                    start.elapsed() >= Duration::from_millis(350)
+                },
+                || {},
+            )
+            .unwrap();
+        assert!(checks.get() <= 6, "idle shutdown checks: {}", checks.get());
+    }
+
+    #[test]
+    fn pending_connection_wakes_listener_before_stop_check_timeout() {
+        let dir = private_socket_fixture();
+        let path = dir.path().join("wake.sock");
+        let listener = LocalListener::bind(&path).unwrap();
+        let stream = UnixStream::connect(path).unwrap();
+        let (sent, received) = mpsc::channel();
+        let poller = thread::spawn(move || {
+            wait_for_local_activity(&listener.listener, 10_000).unwrap();
+            let _accepted = listener.listener.accept().unwrap();
+            sent.send(()).unwrap();
+        });
+        received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ready connection must wake poll");
+        poller.join().unwrap();
+        drop(stream);
+    }
+
+    #[test]
     fn bind_never_replaces_a_file_or_running_listener() {
-        let dir = private_fixture();
+        let dir = private_socket_fixture();
         let socket = dir.path().canonicalize().unwrap().join("yesko.sock");
         fs::write(&socket, b"preserve").unwrap();
         assert!(LocalListener::bind(&socket).is_err());
@@ -646,7 +719,7 @@ mod tests {
 
     #[test]
     fn unsafe_socket_locations_are_rejected_before_a_connection() {
-        let dir = private_fixture();
+        let dir = private_socket_fixture();
         let base = dir.path().canonicalize().unwrap();
         let unsafe_dir = base.join("visible");
         DirBuilder::new().mode(0o755).create(&unsafe_dir).unwrap();
@@ -664,7 +737,7 @@ mod tests {
 
     #[test]
     fn web_config_is_explicit_and_cannot_include_the_local_socket() {
-        let dir = private_fixture();
+        let dir = private_socket_fixture();
         let base = dir.path().canonicalize().unwrap();
         let socket = base.join("yesko.sock");
         let mut config = WebFile {

@@ -116,3 +116,20 @@ After full migration, 27 verified unreferenced user-owned old release/build/cach
 **Boundaries:** actual foreground desktop input was not exercised; external Claude Tailscale authenticated access, long soak, real reboot/suspend, and full workload memory/GPU regressions were not independently verified in this report. Peak RSS and latency above refer only to the Local catalog benchmark. No claim of universal performance or production readiness.
 
 **Decision:** retain V2 on this device: genuine improvements in catalog CPU/latency and executable size, opt-in grouping works through actual ChatGPT Secure MCP, with a small benchmark peak-RSS increase. Verify external-client OAuth sessions separately and retain all route-specific controls.
+
+## 7. Post-audit regression fixes (2026-12-27)
+
+Candidate based on `8acf59a`; production was not replaced. Rust-first changes: idle listener waits on poll (200 ms maximum idle stop observation, immediate socket wake); explicit private test fixture modes and bounded peer accept; six read-tool descriptions; TUI Cyrillic rendering, restart navigation, capability counts and compact Tailscale status. Existing global shortcuts, client cap, OAuth TTL/refresh and mutation authorization gate are unchanged.
+
+| Verification | Result |
+|---|---|
+| Release build, formatting and diff check | PASS |
+| Cloud workspace baseline | 628 pass, 68 fail, 2 opt-in ignored |
+| Cloud patched workspace | 633 pass, 70 fail, 2 opt-in ignored; all 68 prior failure names unchanged; 2 new socket tests blocked by cloud private-path/socket restrictions |
+| Real Arch, same patched daemon unit binary, umask 022 and 077 | 122 pass, 0 fail under each; 2 opt-in ignored by default |
+| Real Arch, all 14 other cloud-failing test groups, each umask | 205 pass, 0 fail under each |
+| Real Arch opt-in daemon tests | 2/2 pass |
+| Distinct workspace tests across cloud + resolved Arch groups | 705 pass, 0 unresolved test failures (703 default + 2 opt-in); not a single-host full-suite run |
+| Packaging | 91/91 pass |
+
+Arch executable archives were built in cloud from the exact candidate source, SHA-256 checked after transfer, and run with isolated fixture state; no production service restart. Native build attempt stopped on thermal limit, not a Rust error. Actual listener regression tests passed under both umasks. Synthetic read dispatch: median 327.81 ms sequential (1), 82.99 ms concurrent (4), 8 fixture calls / 5 samples; no real external tunnel latency claim. Existing actual native and secure worker remained active. Live production cutover, external signed-in Claude, reboot/suspend and real desktop input are not established by these tests.

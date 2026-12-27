@@ -231,7 +231,7 @@ mod readiness_tests {
     };
 
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf, UnixListener) {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::daemon::private_socket_fixture();
         let path = dir.path().canonicalize().unwrap().join("native.sock");
         let listener = UnixListener::bind(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -330,6 +330,9 @@ mod readiness_tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+        // A completed connect is already in the accept queue. An earlier
+        // path-validation failure must fail this test, not hang in accept().
+        listener.set_nonblocking(true).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         use std::io::Read;

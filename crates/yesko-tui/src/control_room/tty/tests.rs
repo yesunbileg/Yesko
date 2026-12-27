@@ -403,3 +403,22 @@ fn only_a_verified_boolean_listener_can_enable_web_actions() {
         assert_eq!(view["canPairWeb"], false);
     }
 }
+
+#[test]
+fn restart_keeps_navigation_without_retaining_connection_actions() {
+    use crate::tui::Page;
+    let mut app = App::new(Path::new("/"), None, None);
+    app.state.key('d');
+    app.state.key('\t');
+    app.apply_event(EngineEvent::Restart(Ok(())));
+    assert_eq!(app.state.page(), Page::Tools);
+    assert_eq!(app.state.page_offset(), 1);
+    let Effect::RefreshConnection(old) = app.state.key('c') else {
+        panic!()
+    };
+    app.state.connection_finished(old, true);
+    app.apply_event(EngineEvent::Restart(Ok(())));
+    assert_eq!(app.state.page(), Page::Connection);
+    assert!(!app.state.connection_available());
+    assert_eq!(app.state.connection_finished(old, true), Effect::None);
+}

@@ -400,6 +400,7 @@
   },
   "list_files": {
     "name": "list_files",
+    "description": "List a page of entries in a workspace directory.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -446,6 +447,7 @@
   },
   "read_file": {
     "name": "read_file",
+    "description": "Read UTF-8 text from one workspace file.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -469,6 +471,7 @@
   },
   "read_multiple_files": {
     "name": "read_multiple_files",
+    "description": "Read multiple UTF-8 workspace files in one request, with per-file results or errors.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -491,6 +494,7 @@
   },
   "search_text": {
     "name": "search_text",
+    "description": "Search workspace text and return bounded matches.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -511,6 +515,7 @@
   },
   "get_file_info": {
     "name": "get_file_info",
+    "description": "Get file or directory metadata: type, size and modification time without reading contents.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -534,6 +539,7 @@
   },
   "view_image": {
     "name": "view_image",
+    "description": "Return a decoded preview of a workspace image file.",
     "inputSchema": {
       "type": "object",
       "properties": {

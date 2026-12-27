@@ -71,7 +71,11 @@ fn roomy_overlays_keep_the_donor_rules_and_insets_without_losing_controls() {
     let cases = [
         (&[' '][..], "MODULES", "1 Remote Desktop"),
         (&[' ', '1'][..], "REMOTE DESKTOP", "Press C for native Web"),
-        (&['d'][..], "DEVELOPER TOOLS", "Web MCP tool catalog (34)"),
+        (
+            &['d'][..],
+            "DEVELOPER TOOLS",
+            "Web built-in capabilities (34)",
+        ),
         (&['?'][..], "KEYBOARD HELP", "Yesko tui"),
     ];
     for (keys, heading, content) in cases {
@@ -728,6 +732,7 @@ fn secure_service_and_tailscale_have_independent_local_statuses() {
         .find("Claude: Tailscale HTTPS with OAuth")
         .expect(&overlay);
     assert!(admin < tailscale, "{overlay}");
+    assert!(overlay.contains("14 default capabilities"), "{overlay}");
 
     let opposite = json!({
         "daemonStatus": "connected",
@@ -889,12 +894,18 @@ fn developer_tools_distinguishes_built_in_local_and_web_without_claiming_access(
     let mut state = State::default();
     state.key('d');
     let screen = render(&state, &json!({}), 132, 30).rows.join("\n");
-    let local = screen.find("Local MCP tools (14)").expect(&screen);
-    let secure = screen
-        .find("Secure Tunnel tool catalog (max 36)")
+    let local = screen
+        .find("Local default capabilities (14)")
         .expect(&screen);
-    let web = screen.find("Web MCP tool catalog (34)").expect(&screen);
+    let secure = screen
+        .find("Secure Tunnel eligible capabilities (max 36)")
+        .expect(&screen);
+    let web = screen
+        .find("Web built-in capabilities (34)")
+        .expect(&screen);
     assert!(local < secure && secure < web, "{screen}");
+    assert!(screen.contains("not a live tools/list count"), "{screen}");
+    assert!(!screen.contains("Local MCP tools (14)"), "{screen}");
     assert!(
         screen[secure..web].contains("App groups: Blender, Messenger"),
         "{screen}"
