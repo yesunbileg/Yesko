@@ -480,7 +480,7 @@ mod tests {
         for target in [alias.join("marker.txt"), alias.join("nonexisting")] {
             assert_eq!(
                 call("get_file_info", json!({"path":target})),
-                Err(ToolFailure::PermissionRequired)
+                Err(ToolFailure::External(crate::read_capabilities::SYMLINK))
             );
         }
         let listed = call("list_files", json!({"path":root})).unwrap();
@@ -555,7 +555,7 @@ mod tests {
                 "run_command",
                 json!({"cwd":alias,"command":"/usr/bin/printf","args":["%s","marker"],"timeoutMs":1000})
             ),
-            Err(ToolFailure::PermissionRequired)
+            Err(ToolFailure::External(crate::read_capabilities::SYMLINK))
         );
         for (name, args) in [
             ("create_directory", json!({"path":alias.join("new-dir")})),
@@ -564,7 +564,10 @@ mod tests {
                 json!({"source":changed, "destination":alias.join("new-file")}),
             ),
         ] {
-            assert_eq!(call(name, args), Err(ToolFailure::PermissionRequired));
+            assert_eq!(
+                call(name, args),
+                Err(ToolFailure::External(crate::read_capabilities::SYMLINK))
+            );
         }
         assert!(!root.join("new-dir").exists());
         assert!(!root.join("new-file").exists());

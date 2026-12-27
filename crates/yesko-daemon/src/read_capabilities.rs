@@ -72,6 +72,9 @@ pub(crate) fn capability(name: &str) -> Option<Capability> {
     Some(Capability::new(name, effect).expect("static capability ID"))
 }
 
+pub(crate) const SYMLINK: &str =
+    "[symlink] Path is or contains a symbolic link. Next: use the resolved target path.";
+
 pub(crate) fn is_secret_path(path: &Path) -> bool {
     yesko_core::exec::search::is_sensitive_workspace_path(path)
 }
@@ -98,6 +101,7 @@ pub(crate) fn verify_owner_root_path(path: &Path) -> Result<(), ToolFailure> {
         checked.push(name);
         match fs::symlink_metadata(&checked) {
             Ok(meta) if !meta.file_type().is_symlink() => {}
+            Ok(_) => return Err(ToolFailure::External(SYMLINK)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
             _ => return Err(ToolFailure::PermissionRequired),
         }
@@ -137,7 +141,7 @@ fn check_confined(
     }
     if let Ok(meta) = fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
-            return Err(ToolFailure::PermissionRequired);
+            return Err(ToolFailure::External(SYMLINK));
         }
         let canon_target = target.canonicalize().map_err(|_| ToolFailure::Backend)?;
         if !canon_target.starts_with(&canon_root)
@@ -176,6 +180,7 @@ pub(crate) fn verified_read_files(
             check_confined(&root, path, isolated_owner_root).map_err(|err| match err {
                 ToolFailure::NotFound => FileError::NotFound,
                 ToolFailure::InvalidArguments => FileError::InvalidParams,
+                ToolFailure::External(SYMLINK) => FileError::Symlink,
                 _ => FileError::Denied,
             })?;
         if resolved != path {
@@ -188,6 +193,7 @@ pub(crate) fn verified_read_files(
 fn batch_preflight_message(error: ToolFailure) -> &'static str {
     match error {
         ToolFailure::NotFound => "File not found.",
+        ToolFailure::External(message) => message,
         ToolFailure::PermissionRequired => "Permission denied.",
         ToolFailure::InvalidArguments | ToolFailure::InvalidParams(_) => "Invalid local path.",
         _ => "Could not read file.",
@@ -197,7 +203,8 @@ fn batch_preflight_message(error: ToolFailure) -> &'static str {
 fn batch_file_error(error: &FileError, accepted_bytes: usize) -> String {
     match error {
         FileError::NotFound => "File not found.".into(),
-        FileError::Denied | FileError::Symlink => "Permission denied.".into(),
+        FileError::Denied => "Permission denied.".into(),
+        FileError::Symlink => SYMLINK.into(),
         FileError::InvalidText => "Expected UTF-8 text. Binary files are not supported.".into(),
         FileError::TooLarge { limit } if accepted_bytes > 0 => {
             format!("File exceeds remaining batch budget of {limit} bytes. Retry individually.")
@@ -215,7 +222,8 @@ fn map_file_error(err: FileError) -> ToolFailure {
         FileError::TooLarge { limit } => ToolFailure::FileTooLarge { limit },
         FileError::InvalidText => ToolFailure::NonUtf8,
         FileError::InvalidParams => ToolFailure::InvalidArguments,
-        FileError::Denied | FileError::Symlink => ToolFailure::PermissionRequired,
+        FileError::Denied => ToolFailure::PermissionRequired,
+        FileError::Symlink => ToolFailure::External(SYMLINK),
         FileError::Unsupported => ToolFailure::InvalidParams("Unsupported filesystem object."),
         FileError::StaleRevision | FileError::VerificationFailed(_) => ToolFailure::Backend,
     }

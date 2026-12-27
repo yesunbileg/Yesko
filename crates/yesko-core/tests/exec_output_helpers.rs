@@ -11,6 +11,8 @@ fn result(bytes: &[u8]) -> CommandResult {
         signal: None,
         stdout: bytes.to_vec(),
         stderr: Vec::new(),
+        stdout_tail: Vec::new(),
+        stderr_tail: Vec::new(),
         total_bytes: bytes.len(),
         dropped_bytes: 0,
         truncated: false,

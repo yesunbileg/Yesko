@@ -88,7 +88,9 @@ impl CommandRunner {
     ) -> Result<(PathBuf, String, u32), Error> {
         let runtime = &self.runtime_dir;
         verify_private_runtime_dir(runtime)?;
-        let display = std::env::var("WAYLAND_DISPLAY").map_err(|_| Error::Unsupported)?;
+        let display = crate::platform::wayland_display()
+            .and_then(|v| v.into_string().ok())
+            .ok_or(Error::Unsupported)?;
         if !display.starts_with("wayland-")
             || display.len() > 32
             || !display

@@ -220,3 +220,17 @@ fn framed_rejects_unscoped_or_oversize_input_and_honors_precancel() {
     command.program = "cat".into();
     assert!(run_framed(&command, b"input", &cancel).is_err());
 }
+
+#[test]
+fn long_output_keeps_the_end_of_both_streams() {
+    let result = yesko_core::exec::command::run(
+        &spec(&["-c", "seq 1 20000; echo LAST-ERROR >&2"]),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(result.truncated);
+    assert!(result.stdout_tail.ends_with(b"20000\n"));
+    assert!([&result.stderr, &result.stderr_tail]
+        .iter()
+        .any(|s| s.ends_with(b"LAST-ERROR\n")));
+}

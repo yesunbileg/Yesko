@@ -793,9 +793,7 @@ pub mod linux {
             if limit == 0 || limit > MAX_BYTES {
                 return Err(Error::Budget);
             }
-            let display = std::env::var_os("WAYLAND_DISPLAY")
-                .filter(|v| !v.is_empty())
-                .ok_or(Error::NoDisplay)?;
+            let display = crate::platform::wayland_display().ok_or(Error::NoDisplay)?;
             let runtime =
                 std::env::var_os("XDG_RUNTIME_DIR").filter(|v| Path::new(v).is_absolute());
             let socket = if Path::new(&display).is_absolute() {

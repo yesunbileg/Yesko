@@ -129,7 +129,9 @@ impl CommandTools {
         if self.isolated_owner_root {
             verify_owner_root_path(&target)?;
         }
-        let cwd = target.canonicalize().map_err(job_error)?;
+        let cwd = target
+            .canonicalize()
+            .map_err(|e| not_found(e, "Working directory not found."))?;
         if !cwd.starts_with(&self.root)
             || !cwd.is_dir()
             || workspace_path_denied(&cwd, self.isolated_owner_root)
@@ -189,7 +191,10 @@ impl CommandTools {
                 spec.cwd = Some(cwd);
                 spec.args = argv.into_iter().map(Into::into).collect();
                 spec.timeout = Duration::from_millis(number(&args, "timeoutMs") as u64);
-                command_payload(command::run(&spec, call.cancel_flag()).map_err(job_error)?)
+                command_payload(
+                    command::run(&spec, call.cancel_flag())
+                        .map_err(|e| not_found(e, "Program not found."))?,
+                )
             } else {
                 let client = self.client(call)?;
                 let argv = argv.into_iter().map(str::to_owned).collect::<Vec<_>>();
@@ -212,7 +217,7 @@ impl CommandTools {
                         args: argv,
                     })
                 }
-                .map_err(job_error)?;
+                .map_err(|e| not_found(e, "Program not found."))?;
                 let mut result = job_payload(&view.job);
                 result["persistent"] = json!(view.persistent);
                 result["offset"] = json!(view.offset);
@@ -241,7 +246,7 @@ impl CommandTools {
             "process_output" => {
                 let view = client
                     .process_output(id, number(args, "offset"), number(args, "limitBytes"))
-                    .map_err(job_error)?;
+                    .map_err(|e| not_found(e, NO_JOB))?;
                 let mut result = job_payload(&view.job);
                 result["output"] = json!(view.output);
                 result["offset"] = json!(view.offset);
@@ -254,11 +259,13 @@ impl CommandTools {
             "process_input" => {
                 let input = args["input"].as_str().expect("validated input");
                 let enter = args["pressEnter"].as_bool().expect("validated pressEnter");
-                client.process_input(id, input, enter).map_err(job_error)?;
+                client
+                    .process_input(id, input, enter)
+                    .map_err(|e| not_found(e, NO_JOB))?;
                 Ok(json!({"id": id, "accepted": true, "running": true}))
             }
             "process_stop" => {
-                let view = client.process_stop(id).map_err(job_error)?;
+                let view = client.process_stop(id).map_err(|e| not_found(e, NO_JOB))?;
                 let mut result = job_payload(&view.job);
                 result["stopped"] = json!(view.stopped);
                 Ok(result)
@@ -299,6 +306,14 @@ fn command_payload(output: command::CommandResult) -> Value {
     if !output.stderr.is_empty() {
         result["stderr"] = json!(String::from_utf8_lossy(&output.stderr));
     }
+    for (key, tail) in [
+        ("stdoutTail", &output.stdout_tail),
+        ("stderrTail", &output.stderr_tail),
+    ] {
+        if !tail.is_empty() {
+            result[key] = json!(String::from_utf8_lossy(tail));
+        }
+    }
     if let Some(signal) = output.signal {
         result["signal"] = match signal {
             libc::SIGHUP => json!("SIGHUP"),
@@ -332,6 +347,16 @@ fn command_payload(output: command::CommandResult) -> Value {
         }
     }
     result
+}
+
+const NO_JOB: &str = "Job not found. Next: list the retained jobs.";
+
+fn not_found(error: io::Error, message: &'static str) -> ToolFailure {
+    if error.kind() == io::ErrorKind::NotFound {
+        ToolFailure::External(message)
+    } else {
+        job_error(error)
+    }
 }
 
 fn job_error(error: io::Error) -> ToolFailure {

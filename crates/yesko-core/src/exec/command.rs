@@ -25,6 +25,8 @@ pub const FRAMED_MAX_INPUT_BYTES: usize = 64 * 1024;
 const FRAMED_MAX_TIMEOUT: Duration = Duration::from_secs(600);
 pub const OMNI_MAX_BYTES: usize = 100_000;
 pub const OMNI_MAX_LINES: usize = 1_000;
+/// Last bytes kept per stream after the head budget is spent.
+pub const TAIL_MAX_BYTES: usize = 16 * 1024;
 const GRACE: Duration = Duration::from_millis(1500);
 const VERIFY: Duration = Duration::from_secs(2);
 
@@ -170,6 +172,8 @@ pub struct CommandResult {
     pub signal: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub stdout_tail: Vec<u8>,
+    pub stderr_tail: Vec<u8>,
     pub total_bytes: usize,
     pub dropped_bytes: usize,
     pub truncated: bool,
@@ -209,6 +213,8 @@ impl CommandResult {
             signal: None,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
             total_bytes: 0,
             dropped_bytes: 0,
             truncated: false,
@@ -377,7 +383,12 @@ fn write_frame(writer: &mut Option<UnixStream>, frame: &[u8], sent: &mut usize) 
     }
 }
 
-fn drain(stream: &mut Option<File>, budget: &mut OutputBudget, dest: &mut Vec<u8>) -> bool {
+fn drain(
+    stream: &mut Option<File>,
+    budget: &mut OutputBudget,
+    dest: &mut Vec<u8>,
+    tail: &mut Vec<u8>,
+) -> bool {
     let mut buf = [0; 8192];
     // Bound work per iteration so a flood cannot starve timeout or cancellation.
     for _ in 0..8 {
@@ -389,7 +400,13 @@ fn drain(stream: &mut Option<File>, budget: &mut OutputBudget, dest: &mut Vec<u8
                 *stream = None;
                 return true;
             }
-            Ok(n) => dest.extend_from_slice(budget.take(&buf[..n])),
+            Ok(n) => {
+                let kept = budget.take(&buf[..n]);
+                dest.extend_from_slice(kept);
+                tail.extend_from_slice(&buf[kept.len()..n]);
+                let excess = tail.len().saturating_sub(TAIL_MAX_BYTES);
+                tail.drain(..excess);
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
@@ -584,11 +601,12 @@ fn run_inner(
     let mut stopped: Option<(Outcome, Instant)> = None;
     let mut forced = false;
     loop {
-        capture_ok &= drain(&mut out, &mut budget, &mut r.stdout);
+        capture_ok &= drain(&mut out, &mut budget, &mut r.stdout, &mut r.stdout_tail);
         capture_ok &= drain(
             &mut err,
             stderr_budget.as_mut().unwrap_or(&mut budget),
             &mut r.stderr,
+            &mut r.stderr_tail,
         );
         let now = Instant::now();
         let leader_dead = matches!(proc_state(PathBuf::from(format!("/proc/{pid}/stat"))), Ok(Some((s, _))) if dead(s));
