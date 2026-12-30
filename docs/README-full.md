@@ -96,8 +96,11 @@ current directory. `Yesko mcp` remains the separate stdio command.
   workspace tools from your own terminal (`Yesko tool --help`). `write`, `edit`
   and `shell` act immediately; commands that need a session are not offered.
 - `R`: restart the verified, owner-managed `yesko-native.service` engine; a new
-  process identity and owner Local MCP handshake must succeed. An unattached
-  dashboard never restarts unrelated services. Dashboard telemetry holds
+  process identity and owner Local MCP handshake must succeed. After that the
+  secure worker and tunnel are restarted only if already active (the tunnel is a
+  system unit, so `pkexec` asks for the password), and the TUI reopens itself.
+  `Yesko ctl restart` restarts the same services. An unattached dashboard never
+  restarts unrelated services. Dashboard telemetry holds
   Local/Web counters and metadata for the most recent sixteen calls in RAM,
   without tool arguments, results, secrets, or file data. This is separate
   from the job and backup state described above. Set `NO_COLOR=1` to disable color.
@@ -210,7 +213,7 @@ See the [implementation plan](../packaging/docs/YESKO_IMPLEMENTATION_PLAN.md),
 
 ## Cloud CI and release review
 
-[Rust CI](../.github/workflows/rust.yml) runs formatting, locked metadata, all-targets Cargo check, workspace tests and Clippy with Rust 1.100.0 on GitHub-hosted Ubuntu. It does not run the client smoke tests or deploy software.
+[Rust CI](../.github/workflows/rust.yml) runs formatting, locked metadata, all-targets Cargo check, workspace tests and Clippy with Rust 1.100.1 on GitHub-hosted Ubuntu. It does not run the client smoke tests or deploy software.
 
 [candidate.py](../packaging/release/candidate.py) writes an **uncompressed USTAR archive** (`.tar`) with `manifest.json` first. Both `check` and `readiness` require `--archive` and a pinned `--sha256`. They verify the archive digest, inventory, member metadata and regular-file hashes before evaluating the candidate.
 

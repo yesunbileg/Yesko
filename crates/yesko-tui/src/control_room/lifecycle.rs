@@ -782,7 +782,6 @@ fn secure_canary_running(owner: u32) -> bool {
     proc_owner(before.pid) == Some(owner) && inspect().is_ok_and(|after| before == after)
 }
 
-/// Call only after the local terminal owner confirms this specific action.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Part {
     #[default]
@@ -878,6 +877,7 @@ mod companion_tests {
     }
 }
 
+/// Call only after the local terminal owner confirms this specific action.
 pub(super) fn restart_managed(selected: &ManagedDaemon) -> Result<(), RestartError> {
     restart_with(&mut Systemd::new()?, MAX_READINESS_PROBES, Some(selected))
 }

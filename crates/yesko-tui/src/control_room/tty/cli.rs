@@ -1,7 +1,7 @@
 //! Non-interactive form of the control room. It drives the same `App` checks as
 //! the terminal view, so both surfaces authorize actions identically.
 use super::*;
-use crate::control_room::lifecycle::{probe_managed, restart_managed};
+use crate::control_room::lifecycle::{probe_managed, restart_companions, restart_managed, Part};
 use yesko_daemon::server::{
     isolated_web_tool_ids, local_tool_ids, secure_web_tool_ids, web_tool_ids,
 };
@@ -12,7 +12,7 @@ const USAGE: &str = "Usage: Yesko ctl <command>
   activity [--secure-state-dir ABSOLUTE_DIRECTORY]
                            Tool call counts and recent events
   tools [--json]           Compiled Local, Secure Tunnel and Web tool inventory
-  restart                  Restart the verified managed engine
+  restart                  Restart the engine, active worker and tunnel
   url [--copy]             Print or copy the Web MCP URL
   pair [--both|--show]     Arm a one-use code and copy it (--both: URL and code; --show: print it)
   pair --cancel            Invalidate any armed code
@@ -245,7 +245,19 @@ fn run_command(args: &[&str], out: &mut impl Write) -> Result<(), String> {
         ["restart"] => {
             let daemon = probe_managed().map_err(|e| e.to_string())?;
             restart_managed(&daemon).map_err(|e| e.to_string())?;
-            writeln!(out, "Engine restarted and verified.").map_err(io)
+            writeln!(out, "Engine restarted and verified.").map_err(io)?;
+            let parts = restart_companions();
+            let word = |part| match part {
+                Part::Skipped => "not active",
+                Part::Restarted => "restarted",
+                Part::Failed => "FAILED",
+            };
+            writeln!(out, "Worker: {}", word(parts.worker)).map_err(io)?;
+            writeln!(out, "Tunnel: {}", word(parts.tunnel)).map_err(io)?;
+            if parts.worker == Part::Failed || parts.tunnel == Part::Failed {
+                return Err("worker or tunnel restart failed".into());
+            }
+            Ok(())
         }
         ["url"] => writeln!(out, "{}", installed()?.resource()).map_err(io),
         ["url", "--copy"] => {
