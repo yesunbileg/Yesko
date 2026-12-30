@@ -67,6 +67,11 @@ pub(crate) fn register(
         } else {
             tool
         };
+        let tool = if name == "run_command" {
+            tool.with_command_access()
+        } else {
+            tool
+        };
         registry.register(tool)?;
     }
     Ok(())

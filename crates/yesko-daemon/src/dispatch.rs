@@ -106,6 +106,7 @@ pub struct Tool {
     validate: Box<Validator>,
     handler: Box<Handler>,
     job_observation: bool,
+    command_access: bool,
 }
 
 impl Tool {
@@ -143,7 +144,16 @@ impl Tool {
             validate: Box::new(validate),
             handler: Box::new(handler),
             job_observation: false,
+            command_access: false,
         })
+    }
+
+    /// Commands run one at a time and exclude file edits, but readers from
+    /// other sessions run beside them. Within one session the call keeps its
+    /// place as an effect.
+    pub(crate) fn with_command_access(mut self) -> Self {
+        self.command_access = true;
+        self
     }
 
     // Only command_tools' retained-job readers may use this trusted lane.
@@ -163,6 +173,7 @@ struct InvocationPolicy<'a> {
     wait: bool,
     deadline: Option<Instant>,
     authorize: Option<&'a dyn Fn() -> bool>,
+    command: bool,
 }
 
 impl InvocationPolicy<'_> {
@@ -171,6 +182,7 @@ impl InvocationPolicy<'_> {
             wait,
             deadline: None,
             authorize: None,
+            command: false,
         }
     }
 
@@ -299,6 +311,7 @@ impl Registry {
                 wait: deadline.is_some(),
                 deadline,
                 authorize,
+                command: false,
             },
         )
     }
@@ -333,7 +346,21 @@ impl Registry {
                 return Err(ToolFailure::PossiblyCompleted);
             }
             policy.check_deadline()?;
-            let acquired = if read_only {
+            let acquired = if policy.command {
+                let turn = match gate.commands.try_lock() {
+                    Ok(turn) => Some(turn),
+                    // The lock guards no data, so a poisoned one is usable.
+                    Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                };
+                match turn {
+                    Some(turn) => gate
+                        .try_read()
+                        .map(|read| Held::Command(turn, read))
+                        .map_err(map_try_lock),
+                    None => Err(LockFailure::Busy),
+                }
+            } else if read_only {
                 gate.try_read().map(Held::Read).map_err(map_try_lock)
             } else {
                 gate.try_write().map(Held::Write).map_err(map_try_lock)
@@ -412,7 +439,14 @@ impl Registry {
         let _guard = if tool.job_observation {
             None
         } else {
-            self.acquire_with_policy(tool.is_read_only(), context, policy)?
+            self.acquire_with_policy(
+                tool.is_read_only(),
+                context,
+                InvocationPolicy {
+                    command: tool.command_access,
+                    ..policy
+                },
+            )?
         };
         // Authorization is repeated after acquisition (including on the
         // independently bounded observation lane), never only before waiting.
@@ -637,7 +671,27 @@ fn execute_work<W: Write>(
     send(writer, &response)
 }
 
-pub(crate) type Gate = RwLock<()>;
+/// `commands` serialises foreground commands, which hold only the read side
+/// so that they do not lock other sessions out of reading.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    access: RwLock<()>,
+    commands: Mutex<()>,
+}
+impl Gate {
+    pub(crate) fn new(_: ()) -> Self {
+        Self {
+            access: RwLock::new(()),
+            commands: Mutex::new(()),
+        }
+    }
+}
+impl std::ops::Deref for Gate {
+    type Target = RwLock<()>;
+    fn deref(&self) -> &Self::Target {
+        &self.access
+    }
+}
 enum LockFailure {
     Busy,
     Poisoned,
@@ -652,6 +706,7 @@ fn map_try_lock<T>(error: TryLockError<T>) -> LockFailure {
 enum Held<'a> {
     Read(RwLockReadGuard<'a, ()>),
     Write(RwLockWriteGuard<'a, ()>),
+    Command(std::sync::MutexGuard<'a, ()>, RwLockReadGuard<'a, ()>),
 }
 
 /// Fixed pool: reads run concurrently, any other tool runs exclusively. The gate is taken
@@ -1191,6 +1246,32 @@ mod daemon_gate_tests {
                 assert_eq!(frames[1]["result"]["content"], json!([]));
             }
         }
+    }
+
+    #[test]
+    fn a_running_command_blocks_commands_and_edits_but_not_readers() {
+        let registry = Registry::with_shared_gate(Some(Arc::new(Gate::new(()))));
+        let context = CallContext {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            shutdown: None,
+            remote_identity: None,
+        };
+        let command = || InvocationPolicy {
+            command: true,
+            ..InvocationPolicy::immediate_or_local(false)
+        };
+        let running = registry
+            .acquire_with_policy(false, &context, command())
+            .unwrap();
+        assert!(registry.acquire(true, &context, false).is_ok());
+        assert!(registry.acquire(false, &context, false).is_err());
+        assert!(registry
+            .acquire_with_policy(false, &context, command())
+            .is_err());
+        drop(running);
+        assert!(registry
+            .acquire_with_policy(false, &context, command())
+            .is_ok());
     }
 
     #[test]

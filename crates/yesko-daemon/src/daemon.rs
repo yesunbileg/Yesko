@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, RwLock,
+        mpsc, Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -535,7 +535,7 @@ impl Daemon {
             return Err(invalid("Local workspace must be canonical"));
         }
         config.local_root = Some(Arc::new(RootIdentity::pin(&config.root).map_err(invalid)?));
-        let gate = Arc::new(RwLock::new(()));
+        let gate = Arc::new(crate::dispatch::Gate::new(()));
         let activity = Arc::new(crate::activity::Ledger::default());
         config.activity = Some(Arc::clone(&activity));
         config.shared_gate = Some(Arc::clone(&gate));
