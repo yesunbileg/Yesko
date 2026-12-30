@@ -198,13 +198,13 @@ fn local_and_tunnel_states_are_independent_and_actions_require_support() {
     let screen = render(&state, &managed, 80, 24).rows.join("\n");
     assert!(screen.contains("LOCAL OFFLINE") && screen.contains("FUNNEL LOCAL OK"));
     assert!(!screen.contains("TUNNEL ONLINE"));
-    assert!(screen.contains("R restart Local"));
+    assert!(screen.contains("R restart all"));
     assert!(!screen.contains("S stop tunnel") && !screen.contains("R refresh"));
 
     let unmanaged = json!({"daemonStatus":"unmanaged", "tunnelStatus":"unmanaged"});
     let screen = render(&state, &unmanaged, 80, 24).rows.join("\n");
     assert!(screen.contains("LOCAL UNMANAGED") && screen.contains("TUNNEL NOT MANAGED"));
-    assert!(screen.contains("R unavailable") && !screen.contains("R restart Local"));
+    assert!(screen.contains("R unavailable") && !screen.contains("R restart all"));
     assert!(!screen.contains("S stop tunnel") && !screen.contains("FUNNEL LOCAL OK"));
 
     let unknown = render(&state, &json!({}), 80, 24).rows.join("\n");
@@ -253,7 +253,7 @@ fn user_donor_main_grid_matches_panel_origins_height_and_blank_rows() {
         );
         assert!(frame.rows[h - 5].trim_end().ends_with("01:47:30│"));
         assert!(!frame.rows[h - 5].contains("UPTIME"));
-        assert!(frame.rows[h - 3].contains("dashboard · engine stays on   R restart Local"));
+        assert!(frame.rows[h - 3].contains("dashboard · engine stays on   R restart all"));
         assert!(frame.rows[h - 2].contains("Space modules   C Web connection   ? keyboard help"));
         assert!(!frame.rows[h - 3].contains("stop tunnel"));
         assert_eq!(frame.rows.len(), h);

@@ -25,7 +25,8 @@ fn worker_completion_or_disconnect_wakes_an_idle_terminal() {
         // SAFETY: one writable descriptor owned by job for both polls.
         assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
         if report {
-            tx.send(EngineEvent::Restart(Ok(()))).unwrap();
+            tx.send(EngineEvent::Restart(Ok(Default::default())))
+                .unwrap();
         } else {
             drop(tx);
         }
@@ -197,7 +198,8 @@ fn restart_clears_stale_tunnel_readiness_until_a_fresh_probe() {
     assert_ne!(app.snapshot()["tunnelStatus"], "ready");
 
     app.engine = Engine::Restarting;
-    tx.send(EngineEvent::Restart(Ok(()))).unwrap();
+    tx.send(EngineEvent::Restart(Ok(Default::default())))
+        .unwrap();
     assert!(app.poll_engine());
     assert_ne!(app.snapshot()["tunnelStatus"], "ready");
     assert!(app.snapshot()["webListening"].is_null());
@@ -410,14 +412,14 @@ fn restart_keeps_navigation_without_retaining_connection_actions() {
     let mut app = App::new(Path::new("/"), None, None);
     app.state.key('d');
     app.state.key('\t');
-    app.apply_event(EngineEvent::Restart(Ok(())));
+    app.apply_event(EngineEvent::Restart(Ok(Default::default())));
     assert_eq!(app.state.page(), Page::Tools);
     assert_eq!(app.state.page_offset(), 1);
     let Effect::RefreshConnection(old) = app.state.key('c') else {
         panic!()
     };
     app.state.connection_finished(old, true);
-    app.apply_event(EngineEvent::Restart(Ok(())));
+    app.apply_event(EngineEvent::Restart(Ok(Default::default())));
     assert_eq!(app.state.page(), Page::Connection);
     assert!(!app.state.connection_available());
     assert_eq!(app.state.connection_finished(old, true), Effect::None);

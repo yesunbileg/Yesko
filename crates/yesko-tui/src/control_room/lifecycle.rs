@@ -783,6 +783,101 @@ fn secure_canary_running(owner: u32) -> bool {
 }
 
 /// Call only after the local terminal owner confirms this specific action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Part {
+    #[default]
+    Skipped,
+    Restarted,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Companions {
+    pub(super) worker: Part,
+    pub(super) tunnel: Part,
+}
+
+fn run_ok(program: &str, args: &[&str], budget: Duration) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Restart the secure worker and tunnel, only where already active.
+/// The tunnel is a system unit, so pkexec asks the owner on screen.
+fn companions_with(run: &mut impl FnMut(&str, &[&str], Duration) -> bool) -> Companions {
+    let quick = RESTART_BUDGET;
+    let mut out = Companions::default();
+    let worker = SECURE_WORKER_UNIT;
+    if run(
+        SYSTEMCTL,
+        &["--user", "is-active", "--quiet", worker],
+        quick,
+    ) {
+        let ok = run(SYSTEMCTL, &["--user", "try-restart", worker], quick)
+            && run(
+                SYSTEMCTL,
+                &["--user", "is-active", "--quiet", worker],
+                quick,
+            );
+        out.worker = if ok { Part::Restarted } else { Part::Failed };
+    }
+    let tunnel = SECURE_TUNNEL_UNIT;
+    if run(SYSTEMCTL, &["is-active", "--quiet", tunnel], quick) {
+        // No terminal password fallback: it would draw over the TUI.
+        let args = ["--disable-internal-agent", SYSTEMCTL, "try-restart", tunnel];
+        let ok = run("/usr/bin/pkexec", &args, Duration::from_secs(120))
+            && run(SYSTEMCTL, &["is-active", "--quiet", tunnel], quick);
+        out.tunnel = if ok { Part::Restarted } else { Part::Failed };
+    }
+    out
+}
+
+pub(super) fn restart_companions() -> Companions {
+    companions_with(&mut run_ok)
+}
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+
+    #[test]
+    fn inactive_units_are_left_alone() {
+        let mut calls = 0;
+        let got = companions_with(&mut |_, args, _| {
+            calls += 1;
+            assert!(args.contains(&"is-active"));
+            false
+        });
+        assert_eq!((got, calls), (Companions::default(), 2));
+    }
+
+    #[test]
+    fn refused_password_reports_tunnel_failure() {
+        let got = companions_with(&mut |program, _, _| !program.ends_with("pkexec"));
+        assert_eq!((got.worker, got.tunnel), (Part::Restarted, Part::Failed));
+    }
+}
+
 pub(super) fn restart_managed(selected: &ManagedDaemon) -> Result<(), RestartError> {
     restart_with(&mut Systemd::new()?, MAX_READINESS_PROBES, Some(selected))
 }

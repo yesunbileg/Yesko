@@ -314,7 +314,7 @@ enum EngineEvent {
         >,
         Box<SecureObservation>,
     ),
-    Restart(Result<(), RestartError>),
+    Restart(Result<lifecycle::Companions, RestartError>),
 }
 
 // Each job owns a single result channel. Closing the worker's stream wakes
@@ -390,6 +390,7 @@ struct App<'a> {
     probe_epoch: u64,
     notice: Option<(&'static str, Instant)>,
     engine_job: Option<EngineJob>,
+    reopen: Option<String>,
     probe_started: Option<Instant>,
     retired_probe: Option<EngineJob>,
     discard_late_probe: bool,
@@ -420,6 +421,7 @@ impl<'a> App<'a> {
             probe_epoch: 0,
             notice: None,
             engine_job: None,
+            reopen: None,
             probe_started: None,
             retired_probe: None,
             discard_late_probe: false,
@@ -805,7 +807,11 @@ impl<'a> App<'a> {
         }
         self.engine = Engine::Restarting;
         self.notice("Restarting Yesko engine; Local and cohosted Web sessions may end.");
-        self.launch(move || EngineEvent::Restart(lifecycle::restart_managed(&selected)));
+        self.launch(move || {
+            EngineEvent::Restart(
+                lifecycle::restart_managed(&selected).map(|()| lifecycle::restart_companions()),
+            )
+        });
     }
 
     fn poll_engine(&mut self) -> bool {
@@ -888,6 +894,7 @@ impl<'a> App<'a> {
                     self.painted_connection = None;
                     self.approval_index = None;
                     self.notice("Yesko engine restarted and new Local connection verified.");
+                    self.reopen = result.ok().map(restart_code);
                 } else {
                     self.engine = Engine::Unverified;
                     self.notice("Restart not confirmed. Check the managed Yesko service.");
@@ -1076,6 +1083,32 @@ fn copy_clipboard(parts: &[&[u8]], sensitive: bool) -> bool {
     false
 }
 
+const REOPEN_ENV: &str = "YESKO_TUI_RESTARTED";
+
+fn restart_code(parts: lifecycle::Companions) -> String {
+    format!("{}{}", parts.worker as u8, parts.tunnel as u8)
+}
+
+fn restart_notice(code: &str) -> Option<&'static str> {
+    macro_rules! text {
+        ($w:literal, $t:literal) => {
+            concat!("Engine restarted. Worker: ", $w, ". Tunnel: ", $t, ".")
+        };
+    }
+    Some(match code {
+        "00" => text!("not active", "not active"),
+        "01" => text!("not active", "restarted"),
+        "02" => text!("not active", "FAILED"),
+        "10" => text!("restarted", "not active"),
+        "11" => text!("restarted", "restarted"),
+        "12" => text!("restarted", "FAILED"),
+        "20" => text!("FAILED", "not active"),
+        "21" => text!("FAILED", "restarted"),
+        "22" => text!("FAILED", "FAILED"),
+        _ => return None,
+    })
+}
+
 fn pairing_expiry(expires_at: u64) -> Option<u64> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let remaining = expires_at.checked_sub(now)?;
@@ -1108,11 +1141,23 @@ pub(super) fn run(
     let mut app = App::new(root, web_state, secure_state);
     let mut frame = Frame::default();
     let mut dirty = true;
+    if let Some(text) = std::env::var(REOPEN_ENV)
+        .ok()
+        .and_then(|c| restart_notice(&c))
+    {
+        app.notice(text);
+    }
 
     loop {
         let now = Instant::now();
         let tick = now >= next_tick;
         dirty |= app.poll_engine();
+        if let Some(code) = app.reopen.take() {
+            // Restore the terminal and signal mask before replacing the image.
+            drop(terminal);
+            drop(signals);
+            return Err(reopen(&code));
+        }
         if tick {
             // Read current owner connection state without arming a code.
             if app.state.page() == Page::Connection {
@@ -1217,6 +1262,18 @@ pub(super) fn run(
             }
         }
     }
+}
+
+/// Replace this process with the installed Yesko; returns only on failure.
+fn reopen(code: &str) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    let Some(home) = std::env::var_os("HOME") else {
+        return io::Error::other("restarted, but HOME is unset; reopen Yesko tui");
+    };
+    std::process::Command::new(Path::new(&home).join(".local/bin/Yesko"))
+        .args(std::env::args_os().skip(1))
+        .env(REOPEN_ENV, code)
+        .exec()
 }
 
 pub(super) mod cli;

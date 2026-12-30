@@ -39,7 +39,7 @@ pub struct Output {
     pub body: Value,
 }
 const HELP: &str = "Yesko Local: discover observe act workflow job events artifact worker\nOwner: doctor config migrate stop journal replay skill serve\nNo arguments: MCP stdio server. Use VERB --help.";
-const GPT_HELP: &str = "gpt: dashboard; tunnel: start; stop: stop; reset: clear counters\nDashboard: Q close, R restart Local engine only, Space modules, C Web authorization, ? help. Secure Tunnel recovery is a separate local administrator action.";
+const GPT_HELP: &str = "gpt: dashboard; tunnel: start; stop: stop; reset: clear counters\nDashboard: Q close, R restart all active services (tunnel asks for authorization), Space modules, C Web authorization, ? help.";
 fn output(code: i32, body: Value) -> Output {
     Output {
         exit_code: code,

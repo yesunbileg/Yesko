@@ -313,7 +313,7 @@ fn can_stop_tunnel(snapshot: &Value) -> bool {
 
 fn footer_actions(back: &str, snapshot: &Value, width: usize) -> String {
     let restart = if can_restart_engine(snapshot) {
-        "R restart Local"
+        "R restart all"
     } else {
         "R unavailable"
     };
@@ -2007,7 +2007,7 @@ pub fn render(state: &State, snapshot: &Value, width: usize, height: usize) -> F
         &mut actions,
         "R",
         if can_restart_engine(snapshot) {
-            "restart Local"
+            "restart all"
         } else {
             "unavailable"
         },
