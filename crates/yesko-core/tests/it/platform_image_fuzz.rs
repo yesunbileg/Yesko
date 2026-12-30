@@ -2,13 +2,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use yesko_core::platform::image_preview::{image_size, validate_in_worker};
 
 const FIXTURES: &[(&str, &[u8])] = &[
-    ("png", include_bytes!("fixtures/png")),
-    ("animatedPng", include_bytes!("fixtures/animatedPng")),
-    ("jpeg", include_bytes!("fixtures/jpeg")),
-    ("progressive", include_bytes!("fixtures/progressive")),
-    ("lossless", include_bytes!("fixtures/lossless")),
-    ("lossy", include_bytes!("fixtures/lossy")),
-    ("animatedWebp", include_bytes!("fixtures/animatedWebp")),
+    ("png", include_bytes!("../fixtures/png")),
+    ("animatedPng", include_bytes!("../fixtures/animatedPng")),
+    ("jpeg", include_bytes!("../fixtures/jpeg")),
+    ("progressive", include_bytes!("../fixtures/progressive")),
+    ("lossless", include_bytes!("../fixtures/lossless")),
+    ("lossy", include_bytes!("../fixtures/lossy")),
+    ("animatedWebp", include_bytes!("../fixtures/animatedWebp")),
 ];
 
 struct Rng(u64);

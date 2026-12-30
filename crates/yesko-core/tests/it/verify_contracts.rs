@@ -10,7 +10,7 @@ fn fixture(text: &str) -> Value {
 }
 
 fn web_listing() -> Value {
-    let spec = fixture(include_str!("fixtures/web-inventory-contract.json"));
+    let spec = fixture(include_str!("../fixtures/web-inventory-contract.json"));
     let tools: Vec<_> = spec["tools"]
         .as_array()
         .unwrap()
@@ -22,7 +22,7 @@ fn web_listing() -> Value {
 
 #[test]
 fn compact_exact_names_and_no_output_schema() {
-    let mut listing = fixture(include_str!("fixtures/compact-inventory.json"));
+    let mut listing = fixture(include_str!("../fixtures/compact-inventory.json"));
     assert_eq!(verify_compact_inventory(&listing), Ok(()));
     listing["tools"].as_array_mut().unwrap().reverse();
     listing["tools"][0]["outputSchema"] = Value::Null;
@@ -107,7 +107,7 @@ fn web_inventory_requires_exact_names_and_annotations() {
 
 #[test]
 fn legacy_and_opt_in_web_grants_require_exact_explicit_selection() {
-    let spec = fixture(include_str!("fixtures/web-inventory-contract.json"));
+    let spec = fixture(include_str!("../fixtures/web-inventory-contract.json"));
     let names = |key: &str| -> Vec<&str> {
         spec[key]
             .as_array()
@@ -182,7 +182,7 @@ fn legacy_and_opt_in_web_grants_require_exact_explicit_selection() {
 
 #[test]
 fn exact_golden_ignores_object_order_but_not_array_order_or_types() {
-    let expected = fixture(include_str!("fixtures/compact-projection.json"));
+    let expected = fixture(include_str!("../fixtures/compact-projection.json"));
     assert_eq!(
         verify_exact_golden(
             &expected,
@@ -206,7 +206,7 @@ fn exact_golden_ignores_object_order_but_not_array_order_or_types() {
 
 #[test]
 fn status_assertion_does_not_confuse_false_or_missing_values() {
-    let cases = fixture(include_str!("fixtures/compact-status-cases.json"));
+    let cases = fixture(include_str!("../fixtures/compact-status-cases.json"));
     for case in cases.as_array().unwrap() {
         let status = case["status"].as_str().unwrap();
         assert_eq!(verify_status(&json!({"status":status}), status), Ok(()));
@@ -217,7 +217,7 @@ fn status_assertion_does_not_confuse_false_or_missing_values() {
 
 #[test]
 fn mcp_errors_fail_closed() {
-    let cases = fixture(include_str!("fixtures/web-rejected-calls.json"));
+    let cases = fixture(include_str!("../fixtures/web-rejected-calls.json"));
     for case in cases.as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         assert_eq!(

@@ -1,6 +1,6 @@
 //! Exact keyboard transaction fixtures. No live compositor, keyboard, window,
 //! user files, environment variables, or IPC are accessed.
-#[path = "../src/platform/desktop_input/keyboard_tap.rs"]
+#[path = "../../src/platform/desktop_input/keyboard_tap.rs"]
 mod keyboard_tap;
 
 use keyboard_tap::{Error, NavigationKey, OwnerTap, Proof, TapLane, Transport, TransportError};

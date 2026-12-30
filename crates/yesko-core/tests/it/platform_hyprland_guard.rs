@@ -313,8 +313,8 @@ fn native_entry_paths_do_not_contain_all_client_queries() {
     // Include only production source; test fixtures may deliberately send
     // unsupported commands to prove the socket allowlist refuses them.
     for source in [
-        include_str!("../src/platform/hyprland.rs"),
-        include_str!("../src/platform/hyprland/socket.rs"),
+        include_str!("../../src/platform/hyprland.rs"),
+        include_str!("../../src/platform/hyprland/socket.rs"),
     ] {
         let production = source.split("#[cfg(test)]").next().unwrap();
         assert!(
