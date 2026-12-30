@@ -24,6 +24,13 @@ python3 "$manage" stage --store "$store" --sha256 "$sha" --archive "$work/candid
 python3 "$manage" select --store "$store" --sha256 "$sha"
 if systemctl --user restart "$unit" && sleep 10 && systemctl --user is-active -q "$unit"; then
   echo "Installed $sha (previous $previous)"
+  # The secure worker runs a root-owned copy; keep it on the same release.
+  image=/usr/local/libexec/yesko-secure-tunnel/Yesko
+  if [ -e "$image" ]; then
+    /usr/bin/pkexec /usr/bin/install -o root -g root -m 0755 "$store/$sha/bin/Yesko" "$image"
+    systemctl --user try-restart yesko-secure-worker.service
+    echo "Secure worker updated"
+  fi
 else
   echo "New engine failed; restoring $previous" >&2
   python3 "$manage" select --store "$store" --sha256 "$previous"
