@@ -133,6 +133,17 @@ fn pending_row(request: &yesko_daemon::remote_http::OwnerRequest, now: u64) -> V
     })
 }
 
+const WORKER_IMAGE: &str = "/usr/local/libexec/yesko-secure-tunnel/Yesko";
+
+/// A reason to look at, never a verification result.
+fn secure_hint(image: &Path) -> String {
+    if image.exists() {
+        "installation could not be verified; check the secure units".into()
+    } else {
+        format!("reviewed worker binary {} is missing", image.display())
+    }
+}
+
 fn write_status_text(view: &Value, out: &mut impl Write) -> io::Result<()> {
     for (label, key) in [
         ("Engine", "daemonStatus"),
@@ -154,6 +165,13 @@ fn write_status_text(view: &Value, out: &mut impl Write) -> io::Result<()> {
         ("Average duration (ms)", "averageDurationMs"),
     ] {
         writeln!(out, "{label}: {}", text(&view[key]))?;
+    }
+    if view["secureTunnelMode"].is_null() {
+        writeln!(
+            out,
+            "Secure Tunnel note: {}",
+            secure_hint(Path::new(WORKER_IMAGE))
+        )?;
     }
     Ok(())
 }

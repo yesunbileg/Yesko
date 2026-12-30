@@ -195,7 +195,7 @@ impl InvocationPolicy<'_> {
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return Err(ToolFailure::External(
-                "Yesko execution is busy. Command was not started before the admission deadline.",
+                "Yesko execution is busy. Command was not started before the admission deadline. Another command or edit is still running; run long commands as background jobs.",
             ));
         }
         Ok(())
