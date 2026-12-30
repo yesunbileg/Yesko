@@ -52,7 +52,11 @@ pub use remote_oauth::{
 };
 pub(crate) use remote_oauth::{valid_owner_request_id, verify_owner_issuer_binding};
 
-const MAX_CONNECTIONS: usize = 8;
+/// Open sockets. Higher than the worker limit so idle or slow peers cannot
+/// take every slot.
+const MAX_CONNECTIONS: usize = 64;
+const MAX_WORKERS: usize = 8;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 const OVERLOAD_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const OVERLOAD_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_SESSIONS: usize = 32;
@@ -150,7 +154,7 @@ impl Gateway {
             issuer,
             oauth_routes: None,
             admission: McpAdmission::default(),
-            workers: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            workers: Arc::new(Semaphore::new(MAX_WORKERS)),
             sessions: Mutex::new(HashMap::new()),
         })
     }
@@ -651,7 +655,13 @@ pub async fn serve(
         while tasks.try_join_next().is_some() {}
         let (stream, peer) = match timeout(Duration::from_millis(100), listener.accept()).await {
             Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return Err(e),
+            // Accept failures (aborted peer, descriptor pressure) are transient:
+            // one must not end web access.
+            Ok(Err(e)) => {
+                eprintln!("Yesko web: accept failed: {}", e.kind());
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
             Err(_) => continue,
         };
         if !peer.ip().is_loopback() {

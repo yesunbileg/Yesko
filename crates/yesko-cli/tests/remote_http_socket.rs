@@ -413,11 +413,11 @@ fn real_loopback_oauth_session_read_and_revoke() {
         401
     );
 
-    // Fill all eight connection slots without invoking a tool. A reverse
-    // proxy must receive a real overload response on the ninth connection,
+    // Fill all 64 connection slots without invoking a tool. A reverse
+    // proxy must receive a real overload response on the next connection,
     // rather than EOF/reset (which can be surfaced to clients as 502).
     std::thread::sleep(Duration::from_millis(100));
-    let held: Vec<_> = (0..8)
+    let held: Vec<_> = (0..64)
         .map(|_| {
             let mut stream = TcpStream::connect(addr).unwrap();
             stream.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
