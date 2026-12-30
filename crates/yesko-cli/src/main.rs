@@ -4,6 +4,7 @@ mod daemon;
 mod image_worker;
 mod native_worker;
 mod search_worker;
+mod tool;
 mod web;
 
 use serde_json::{json, Value};
@@ -21,12 +22,14 @@ Usage:
   Yesko mcp --root ABSOLUTE_DIRECTORY
   Yesko mcp --socket ABSOLUTE_SOCKET [--root ABSOLUTE_CANONICAL_DIRECTORY]
   Yesko call <tool> [--args JSON_OBJECT] [--socket ABSOLUTE_SOCKET]
+  Yesko tool list|<name> <op> [key=value...]  (see Yesko tool --help)
   Yesko serve --root ABSOLUTE_DIRECTORY
   Yesko daemon --root ABSOLUTE_DIRECTORY [--socket ABSOLUTE_SOCKET] [--web-config PRIVATE_JSON] [--clipboard-config PRIVATE_JSON]
-  Yesko web serve|pending|decide [options]  (see Yesko web --help)
+  Yesko web serve|pending|decide|pair-clipboard [options]  (see Yesko web --help)
   Yesko worker image|search|native   Internal isolated worker entry points
   Yesko codex-launcher [MCP arguments]
   Yesko tui [--root ABSOLUTE_DIRECTORY] [--web-state-dir ABSOLUTE_DIRECTORY] [--secure-state-dir ABSOLUTE_DIRECTORY]
+  Yesko ctl <command>           TUI actions as commands (see Yesko ctl --help)
   Yesko web tunnel-config --web-config ABSOLUTE_PRIVATE_JSON
   Yesko web secure-stdio --web-config ABSOLUTE_PRIVATE_JSON
   Yesko web secure-socket --web-config /etc/yesko-secure-worker/profile.json
@@ -292,6 +295,7 @@ fn main() -> ExitCode {
         }
     };
     match args.as_slice() {
+        [cmd, tail @ ..] if cmd == "tool" => return tool::main(tail),
         [cmd, role] if cmd == "worker" && role == "image" => image_worker::main(),
         [cmd, role, tail @ ..] if cmd == "worker" && role == "native" => {
             return native_worker::main(tail);
@@ -307,6 +311,15 @@ fn main() -> ExitCode {
                 ) =>
         {
             return web::main(&args[1..]);
+        }
+        [cmd, rest @ ..] if cmd == "ctl" => {
+            return match yesko_tui::control_room::cli(rest) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Yesko ctl: {error}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         _ => {}
     }
@@ -522,6 +535,7 @@ mod tests {
         assert_eq!(parse(&["tui".into(), "--help".into()]), Ok(Action::Help));
         assert!(HELP.contains("Yesko mcp --socket ABSOLUTE_SOCKET"));
         assert!(HELP.contains("Yesko tui [--root"));
+        assert!(HELP.contains("Yesko ctl <command>"));
     }
     #[test]
     fn explicit_safe_root_and_rejections() {

@@ -372,6 +372,39 @@ fn mcp_runtime_is_still_raw_stdio_with_the_same_local_inventory() {
 }
 
 #[test]
+fn ctl_help_tools_and_invalid_command() {
+    let help = Command::new(BIN).args(["ctl", "--help"]).output().unwrap();
+    assert!(help.status.success(), "{:?}", help);
+    let help = String::from_utf8(help.stdout).unwrap();
+    for needle in [
+        "status",
+        "activity",
+        "tools",
+        "restart",
+        "url",
+        "pair",
+        "pending",
+        "approve REF",
+        "deny REF",
+    ] {
+        assert!(help.contains(needle), "missing {needle:?} in {help}");
+    }
+    let tools = Command::new(BIN)
+        .args(["ctl", "tools", "--json"])
+        .output()
+        .unwrap();
+    assert!(tools.status.success(), "{:?}", tools);
+    let inventory: serde_json::Value = serde_json::from_slice(&tools.stdout).unwrap();
+    assert!(inventory["local"].is_array() && inventory["web"].is_array());
+    let bad = Command::new(BIN).args(["ctl", "unknown"]).output().unwrap();
+    assert!(!bad.status.success());
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8(bad.stderr)
+        .unwrap()
+        .contains("Usage: Yesko ctl"));
+}
+
+#[test]
 fn bare_yesko_opens_dashboard_only_on_interactive_terminal() {
     let pipe = Command::new(BIN).output().unwrap();
     assert!(pipe.status.success());

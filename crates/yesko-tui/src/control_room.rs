@@ -23,6 +23,17 @@ pub fn run(
     tty::run(root, web_state, secure_state)
 }
 
+/// `Yesko ctl`: the control room's actions without the terminal view.
+#[cfg(target_os = "linux")]
+pub fn cli(args: &[String]) -> Result<(), String> {
+    tty::cli::run(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cli(_args: &[String]) -> Result<(), String> {
+    Err("the control room requires Linux".into())
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn run(
     _root: &Path,

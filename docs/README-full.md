@@ -83,6 +83,18 @@ current directory. `Yesko mcp` remains the separate stdio command.
   configured Web MCP resource; seeing it or an active local listener is
   not proof that a remote client has signed in. The TUI does not start,
   stop, or switch a Tailscale Funnel or [Secure MCP Tunnel](../packaging/secure-tunnel/README.md).
+- For the full non-interactive CLI equivalent of the TUI, run `Yesko ctl <command>`
+  (`status [--json] [--secure-state-dir DIR]`, `activity [--secure-state-dir DIR]`,
+  `tools [--json]`, `restart`, `url [--copy]`, `pair [--both|--show|--cancel]`,
+  `pending [--json]`, `approve REF`, `deny REF`). Run `Yesko ctl --help` for usage.
+- For an explicit owner-authorized Claude connection without opening the TUI,
+  run `Yesko web pair-clipboard --resource <exact configured MCP URL>`.
+  The managed resource and listener are checked; the one-use code goes only
+  to the sensitive Wayland clipboard. Paste only in the matching consent page.
+  Generate a fresh code for each account. No service restart is required.
+- `Yesko tool list` and `Yesko tool <name> <op> [key=value...]` run the Web
+  workspace tools from your own terminal (`Yesko tool --help`). `write`, `edit`
+  and `shell` act immediately; commands that need a session are not offered.
 - `R`: restart the verified, owner-managed `yesko-native.service` engine; a new
   process identity and owner Local MCP handshake must succeed. An unattached
   dashboard never restarts unrelated services. Dashboard telemetry holds

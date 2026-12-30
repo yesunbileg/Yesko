@@ -1219,5 +1219,7 @@ pub(super) fn run(
     }
 }
 
+pub(super) mod cli;
+
 #[cfg(test)]
 mod tests;

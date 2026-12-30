@@ -27,6 +27,14 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         println!("{}", usage());
         return Ok(());
     }
+    if cmd == "pair-clipboard" {
+        let flag = args.next().ok_or_else(usage)?;
+        let expected = args.next().ok_or_else(usage)?;
+        if flag != "--resource" || args.next().is_some() {
+            return Err(usage());
+        }
+        return pair_clipboard(&expected);
+    }
     let mut root = None;
     let mut state = None;
     let mut resource = None;
@@ -138,6 +146,66 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         _ => Err(usage()),
     }
 }
+/// Same explicit owner-only pairing operation as the native connection card.
+/// The secret goes only to the sensitive Wayland clipboard, never stdout.
+fn pair_clipboard(expected_resource: &str) -> Result<(), String> {
+    use std::{
+        env,
+        net::TcpStream,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    use yesko_daemon::{
+        daemon::owner_web_config,
+        remote_http::{owner_arm_pairing, owner_disarm_pairing, owner_pairing_active},
+    };
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("owner home unavailable")?;
+    let path = home.join(".local/state/yesko/.yesko-web-private/yeskod-config.json");
+    let config =
+        owner_web_config(&path).map_err(|_| "unsafe or unavailable managed Web configuration")?;
+    if config.resource != expected_resource {
+        return Err("configured Web resource differs from the requested resource".into());
+    }
+    TcpStream::connect_timeout(&config.listen, Duration::from_secs(2))
+        .map_err(|_| "managed Web listener is unavailable")?;
+    if owner_web_config(&path).map_err(|_| "Web configuration unavailable")? != config {
+        return Err("Web configuration changed".into());
+    }
+    let pairing = owner_arm_pairing(&config.state_dir).map_err(|_| "owner pairing unavailable")?;
+    let copy = (|| -> Option<()> {
+        let mut child = Command::new("/usr/bin/wl-copy")
+            .args(["--type", "text/plain", "--sensitive"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let written = child
+            .stdin
+            .take()
+            .is_some_and(|mut input| input.write_all(pairing.code.as_bytes()).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while written && Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                return status.success().then_some(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    })();
+    if copy.is_none() || !owner_pairing_active(&config.state_dir, &pairing).unwrap_or(false) {
+        let _ = owner_disarm_pairing(&config.state_dir, &pairing);
+        return Err("sensitive clipboard unavailable or pairing replaced".into());
+    }
+    println!("One-use Claude pairing armed; code copied privately to Wayland clipboard.");
+    Ok(())
+}
+
 fn usage() -> String {
-    "Usage: Yesko web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope yesko:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       Yesko web pending --state-dir /private/existing/state\n       Yesko web decide --state-dir /private/existing/state --request ID (--allow|--deny)\nConfigured PKCE clients require owner approval. The configured Claude callback may also use owner-armed one-use pairing. When using --root /, name the private state directory .yesko-web-private. External TLS/tunnel routing is configured separately.".into()
+    "Usage: Yesko web serve --loopback-only --listen 127.0.0.1:18790 --root /canonical/workspace --state-dir /private/existing/state --resource https://owner.example/mcp --scope yesko:tools --client id=https://exact/callback --capability list_files [--client ...] [--capability ...]\n       Yesko web pending --state-dir /private/existing/state\n       Yesko web decide --state-dir /private/existing/state --request ID (--allow|--deny)\n       Yesko web pair-clipboard --resource EXACT_MANAGED_MCP_URL\nConfigured PKCE clients require owner approval. The configured Claude callback may also use owner-armed one-use pairing. When using --root /, name the private state directory .yesko-web-private. External TLS/tunnel routing is configured separately.".into()
 }
