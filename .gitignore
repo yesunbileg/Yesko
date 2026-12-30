@@ -37,3 +37,6 @@ node_modules/
 *.log
 *.tmp
 *.swp
+
+# Local side-by-side checkouts
+/Versions/

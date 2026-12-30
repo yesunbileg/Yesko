@@ -9,7 +9,7 @@ Use a clean checkout of the verified main commit; build the actual native
 executable with the one-build coordinator.
 
 ```sh
-python3 -B packaging/build_coordinator.py -- cargo +1.100.0 build --locked -p yesko-cli --bin Yesko
+python3 -B packaging/build_coordinator.py -- cargo +1.100.1 build --locked -p yesko-cli --bin Yesko
 BIN="$PWD/target/debug"
 umask 077
 PILOT=$(mktemp -d "$XDG_RUNTIME_DIR/yesko-pilot.XXXXXXXX")

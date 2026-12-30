@@ -29,18 +29,18 @@ jobs:
         working-directory: android/yesko-mcp
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install Rust 1.100.0
-        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install static analysis components
-        run: rustup component add rustfmt clippy --toolchain 1.100.0
+        run: rustup component add rustfmt clippy --toolchain 1.100.1
       - name: Verify Android crate formatting
-        run: cargo +1.100.0 fmt -- --check
+        run: cargo +1.100.1 fmt -- --check
       - name: Clippy Android crate
-        run: cargo +1.100.0 clippy --locked --all-targets -- -D warnings
+        run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings
       - name: Run stdio and path security tests
-        run: cargo +1.100.0 test --locked --all-targets
+        run: cargo +1.100.1 test --locked --all-targets
       - name: Validate release build
-        run: cargo +1.100.0 build --locked --release
+        run: cargo +1.100.1 build --locked --release
 
   android-aarch64:
     needs: [linux-tests]
@@ -54,8 +54,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Rust and Android target
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup target add aarch64-linux-android --toolchain 1.100.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add aarch64-linux-android --toolchain 1.100.1
       - name: Set Android NDK compiler
         run: |
           NDK=$(find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
@@ -64,7 +64,7 @@ jobs:
           test -x "$LINKER"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$LINKER" >> "$GITHUB_ENV"
       - name: Build for Android ARM64
-        run: cargo +1.100.0 build --locked --release --target aarch64-linux-android
+        run: cargo +1.100.1 build --locked --release --target aarch64-linux-android
       - name: Upload Android executable
         uses: actions/upload-artifact@v4
         with:
