@@ -26,7 +26,7 @@ PROFILES = ("debug", "release")
 DEFAULT_CARGO = Path("/usr/bin/cargo")
 MAX_BUILD_TIMEOUT_SECS = 1800
 SOURCE_FILES = frozenset({
-    "Cargo.toml", "Cargo.lock", "README.md", "AUDIT.md", ".gitignore",
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md", "AUDIT.md", ".gitignore",
     "docs/README-full.md", "docs/images/yesko-dashboard.png",
     "docs/images/yesko-developer-tools.png",
     # The standalone crate is source only. Do not admit arbitrary Android files.
