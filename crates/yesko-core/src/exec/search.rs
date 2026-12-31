@@ -58,6 +58,16 @@ pub fn is_sensitive_workspace_path(path: &Path) -> bool {
                 | ".bash_history"
                 | ".zsh_history"
                 | ".python_history"
+                | ".azure"
+                | ".claude.json"
+                | ".vault-token"
+                | "cookies.json"
+                | "cookies.sqlite"
+                | "login data"
+                | "logins.json"
+                | "key4.db"
+                | "msal_token_cache.json"
+                | "tokens.json"
         ) || name.starts_with(".env.")
             || (name.starts_with("id_") && !name.ends_with(".pub"))
             || name.ends_with("_history")
@@ -66,8 +76,10 @@ pub fn is_sensitive_workspace_path(path: &Path) -> bool {
             || name.ends_with(".p12")
             || name.ends_with(".pfx")
             || name.ends_with(".kdbx")
-            || name.contains("secret")
-            || name.contains("credentials")
+            || ((name.contains("secret") || name.contains("credentials"))
+                && !is_source_file(&name))
+            || (previous == ".config" && (name == "rclone" || name == "hub"))
+            || (previous == ".m2" && name == "settings.xml")
             || (previous == ".config" && name == "gh")
             || (previous2 == ".local" && previous == "share" && name == "keyrings");
         if denied {
@@ -76,6 +88,52 @@ pub fn is_sensitive_workspace_path(path: &Path) -> bool {
         previous2 = std::mem::replace(&mut previous, name);
     }
     false
+}
+
+/// Code that merely handles secrets, such as `secret_manager.rs`, stays
+/// readable. A bare `secrets.py` usually holds the values, so it does not.
+fn is_source_file(name: &str) -> bool {
+    const EXTENSIONS: [&str; 13] = [
+        "c", "cpp", "go", "h", "java", "js", "jsx", "kt", "py", "rs", "swift", "ts", "tsx",
+    ];
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        EXTENSIONS.contains(&extension) && !matches!(stem, "secret" | "secrets" | "credentials")
+    })
+}
+
+#[cfg(test)]
+mod sensitive_path_tests {
+    use super::*;
+
+    #[test]
+    fn credential_stores_are_denied_and_source_files_are_not() {
+        for path in [
+            "cookies.json",
+            "a/tokens.json",
+            ".vault-token",
+            ".claude.json",
+            ".config/rclone/rclone.conf",
+            ".config/hub",
+            ".m2/settings.xml",
+            ".azure/msal_token_cache.json",
+            "profile/Login Data",
+            "profile/cookies.sqlite",
+            "client_secret.json",
+            "secrets.py",
+            "secrets/api.rs",
+            "docs/credentials-guide.md",
+        ] {
+            assert!(is_sensitive_workspace_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "src/secret_manager.rs",
+            "web/credentials_form.tsx",
+            "src/cookies.rs",
+            "settings.xml",
+        ] {
+            assert!(!is_sensitive_workspace_path(Path::new(path)), "{path}");
+        }
+    }
 }
 
 pub const LOG_CAP: usize = 4 * 1024 * 1024;
