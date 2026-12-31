@@ -30,3 +30,8 @@ unicode-ident = "1"
 url = "2"
 zune-core = "0.5"
 zune-jpeg = "=0.5.15"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
