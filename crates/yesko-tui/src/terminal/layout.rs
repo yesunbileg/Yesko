@@ -594,7 +594,7 @@ fn recent_rows(snapshot: &Value, width: usize, limit: usize, verified_secure: bo
         let text = if snapshot["requests"].as_u64().is_some_and(|n| n > 0) {
             "No recent requests observed"
         } else {
-            "No requests yet · use Yesko in your AI client"
+            "No requests yet · try your AI client"
         };
         return vec![single(text, Tone::Muted)];
     }

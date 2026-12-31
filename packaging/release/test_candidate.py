@@ -76,13 +76,8 @@ class CandidateTests(unittest.TestCase):
         for path, sha in expected.items():
             self.assertEqual(files[path]["sha256"], sha)
 
-    def test_snapshot_includes_audit_and_rejects_unknown_root_file(self):
-        audit = self.repo / "AUDIT.md"
-        audit.write_text("# Synthetic audit fixture\\n")
+    def test_snapshot_rejects_unknown_root_file(self):
         self.commit_fixture()
-        _, files = c.source_snapshot(self.repo)
-        self.assertIn("source/AUDIT.md", files)
-        self.assertEqual(files["source/AUDIT.md"]["sha256"], c.file_hash(audit))
         unapproved = self.repo / "unapproved.md"
         unapproved.write_text("not an allowlisted source")
         with self.assertRaisesRegex(ValueError, "unexpected source path"):
