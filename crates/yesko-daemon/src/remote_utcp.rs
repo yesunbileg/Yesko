@@ -10,7 +10,7 @@ use std::{
 };
 
 fn manual(g: &Gateway) -> Result<Value, &'static str> {
-    let catalog = g.shared_or_new_registry()?.descriptors();
+    let catalog = g.shared_registry()?.descriptors();
     let enabled: HashSet<_> = g.capabilities.iter().map(|c| c.id()).collect();
     let call_template = json!({
         "name": "yesko_web",

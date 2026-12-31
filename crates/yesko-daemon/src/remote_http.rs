@@ -29,7 +29,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -90,7 +90,8 @@ struct Entry {
 pub struct Gateway {
     resource: String,
     server: ServerConfig,
-    daemon_registry: Option<Arc<Registry>>,
+    /// The daemon cohost registry, or one built on first use.
+    registry: OnceLock<Arc<Registry>>,
     oauth_scope: String,
     scope: Scope,
     root_identity: crate::session_core::RootIdentity,
@@ -140,12 +141,13 @@ impl Gateway {
         }
         HttpPolicy::new(resource, oauth_scope, true)?;
         let root_identity = crate::session_core::RootIdentity::pin(&root)?;
-        let server = ServerConfig::local(&root);
+        let mut server = ServerConfig::local(&root);
+        server.shared_gate = Some(Arc::new(Gate::new(())));
         let scope = Scope::new(root, resource).map_err(|_| "invalid workspace scope")?;
         Ok(Self {
             resource: resource.into(),
             server,
-            daemon_registry: None,
+            registry: Default::default(),
             oauth_scope: oauth_scope.into(),
             scope,
             root_identity,
@@ -172,14 +174,17 @@ impl Gateway {
     ) -> Result<Self, &'static str> {
         self.server.shared_gate = Some(gate);
         self.server.activity = Some(activity);
-        self.daemon_registry = Some(Arc::new(build_web_registry(self.server.clone())?));
+        self.registry = Arc::new(build_web_registry(self.server.clone())?).into();
         Ok(self)
     }
-    fn shared_or_new_registry(&self) -> Result<Arc<Registry>, &'static str> {
-        match &self.daemon_registry {
-            Some(registry) => Ok(Arc::clone(registry)),
-            None => build_web_registry(self.server.clone()).map(Arc::new),
+    /// Revision cursors and the mutation gate live in the registry, so every
+    /// request and session must observe the same one.
+    fn shared_registry(&self) -> Result<Arc<Registry>, &'static str> {
+        if let Some(registry) = self.registry.get() {
+            return Ok(Arc::clone(registry));
         }
+        let built = Arc::new(build_web_registry(self.server.clone())?);
+        Ok(Arc::clone(self.registry.get_or_init(|| built)))
     }
     fn policy(&self, bound: SocketAddr) -> Result<HttpPolicy, &'static str> {
         HttpPolicy::with_admission(
@@ -352,7 +357,7 @@ impl Gateway {
         let Ok(p) = self.policy(bound) else {
             return failure(500, "policy_unavailable");
         };
-        let Ok(registry) = self.shared_or_new_registry() else {
+        let Ok(registry) = self.shared_registry() else {
             return failure(503, "tool_core_unavailable");
         };
         let Ok(host) =

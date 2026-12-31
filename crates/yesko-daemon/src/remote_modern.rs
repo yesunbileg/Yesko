@@ -163,7 +163,7 @@ pub(super) fn handle(
     let Ok(policy) = g.policy(bound) else {
         return failure(500, "policy_unavailable");
     };
-    let Ok(registry) = g.shared_or_new_registry() else {
+    let Ok(registry) = g.shared_registry() else {
         return failure(503, "tool_core_unavailable");
     };
     let Ok(host) =
