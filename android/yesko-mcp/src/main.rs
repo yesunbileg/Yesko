@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_FILE: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 20_000;
-const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 #[derive(Clone)]
 struct Config {
@@ -107,6 +107,16 @@ fn credential_path_blocked(path: &Path) -> bool {
                 | ".bash_history"
                 | ".zsh_history"
                 | ".python_history"
+                | ".azure"
+                | ".claude.json"
+                | ".vault-token"
+                | "cookies.json"
+                | "cookies.sqlite"
+                | "login data"
+                | "logins.json"
+                | "key4.db"
+                | "msal_token_cache.json"
+                | "tokens.json"
         ) || name.starts_with(".env.")
             || (name.starts_with("id_") && !name.ends_with(".pub"))
             || name.ends_with("_history")
@@ -117,7 +127,8 @@ fn credential_path_blocked(path: &Path) -> bool {
             || name.ends_with(".kdbx")
             || name.contains("secret")
             || name.contains("credentials")
-            || (previous == ".config" && name == "gh")
+            || (previous == ".config" && matches!(name.as_str(), "gh" | "rclone" | "hub"))
+            || (previous == ".m2" && name == "settings.xml")
             || (previous2 == ".local" && previous == "share" && name == "keyrings");
         if denied {
             return true;
