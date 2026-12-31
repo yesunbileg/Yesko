@@ -1,5 +1,4 @@
 //! Shared tool catalog and workspace handlers; ingress owns authorization.
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
@@ -14,6 +13,57 @@ use crate::{
     async_search::{self, AsyncSearch},
     dispatch::{CallContext, Registry, Tool, ToolFailure},
 };
+
+/// UTC with milliseconds, such as `2026-01-31T23:59:59.000Z`.
+fn rfc3339_millis(time: std::time::SystemTime) -> String {
+    let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    };
+    let millis = nanos.div_euclid(1_000_000);
+    let seconds = millis.div_euclid(1000);
+    let day = seconds.div_euclid(86_400);
+    let clock = seconds.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days, counting from 0000-03-01.
+    let shifted = day + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * of_year + 2) / 153;
+    let date = of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i128::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}.{:03}Z",
+        clock / 3600,
+        clock / 60 % 60,
+        clock % 60,
+        millis.rem_euclid(1000)
+    )
+}
+
+#[cfg(test)]
+mod time_format_tests {
+    use super::rfc3339_millis;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn formats_epoch_leap_day_and_earlier_times() {
+        let at = |ms| rfc3339_millis(UNIX_EPOCH + Duration::from_millis(ms));
+        assert_eq!(at(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(at(951_827_696_007), "2000-02-29T12:34:56.007Z");
+        assert_eq!(at(1_798_761_599_999), "2026-12-31T23:59:59.999Z");
+        assert_eq!(
+            rfc3339_millis(UNIX_EPOCH - Duration::from_millis(1)),
+            "1969-12-31T23:59:59.999Z"
+        );
+    }
+}
 
 /// Workspace and desktop capabilities available to authenticated Web clients.
 pub(crate) const WEB_TOOL_IDS: [&str; 34] = [
@@ -625,12 +675,11 @@ pub(crate) fn register_shared(
             let info = verified_read_files(root.as_ref().clone(), isolated_owner_root)
                 .get_info(&confined)
                 .map_err(map_file_error)?;
-            let modified: DateTime<Utc> = info.modified_at.into();
             Ok(json_text(
                 json!({
                     "type": info.kind,
                     "sizeBytes": info.size_bytes,
-                    "modifiedAt": modified.to_rfc3339_opts(SecondsFormat::Millis, true)
+                    "modifiedAt": rfc3339_millis(info.modified_at)
                 }),
                 legacy,
             ))

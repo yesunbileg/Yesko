@@ -12,7 +12,6 @@ yesko-core = { path = "crates/yesko-core" }
 yesko-daemon = { path = "crates/yesko-daemon" }
 yesko-tui = { path = "crates/yesko-tui" }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 crc32fast = "1.4"
 getrandom = "0.2"
 image = { version = "=0.25.10", default-features = false, features = ["png", "webp"] }

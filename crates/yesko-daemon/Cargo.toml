@@ -10,7 +10,6 @@ native-clipboard = ["yesko-core/native-clipboard"]
 [dependencies]
 yesko-core.workspace = true
 base64.workspace = true
-chrono.workspace = true
 getrandom.workspace = true
 hyper = { version = "=1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
