@@ -138,11 +138,18 @@ fn snap_key(m: &Metadata) -> SnapshotId {
     }
 }
 fn is_settled(m: &Metadata) -> bool {
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return false;
-    };
-    let now = now.as_secs() as i64;
-    now - m.ctime() >= SCAN_SETTLE_SECS && now - m.mtime() >= SCAN_SETTLE_SECS
+    snap_key(m).is_settled()
+}
+impl SnapshotId {
+    /// Before Linux 6.13 timestamps only advance once per tick, so a recently
+    /// changed object can change again without changing its identity.
+    pub fn is_settled(&self) -> bool {
+        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        let now = now.as_secs() as i64;
+        now - self.ctime >= SCAN_SETTLE_SECS && now - self.mtime >= SCAN_SETTLE_SECS
+    }
 }
 fn scan_cache() -> &'static Mutex<HashMap<SnapshotId, Arc<CachedScan>>> {
     static CACHE: OnceLock<Mutex<HashMap<SnapshotId, Arc<CachedScan>>>> = OnceLock::new();

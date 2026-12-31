@@ -355,7 +355,8 @@ impl DirectoryCache {
                 if expected.is_some_and(|value| value != &revision) {
                     return Err(STALE_CURSOR.into());
                 }
-                if let Some(entries) = self.0.lock().ok().and_then(|cache| {
+                let cacheable = revision.is_settled();
+                if let Some(entries) = self.0.lock().ok().filter(|_| cacheable).and_then(|cache| {
                     cache
                         .iter()
                         .find(|item| item.revision == revision)
@@ -374,6 +375,7 @@ impl DirectoryCache {
             })
             .map_err(|error| error.0)?;
         if scanned
+            && snapshot.revision.is_settled()
             && snapshot
                 .entries
                 .iter()
@@ -403,7 +405,17 @@ struct RevisionCursor {
     path: PathBuf,
     pattern: Option<String>,
     revision: SnapshotId,
+    /// Set when the revision alone cannot prove the listing is unchanged.
+    digest: Option<u64>,
     start: usize,
+}
+
+fn listing_digest(entries: &DirectoryEntries) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (name, kind) in entries.iter() {
+        std::hash::Hash::hash(&(name, kind), &mut hasher);
+    }
+    std::hash::Hasher::finish(&hasher)
 }
 #[derive(Default)]
 struct RevisionCursors(Mutex<VecDeque<(String, RevisionCursor)>>);
@@ -672,6 +684,12 @@ pub(crate) fn register_shared(
                 continuation.as_ref().map(|cursor| &cursor.revision),
             )?;
             let start = if let Some(ref continuation) = continuation {
+                if continuation
+                    .digest
+                    .is_some_and(|digest| digest != listing_digest(&snapshot.entries))
+                {
+                    return Err(STALE_CURSOR);
+                }
                 if continuation.start > snapshot.entries.len() {
                     return Err(STALE_CURSOR);
                 }
@@ -735,12 +753,16 @@ pub(crate) fn register_shared(
                 if ctx.is_cancelled() {
                     return Err(ToolFailure::Backend);
                 }
-                Some(revision_cursors.issue(RevisionCursor {
-                    path: confined.clone(),
-                    pattern: pattern.map(str::to_owned),
-                    revision: snapshot.revision,
-                    start: next_start,
-                })?)
+                Some(
+                    revision_cursors.issue(RevisionCursor {
+                        path: confined.clone(),
+                        pattern: pattern.map(str::to_owned),
+                        digest: (!snapshot.revision.is_settled())
+                            .then(|| listing_digest(&snapshot.entries)),
+                        revision: snapshot.revision,
+                        start: next_start,
+                    })?,
+                )
             } else {
                 None
             };
