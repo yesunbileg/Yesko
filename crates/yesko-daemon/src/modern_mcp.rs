@@ -146,7 +146,7 @@ pub(crate) fn complete(mut value: Value) -> Value {
     if !value["_meta"].is_object() {
         value["_meta"] = json!({});
     }
-    value["_meta"][SERVER_INFO] = json!({"name": "Yesko", "version": "0.3.0"});
+    value["_meta"][SERVER_INFO] = json!({"name": "Yesko", "version": env!("CARGO_PKG_VERSION")});
     value
 }
 

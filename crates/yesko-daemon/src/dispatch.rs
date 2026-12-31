@@ -17,7 +17,7 @@ const MAX_PENDING: usize = 16;
 const WORKERS: usize = 4;
 // A short admission wait only: the arbitrary command still runs exclusively.
 const REMOTE_COMMAND_WAIT: Duration = Duration::from_secs(2);
-const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub(crate) const WEB_INSTRUCTIONS: &str = "Yesko Web. Use revision_cursor for stable directory pages, search_results for background matches, and process_output for background job output.";
 const LOCAL_INSTRUCTIONS: &str = "Yesko Local. Use your client's built-in file, search and shell tools. Use desktop_snapshot for Hyprland window references.";
 
@@ -558,7 +558,7 @@ pub(crate) fn initialize_result(params: &Value, instructions: &str) -> Option<Va
     Some(json!({
         "protocolVersion": protocol,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "Yesko", "version": "0.3.0"},
+        "serverInfo": {"name": "Yesko", "version": env!("CARGO_PKG_VERSION")},
         "instructions": instructions
     }))
 }
@@ -658,8 +658,9 @@ fn execute_work<W: Write>(
     let response = if let Some(value) = value.filter(|_| !work.context.is_cancelled()) {
         result(work.id, value)
     } else {
-        if work.modern {
-            // A modern stdio cancellation ends the request without a reply.
+        // A request the client cancelled gets no reply. One stopped by a
+        // daemon shutdown still does on the legacy protocol.
+        if work.modern || work.context.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
         error(
@@ -1415,14 +1416,14 @@ mod modern_stdio_tests {
             })
             .collect();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(replies.len(), 5);
+        assert_eq!(replies.len(), 4);
         assert_eq!(replies[&1]["result"]["resultType"], "complete");
         assert_eq!(replies[&1]["result"]["content"][0]["text"], "called");
         assert_eq!(replies[&2]["error"]["code"], -32602);
         assert_eq!(replies[&3]["error"]["code"], -32002);
         assert_eq!(replies[&4]["result"]["protocolVersion"], "2025-06-18");
         assert!(replies[&4]["result"].get("resultType").is_none());
-        assert_eq!(replies[&5]["error"]["code"], -32800);
+        assert!(!replies.contains_key(&5));
         assert!(!replies.contains_key(&6));
     }
 }

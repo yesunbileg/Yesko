@@ -141,7 +141,7 @@ fn lifecycle_and_protocol_fallback() {
     assert_eq!(response(&rows, &json!(1))["error"]["code"], -32002);
     assert_eq!(
         response(&rows, &json!(2))["result"]["protocolVersion"],
-        "2025-06-18"
+        "2025-11-25"
     );
     assert_eq!(response(&rows, &json!(3))["error"]["code"], -32002);
     assert_eq!(response(&rows, &json!(4))["result"]["tools"], json!([]));
@@ -231,8 +231,8 @@ fn cancellation_reaches_running_handler() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(response(&rows, &json!("work"))["error"]["code"], -32800);
+    assert_eq!(rows.len(), 1);
+    assert!(rows.iter().all(|row| row["id"] != json!("work")));
 }
 
 #[test]
